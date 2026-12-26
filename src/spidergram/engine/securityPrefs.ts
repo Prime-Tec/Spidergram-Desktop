@@ -143,6 +143,24 @@ export class SpiderSecurityPrefsStore {
     await this.persist();
   }
 
+  /** Lists all dialogIds that have explicit per-chat A5 overrides for this account (for A4 backup). */
+  listOverriddenDialogs(ownerUid: bigint): bigint[] {
+    if (ownerUid === 0n) return [];
+    const prefix = `${ownerUid}:`;
+    const out: bigint[] = [];
+    for (const k of this.overrides.keys()) {
+      if (k.startsWith(prefix)) {
+        try {
+          const did = BigInt(k.slice(prefix.length));
+          if (did !== 0n) out.push(did);
+        } catch {
+          // Ignore malformed key
+        }
+      }
+    }
+    return out;
+  }
+
   effective(ownerUid: bigint, dialogId: bigint): EffectiveSecurityConfig {
     const gc = this.globals.get(ownerUid.toString()) ?? defaultSecurityGlobal();
     const co = dialogId !== 0n ? (this.overrides.get(this.ck(ownerUid, dialogId)) ?? defaultChatOverride()) : defaultChatOverride();

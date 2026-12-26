@@ -1,11 +1,14 @@
 import { memo, useEffect, useState } from '../../lib/teact/teact';
 
 import {
+  type BackupPartSource,
+  blobPartSource,
   FILE_POLICY_ALL,
   FILE_POLICY_NONE,
   FILE_POLICY_RELAY_ONLY,
   MEDIA_CATEGORY_COUNT,
 } from '../core/backupCodec';
+import { getDefaultBackupDir, isTauriRuntime } from '../desktop/bridge';
 import type { BackupDestination, BackupEstimate, BackupSchedule, BackupSettings } from '../engine/backup';
 import { spidergramRuntime } from '../runtime/spidergramRuntime';
 
@@ -33,7 +36,7 @@ function pickTwoRandomGroups(): [number, number] {
 
 const SpiderBackupModal = ({ onClose }: OwnProps) => {
   const uid = spidergramRuntime.getCurrentUserId();
-  const initialSettings = spidergramRuntime.backup.getSettings(uid);
+  const initialSettings = spidergramRuntime.getBackupSettings();
   const initiallyConfigured = uid !== 0n
     && spidergramRuntime.backup.hasRecoveryCode(uid)
     && initialSettings.recoveryCodeConfirmed;
@@ -48,7 +51,7 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
   const [showSavedCode, setShowSavedCode] = useState(false);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [restoreCode, setRestoreCode] = useState('');
-  const [restoreFiles, setRestoreFiles] = useState<Uint8Array[]>([]);
+  const [restoreSources, setRestoreSources] = useState<BackupPartSource[]>([]);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [estimate, setEstimate] = useState<BackupEstimate | undefined>(undefined);
@@ -59,10 +62,20 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
 
   useEffect(() => {
     refreshEstimate();
+    if (isTauriRuntime() && !initialSettings.folderName) {
+      void getDefaultBackupDir().then((dir) => {
+        if (dir) {
+          const cur = spidergramRuntime.getBackupSettings();
+          if (!cur.folderName) {
+            void spidergramRuntime.updateBackupSettings({ ...cur, folderName: dir });
+          }
+        }
+      });
+    }
     return spidergramRuntime.subscribeUi(() => {
       const curUid = spidergramRuntime.getCurrentUserId();
       if (curUid !== 0n) {
-        setSettings(spidergramRuntime.backup.getSettings(curUid));
+        setSettings(spidergramRuntime.getBackupSettings());
       }
     });
   }, []);
@@ -70,7 +83,7 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
   const persistSettings = async (next: BackupSettings) => {
     setSettings(next);
     if (uid !== 0n) {
-      await spidergramRuntime.backup.saveSettings(uid, next);
+      await spidergramRuntime.updateBackupSettings(next);
       refreshEstimate();
     }
   };
@@ -110,7 +123,11 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
       const res = await spidergramRuntime.createBackupNow(true);
       if (res.ok) {
         setStep(0);
-        setStatusMsg(`Копия создана (${res.recordsCount} сообщ., ${res.filesCount} файлов).`);
+        if (res.writtenPaths && res.writtenPaths.length > 0) {
+          setStatusMsg(`Копия сохранена в папку (${res.recordsCount} сообщ., ${res.filesCount} файлов).`);
+        } else {
+          setStatusMsg(`Копия создана (${res.recordsCount} сообщ., ${res.filesCount} файлов).`);
+        }
         if (settings.destination === 'folder' && res.parts && res.parts.length > 0) {
           res.parts.forEach((part) => {
             const copy = new Uint8Array(part.bytes.length);
@@ -132,29 +149,28 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
     }
   };
 
-  const handlePickRestoreFiles = async (e: Event) => {
+  const handlePickRestoreFiles = (e: Event) => {
     const input = e.target as HTMLInputElement;
     if (!input.files || input.files.length === 0) return;
-    const parts: Uint8Array[] = [];
+    const sources: BackupPartSource[] = [];
     for (let i = 0; i < input.files.length; i++) {
-      const buf = await input.files[i].arrayBuffer();
-      parts.push(new Uint8Array(buf));
+      sources.push(blobPartSource(input.files[i]));
     }
-    setRestoreFiles(parts);
-    setStatusMsg(`Выбрано файлов: ${parts.length}`);
+    setRestoreSources(sources);
+    setStatusMsg(`Выбрано файлов: ${sources.length}`);
   };
 
   const handleRunRestore = async () => {
-    if (busy || restoreFiles.length === 0 || !restoreCode.trim()) return;
+    if (busy || restoreSources.length === 0 || !restoreCode.trim()) return;
     setBusy(true);
     setStatusMsg('Проверка и расшифровка копии...');
     try {
-      const res = await spidergramRuntime.restoreBackupParts(restoreFiles, restoreCode.trim());
+      const res = await spidergramRuntime.restoreBackupSources(restoreSources, restoreCode.trim());
       if (res.ok) {
-        setStatusMsg(`Восстановлено сообщений: ${res.recordsImported}`);
+        setStatusMsg(`Восстановлено сообщений: ${res.recordsImported}, файлов: ${res.filesRestored}`);
         setRestoreOpen(false);
         setRestoreCode('');
-        setRestoreFiles([]);
+        setRestoreSources([]);
         refreshEstimate();
       } else if (res.errorCode === 'WRONG_CODE') {
         setStatusMsg('Код от копии не подходит. Проверьте 30 цифр.');
@@ -313,6 +329,22 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
                   <option value="folder" selected={settings.destination === 'folder'}>В папку на компьютере</option>
                 </select>
               </div>
+              {settings.destination === 'folder' && (
+                <div className="spider-row" style="gap:0.5rem;">
+                  <span>Папка копий</span>
+                  <input
+                    type="text"
+                    className="spider-input"
+                    style="flex:1;min-width:12rem;"
+                    placeholder="C:\Users\...\Documents\Spidergram Backups"
+                    value={settings.folderName}
+                    onChange={(e) => void persistSettings({
+                      ...settings,
+                      folderName: (e.target as HTMLInputElement).value.trim(),
+                    })}
+                  />
+                </div>
+              )}
               <div className="spider-row">
                 <span>Расписание</span>
                 <select
@@ -330,6 +362,26 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
                   <option value="off" selected={settings.schedule === 'off'}>Вручную</option>
                 </select>
               </div>
+              {settings.schedule !== 'off' && (
+                <div className="spider-row">
+                  <span>Время автоматической копии</span>
+                  <select
+                    className="spider-input"
+                    style="width:auto;"
+                    value={String(settings.scheduleHour)}
+                    onChange={(e) => void persistSettings({
+                      ...settings,
+                      scheduleHour: Number((e.target as HTMLSelectElement).value),
+                    })}
+                  >
+                    {Array.from({ length: 24 }).map((_, h) => (
+                      <option key={h} value={String(h)} selected={settings.scheduleHour === h}>
+                        {String(h).padStart(2, '0')}:00
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div className="spider-row">
                 <span>Максимальный размер файла</span>
                 <select
@@ -430,7 +482,7 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
               <button
                 type="button"
                 className="spider-btn"
-                disabled={busy || restoreFiles.length === 0 || !restoreCode.trim()}
+                disabled={busy || restoreSources.length === 0 || !restoreCode.trim()}
                 onClick={() => void handleRunRestore()}
               >
                 Восстановить

@@ -438,6 +438,8 @@ export interface SpiderEncryptedMediaMeta {
   readonly fileName: string;
   readonly part?: SpiderPart;
   readonly partLocalId?: string;
+  /** Archive record wireId hex (links decrypted file to encrypted IndexedDB archive media store). */
+  wireHex?: string;
   readonly stickerHasEffect?: boolean;
 }
 

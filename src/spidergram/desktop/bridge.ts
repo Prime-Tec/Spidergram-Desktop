@@ -5,6 +5,7 @@
  * - Windows SetWindowDisplayAffinity screenshot protection for SpiderNoCopy
  * - GitHub Releases update checker
  */
+import type { BackupPartSink } from '../core/backupCodec';
 import { fromBase64, toBase64 } from '../core/bytes';
 import type { SecureStoreBackend } from '../core/keys';
 import { UPDATE_PLATFORM_DESKTOP, verifyUpdateSignature } from '../core/updateVerify';
@@ -317,4 +318,48 @@ export async function installDesktopUpdate(
   } finally {
     unlisten?.();
   }
+}
+
+export async function getDefaultBackupDir(): Promise<string> {
+  if (!isTauriRuntime()) return '';
+  try {
+    return await tauriInvoke<string>('spider_default_backup_dir');
+  } catch {
+    return '';
+  }
+}
+
+export interface DiskBackupWriter {
+  readonly sink: BackupPartSink;
+  finish(): Promise<string>;
+  abort(): Promise<void>;
+}
+
+/** Opens an atomic streaming disk writer (.tmp -> fsync -> rename) via Rust Tauri commands. */
+export async function openDiskBackupWriter(dirPath: string, fileName: string): Promise<DiskBackupWriter> {
+  const handle = await tauriInvoke<string>('spider_backup_begin', { dirPath, fileName });
+  let closed = false;
+  return {
+    sink: {
+      async write(chunk: Uint8Array): Promise<void> {
+        if (chunk.length === 0) return;
+        await tauriInvoke<void>('spider_backup_write_chunk', { handle, dataB64: toBase64(chunk) });
+      },
+    },
+    async finish(): Promise<string> {
+      if (closed) return '';
+      closed = true;
+      return tauriInvoke<string>('spider_backup_finish', { handle });
+    },
+    async abort(): Promise<void> {
+      if (closed) return;
+      closed = true;
+      await tauriInvoke<void>('spider_backup_abort', { handle }).catch(() => undefined);
+    },
+  };
+}
+
+export async function deleteDiskBackupFile(dirPath: string, fileName: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>('spider_delete_backup_file', { dirPath, fileName }).catch(() => undefined);
 }

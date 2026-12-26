@@ -9,6 +9,7 @@ use uuid::Uuid;
 mod deeplink;
 use deeplink::Deeplink;
 
+mod backup_fs;
 mod dpapi;
 mod protection;
 mod relay;
@@ -211,6 +212,12 @@ pub fn run() {
     dpapi::spider_store_load,
     dpapi::spider_store_save,
     dpapi::spider_store_remove,
+    backup_fs::spider_default_backup_dir,
+    backup_fs::spider_backup_begin,
+    backup_fs::spider_backup_write_chunk,
+    backup_fs::spider_backup_finish,
+    backup_fs::spider_backup_abort,
+    backup_fs::spider_delete_backup_file,
     relay::spider_relay_post,
     relay::spider_relay_put_bytes,
     relay::spider_relay_get_bytes,

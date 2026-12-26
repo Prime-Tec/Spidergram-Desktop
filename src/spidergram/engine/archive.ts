@@ -636,6 +636,7 @@ export class SpiderArchiveStore {
   private readonly completedDialogs = new Map<string, Set<string>>();
   private readonly keyErrors = new Map<string, string>();
   private readonly loadedAccounts = new Set<string>();
+  private readonly loadPromises = new Map<string, Promise<void>>();
   private readonly backend: ArchiveBackend;
 
   constructor(private readonly secureStore: SecureStoreBackend, backend?: ArchiveBackend) {
@@ -695,31 +696,39 @@ export class SpiderArchiveStore {
     if (ownerUid === 0n) return;
     const uidStr = ownerUid.toString();
     if (this.loadedAccounts.has(uidStr)) return;
-    let key: Uint8Array;
-    try {
-      key = await this.getOrCreateKey(ownerUid);
-    } catch {
-      // Error is recorded in keyErrors so UI surfaces it and key pruning stays blocked.
-      return;
-    }
-    const rows = await this.backend.getAllRows(ownerUid);
-    const m = this.memOf(ownerUid);
-    m.clear();
-    for (const row of rows) {
-      const wireId = fromHex(row.wireHex);
-      if (!wireId || wireId.length !== ARCHIVE_WIRE_ID_BYTES) continue;
-      const rec = openArchiveRecord(key, ownerUid, wireId, row.blob);
-      if (rec) {
-        m.set(row.wireHex, rec);
+    const existing = this.loadPromises.get(uidStr);
+    if (existing) return existing;
+    const promise = (async () => {
+      let key: Uint8Array;
+      try {
+        key = await this.getOrCreateKey(ownerUid);
+      } catch {
+        // Error is recorded in keyErrors so UI surfaces it and key pruning stays blocked.
+        return;
       }
-    }
-    const states = await this.backend.getAllBackfillStates(ownerUid);
-    const doneSet = new Set<string>();
-    for (const st of states) {
-      if (st.done) doneSet.add(st.dialogId);
-    }
-    this.completedDialogs.set(uidStr, doneSet);
-    this.loadedAccounts.add(uidStr);
+      const rows = await this.backend.getAllRows(ownerUid);
+      const m = this.memOf(ownerUid);
+      for (const row of rows) {
+        if (m.has(row.wireHex)) continue;
+        const wireId = fromHex(row.wireHex);
+        if (!wireId || wireId.length !== ARCHIVE_WIRE_ID_BYTES) continue;
+        const rec = openArchiveRecord(key, ownerUid, wireId, row.blob);
+        if (rec) {
+          m.set(row.wireHex, rec);
+        }
+      }
+      const states = await this.backend.getAllBackfillStates(ownerUid);
+      const doneSet = new Set<string>();
+      for (const st of states) {
+        if (st.done) doneSet.add(st.dialogId);
+      }
+      this.completedDialogs.set(uidStr, doneSet);
+      this.loadedAccounts.add(uidStr);
+    })().finally(() => {
+      this.loadPromises.delete(uidStr);
+    });
+    this.loadPromises.set(uidStr, promise);
+    return promise;
   }
 
   /** Synchronous read from warm cache (for decryptApiMessageInPlace). */

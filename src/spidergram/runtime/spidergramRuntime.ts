@@ -75,7 +75,27 @@ import { randomBytes } from '../core/crypto';
 import { completeSpiderEntities } from '../core/entities';
 import {
   type BackupChatSetting,
+  type BackupPartSource,
   type BackupVerifiedDevice,
+  bytesPartSource,
+  CHAT_FLAG_ALWAYS_ENCRYPT,
+  CHAT_FLAG_CONFIRM_DEVICES,
+  CHAT_FLAG_MAX_PROTECTION,
+  CHAT_FLAG_NO_KB_LEARN,
+  CHAT_FLAG_NO_SCREENSHOTS,
+  CHAT_OV_SHIFT_ALWAYS_ENCRYPT,
+  CHAT_OV_SHIFT_CONFIRM_DEVICES,
+  CHAT_OV_SHIFT_MAX_PROTECTION,
+  CHAT_OV_SHIFT_NO_KB_LEARN,
+  CHAT_OV_SHIFT_NO_SCREENSHOTS,
+  extractChatOverride,
+  MEDIA_MUSIC,
+  MEDIA_PHOTOS,
+  MEDIA_ROUNDS,
+  MEDIA_STICKERS_GIFS,
+  MEDIA_VIDEOS,
+  MEDIA_VOICES,
+  packChatOverrideBits,
 } from '../core/backupCodec';
 import {
   decryptFileBytes,
@@ -135,11 +155,14 @@ import type { TlDocumentAttribute } from '../core/tl';
 import {
   checkDesktopUpdate,
   createDpapiSecureStore,
+  deleteDiskBackupFile,
   type DesktopUpdateCheckResult,
+  getDefaultBackupDir,
   getDesktopUpdaterInfo,
   type GithubReleaseInfo,
   installDesktopUpdate,
   isTauriRuntime,
+  openDiskBackupWriter,
   setWindowScreenProtection,
   type UpdateProgress,
 } from '../desktop/bridge';
@@ -170,6 +193,7 @@ import {
   type RelayStatus,
   type BackupCreateResult,
   type BackupEstimate,
+  BACKUP_FILE_EXTENSION,
   type BackupHostCallbacks,
   type BackupRestoreResult,
   type BackupSettings,
@@ -288,7 +312,7 @@ const NO_COPY_ON_TEXT = '🚫 Spidergram: копировать и пересыл
 const NO_COPY_OFF_TEXT = '✅ Spidergram: копировать и пересылать сообщения этого чата снова можно';
 const DEFAULT_PART_CIPHER_LIMIT = 2000n * 1024n * 1024n;
 
-class SpidergramDesktopRuntime {
+export class SpidergramDesktopRuntime {
   readonly store = createDpapiSecureStore();
   readonly keyStore = new SpiderKeyStore(this.store);
   readonly capsStore = new SpiderCapsStore(this.store);
@@ -343,8 +367,13 @@ class SpidergramDesktopRuntime {
   private relayFractionalSeq = 1;
   /** Decrypted blob URLs cache */
   private readonly decryptedMediaCache = new Map<string, { blob: Blob; mimeType: string }>();
-  /** Embedded media blobs restored from .spiderbackup, keyed by wireHex */
-  private readonly restoredBackupBlobs = new Map<string, { name: string; bytes: Uint8Array }>();
+  private backupSchedulerTimer: ReturnType<typeof setInterval> | undefined;
+  private readonly pendingBackupDeliveries = new Map<number, {
+    resolve: (serverId: number | undefined) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  private readonly importedHistoryMsgIds = new Set<string>();
+  private readonly probedSavedBackupAccounts = new Set<string>();
   /** Plain messages indexed by "chatId:msgId" and by note tagHex/nameHex for live SpiderNotes updates */
   private readonly plainMessages = new Map<string, ApiMessage>();
   private readonly noteKeyToMsgKeys = new Map<string, Set<string>>();
@@ -755,18 +784,68 @@ class SpidergramDesktopRuntime {
         this.archive.loadAccount(next),
         this.backup.loadAccount(next),
       ]);
+      if (isTauriRuntime()) {
+        const curBk = this.backup.getSettings(next);
+        if (!curBk.folderName) {
+          const defDir = await getDefaultBackupDir();
+          if (defDir) {
+            curBk.folderName = defDir;
+            await this.backup.saveSettings(next, curBk);
+          }
+        }
+      }
       this.relay.setContext({ ownerUid: next, telegramConnected: this.telegramConnected });
       this.relay.start();
       this.circle.startPolling(next, false);
       this.scheduleArchiveBackfill(next);
+      this.startBackupScheduler(next);
+      void this.probeSavedMessagesForBackup(next);
+      void this.checkSavedMessagesHistoryTransfers(next);
       this.notifyUi();
     });
+  }
+
+  private startBackupScheduler(ownerUid: bigint): void {
+    this.stopBackupScheduler();
+    if (ownerUid === 0n) return;
+    setTimeout(() => {
+      void this.checkScheduledBackup();
+    }, 15_000);
+    this.backupSchedulerTimer = setInterval(() => {
+      void this.checkScheduledBackup();
+    }, 15 * 60 * 1000);
+  }
+
+  private stopBackupScheduler(): void {
+    if (this.backupSchedulerTimer !== undefined) {
+      clearInterval(this.backupSchedulerTimer);
+      this.backupSchedulerTimer = undefined;
+    }
+  }
+
+  async checkScheduledBackup(): Promise<BackupCreateResult | undefined> {
+    const uid = this.currentUserId;
+    if (uid === 0n) return undefined;
+    await this.ensureLoaded();
+    if (!this.backup.isDueForScheduledBackup(uid)) return undefined;
+    const s = this.backup.getSettings(uid);
+    if (s.destination === 'saved_messages' && (!this.telegramConnected || !this.rawCallApi)) {
+      return undefined;
+    }
+    return this.createBackupNow(false);
   }
 
   /** Wipes all local Spidergram secrets and the per-account encrypted archive on logout. */
   async forgetAccount(ownerUid?: bigint): Promise<void> {
     const uid = ownerUid ?? this.currentUserId;
     if (uid === 0n) return;
+    this.stopBackupScheduler();
+    for (const pending of this.pendingBackupDeliveries.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve(undefined);
+    }
+    this.pendingBackupDeliveries.clear();
+    this.probedSavedBackupAccounts.delete(uid.toString());
     this.backfillRunning.delete(uid.toString());
     this.relay.stop();
     this.circle.stopPolling();
@@ -777,7 +856,7 @@ class SpidergramDesktopRuntime {
     await this.keyStore.forgetAccount(uid);
     await this.noCopy.forgetAccount(uid);
     await this.securityPrefs.forgetAccount(uid);
-    this.restoredBackupBlobs.clear();
+    this.decryptedMediaCache.clear();
     if (uid === this.currentUserId) {
       this.currentUserId = 0n;
     }
@@ -886,19 +965,67 @@ class SpidergramDesktopRuntime {
   // ---- A4 Encrypted Backup API (UI & scheduler) ----
 
   private makeBackupHost(): BackupHostCallbacks {
-    return {
+    const guessMime = (name: string, cat: number): string => {
+      const lower = name.toLowerCase();
+      if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+      if (lower.endsWith('.png')) return 'image/png';
+      if (lower.endsWith('.webp')) return 'image/webp';
+      if (lower.endsWith('.ogg') || lower.endsWith('.oga')) return 'audio/ogg';
+      if (lower.endsWith('.mp3')) return 'audio/mpeg';
+      if (lower.endsWith('.mp4')) return 'video/mp4';
+      if (lower.endsWith('.pdf')) return 'application/pdf';
+      if (cat === MEDIA_PHOTOS) return 'image/jpeg';
+      if (cat === MEDIA_VIDEOS || cat === MEDIA_ROUNDS) return 'video/mp4';
+      if (cat === MEDIA_VOICES) return 'audio/ogg';
+      if (cat === MEDIA_MUSIC) return 'audio/mpeg';
+      if (cat === MEDIA_STICKERS_GIFS) return 'image/webp';
+      return 'application/octet-stream';
+    };
+
+    const host: BackupHostCallbacks = {
       collectChatSettings: (ownerUid, excluded) => {
-        const dialogs = new Set<bigint>(this.keyStore.listChats(ownerUid));
         const settings: BackupChatSetting[] = [];
+        // 1. Global A5 defaults (dialogId === 0n)
+        const gc = this.securityPrefs.getGlobal(ownerUid);
+        let gFlags = 0;
+        if (gc.alwaysEncrypt) gFlags |= CHAT_FLAG_ALWAYS_ENCRYPT;
+        if (gc.noScreenshots) gFlags |= CHAT_FLAG_NO_SCREENSHOTS;
+        if (gc.maxProtection) gFlags |= CHAT_FLAG_MAX_PROTECTION;
+        if (gc.confirmNewDevices) gFlags |= CHAT_FLAG_CONFIRM_DEVICES;
+        settings.push({
+          dialogId: 0n,
+          flags: gFlags,
+          notifyMode: gc.notifyMode,
+          plainTopics: [],
+        });
+
+        // 2. Per-chat settings (keys + explicit A5 overrides)
+        const dialogs = new Set<bigint>([
+          ...this.keyStore.listChats(ownerUid),
+          ...this.securityPrefs.listOverriddenDialogs(ownerUid),
+        ]);
         for (const did of dialogs) {
-          if (excluded.has(did)) continue;
+          if (did === 0n || excluded.has(did)) continue;
           let flags = 0;
           if (this.keyStore.currentForSending(ownerUid, did)) flags |= CHAT_FLAG_SEND;
           if (did > 0n) {
             if (this.noCopy.byMe(ownerUid, did)) flags |= CHAT_FLAG_NO_COPY_ME;
             if (this.noCopy.byThem(ownerUid, did)) flags |= CHAT_FLAG_NO_COPY_THEM;
           }
-          settings.push({ dialogId: did, flags, notifyMode: 0, plainTopics: [] });
+          const ov = this.securityPrefs.getChatOverride(ownerUid, did);
+          flags |= packChatOverrideBits(
+            ov.alwaysEncrypt,
+            ov.noScreenshots,
+            0, // noKeyboardLearning is Android-only
+            ov.maxProtection,
+            ov.confirmNewDevices,
+          );
+          settings.push({
+            dialogId: did,
+            flags,
+            notifyMode: ov.notifyMode,
+            plainTopics: this.keyStore.plainTopicsOf(ownerUid, did),
+          });
         }
         return settings;
       },
@@ -922,12 +1049,54 @@ class SpidergramDesktopRuntime {
         }
         return out;
       },
-      resolveLocalMedia: async (_ownerUid, rec) => {
+      resolveLocalMedia: async (ownerUid, rec, category) => {
         const hex = Array.from(rec.wireId).map((b) => b.toString(16).padStart(2, '0')).join('');
-        return this.restoredBackupBlobs.get(hex)?.bytes;
+        // 1. Check encrypted persistent IndexedDB archive media store (survives restarts!)
+        const persisted = await this.archive.getMediaFile(ownerUid, hex);
+        if (persisted && persisted.data.length > 0) {
+          return persisted.data;
+        }
+        // 2. If relay-only file missing locally, download & decrypt on-the-fly from Yandex Cloud relay!
+        if (rec.relayObjectId && rec.relayObjectId.length === 16) {
+          const desc = unpackMediaDescriptor(rec.body);
+          if (desc && desc.fileKey && desc.fileKey.length === 32) {
+            try {
+              const sizeNum = Number(rec.relayObjectSize && rec.relayObjectSize > 0n
+                ? rec.relayObjectSize
+                : desc.cipherSize);
+              const cipherBytes = await this.relay.downloadAttachment(rec.relayObjectId, sizeNum);
+              const plainBytes = decryptFileBytes(
+                cipherBytes,
+                desc.fileKey,
+                Number(desc.plainSize),
+                Number(desc.realSize),
+              );
+              const fnAttr = desc.attributes.find((a) => a.type === 'filename');
+              const name = fnAttr?.fileName || (category === MEDIA_PHOTOS ? 'photo.jpg' : 'file');
+              await this.archive.putMediaFile(ownerUid, hex, name, desc.mime || guessMime(name, category), plainBytes);
+              return plainBytes;
+            } catch {
+              return undefined;
+            }
+          }
+        }
+        return undefined;
       },
       applyRestoredChatSettings: async (ownerUid, settings) => {
         for (const cs of settings) {
+          if (cs.dialogId === 0n) {
+            const nm = cs.notifyMode >= NOTIFY_NAME_AND_TEXT && cs.notifyMode <= NOTIFY_NOTHING
+              ? cs.notifyMode
+              : NOTIFY_NAME_AND_TEXT;
+            await this.securityPrefs.setGlobal(ownerUid, {
+              alwaysEncrypt: (cs.flags & CHAT_FLAG_ALWAYS_ENCRYPT) !== 0,
+              noScreenshots: (cs.flags & CHAT_FLAG_NO_SCREENSHOTS) !== 0,
+              maxProtection: (cs.flags & CHAT_FLAG_MAX_PROTECTION) !== 0,
+              confirmNewDevices: (cs.flags & CHAT_FLAG_CONFIRM_DEVICES) !== 0,
+              notifyMode: nm,
+            });
+            continue;
+          }
           if (cs.dialogId > 0n) {
             const byMe = (cs.flags & CHAT_FLAG_NO_COPY_ME) !== 0;
             const byThem = (cs.flags & CHAT_FLAG_NO_COPY_THEM) !== 0;
@@ -935,7 +1104,23 @@ class SpidergramDesktopRuntime {
               await this.noCopy.restoreFromBackup(ownerUid, cs.dialogId, byMe, byThem);
             }
           }
+          const curOv = this.securityPrefs.getChatOverride(ownerUid, cs.dialogId);
+          await this.securityPrefs.setChatOverride(ownerUid, cs.dialogId, {
+            ...curOv,
+            alwaysEncrypt: extractChatOverride(cs.flags, CHAT_OV_SHIFT_ALWAYS_ENCRYPT),
+            noScreenshots: extractChatOverride(cs.flags, CHAT_OV_SHIFT_NO_SCREENSHOTS),
+            maxProtection: extractChatOverride(cs.flags, CHAT_OV_SHIFT_MAX_PROTECTION),
+            confirmNewDevices: extractChatOverride(cs.flags, CHAT_OV_SHIFT_CONFIRM_DEVICES),
+            notifyMode: cs.notifyMode >= 0 && cs.notifyMode <= NOTIFY_NOTHING ? cs.notifyMode : curOv.notifyMode,
+          });
+          await this.keyStore.setSendEnabled(ownerUid, cs.dialogId, (cs.flags & CHAT_FLAG_SEND) !== 0);
+          for (const tid of cs.plainTopics) {
+            if (tid > 0n) {
+              await this.keyStore.setTopicPlain(ownerUid, cs.dialogId, tid, true);
+            }
+          }
         }
+        this.refreshWindowScreenProtection();
       },
       applyRestoredVerifiedDevices: async (ownerUid, devices) => {
         for (const vd of devices) {
@@ -944,29 +1129,44 @@ class SpidergramDesktopRuntime {
           }
         }
       },
-      storeRestoredFile: async (_ownerUid, blob) => {
+      storeRestoredFile: async (ownerUid, blob) => {
         const hex = Array.from(blob.id).map((b) => b.toString(16).padStart(2, '0')).join('');
-        this.restoredBackupBlobs.set(hex, { name: blob.name, bytes: blob.data });
+        await this.archive.putMediaFile(ownerUid, hex, blob.name, guessMime(blob.name, blob.category), blob.data);
       },
       deliverToSavedMessages: async (ownerUid, fileName, bytes) => {
         if (!this.rawCallApi || !this.telegramConnected) return undefined;
         const selfId = ownerUid.toString();
         const selfChat = (this.knownPeers.get(selfId) || { id: selfId, type: 'chatTypePrivate' }) as ApiChat;
         const blob = new Blob([bytes.slice().buffer], { type: 'application/octet-stream' });
-        const attachment: ApiAttachment = {
-          blobUrl: URL.createObjectURL(blob),
-          filename: fileName,
-          mimeType: 'application/octet-stream',
-          size: bytes.length,
-          shouldSendAsFile: true,
-          uniqueId: `spbk_${Date.now()}_${fileName}`,
-        };
-        const res = await this.rawCallApi('sendMessage', {
-          chat: selfChat,
-          attachment,
-          isSilent: true,
-        } as MethodArgs<'sendMessage'>[0]) as { id?: number } | undefined;
-        return res?.id;
+        const blobUrl = URL.createObjectURL(blob);
+        try {
+          const attachment: ApiAttachment = {
+            blobUrl,
+            filename: fileName,
+            mimeType: 'application/octet-stream',
+            size: bytes.length,
+            shouldSendAsFile: true,
+            uniqueId: `spbk_${Date.now()}_${fileName}`,
+          };
+          const res = await this.rawCallApi('sendMessage', {
+            chat: selfChat,
+            attachment,
+            isSilent: true,
+          } as MethodArgs<'sendMessage'>[0]) as { id?: number } | undefined;
+          const rawId = res?.id;
+          if (!rawId || rawId <= 0) return undefined;
+          if (Number.isInteger(rawId)) return rawId;
+          // Web A returns a fractional pending localId until updateMessageSendSucceeded delivers the real server msgId!
+          return await new Promise<number | undefined>((resolve) => {
+            const timer = setTimeout(() => {
+              this.pendingBackupDeliveries.delete(rawId);
+              resolve(undefined);
+            }, 120_000);
+            this.pendingBackupDeliveries.set(rawId, { resolve, timer });
+          });
+        } finally {
+          URL.revokeObjectURL(blobUrl);
+        }
       },
       deleteOldSavedMessages: async (ownerUid, msgIds) => {
         if (!this.rawCallApi || !this.telegramConnected || msgIds.length === 0) return;
@@ -979,6 +1179,17 @@ class SpidergramDesktopRuntime {
         } as MethodArgs<'deleteMessages'>[0]).catch(() => undefined);
       },
     };
+    if (isTauriRuntime()) {
+      host.openFolderPartSink = async (_ownerUid, folderPath, fileName) => (
+        openDiskBackupWriter(folderPath, fileName)
+      );
+      host.deleteOldFolderFiles = async (_ownerUid, folderPath, fileNames) => {
+        for (const fn of fileNames) {
+          await deleteDiskBackupFile(folderPath, fn);
+        }
+      };
+    }
+    return host;
   }
 
   getBackupSettings(): BackupSettings {
@@ -987,6 +1198,11 @@ class SpidergramDesktopRuntime {
 
   async updateBackupSettings(next: BackupSettings): Promise<void> {
     await this.backup.saveSettings(this.currentUserId, next);
+    this.notifyUi();
+  }
+
+  async dismissRestorePrompt(): Promise<void> {
+    await this.backup.dismissRestorePrompt(this.currentUserId);
     this.notifyUi();
   }
 
@@ -1001,44 +1217,177 @@ class SpidergramDesktopRuntime {
     return res;
   }
 
-  async restoreBackupParts(partFiles: readonly Uint8Array[], recoveryCode: string): Promise<BackupRestoreResult> {
+  async restoreBackupSources(
+    partSources: readonly BackupPartSource[],
+    recoveryCode: string,
+  ): Promise<BackupRestoreResult> {
     await this.ensureLoaded();
-    const res = await this.backup.restoreFromParts(this.currentUserId, partFiles, recoveryCode, this.makeBackupHost());
+    const uid = this.currentUserId;
+    const res = await this.backup.restoreFromSources(uid, partSources, recoveryCode, this.makeBackupHost());
     if (res.ok && res.relayRecords.length > 0) {
-      // Place relay-only messages at their chronological date positions
-      for (const rec of res.relayRecords) {
-        const webChatId = this.resolveWebChatId(this.currentUserId, rec.dialogId);
-        const wireHex = Array.from(rec.wireId).map((b) => b.toString(16).padStart(2, '0')).join('');
-        const uiId = this.allocateChronologicalRelayId(this.currentUserId, webChatId, wireHex, rec.date);
-        const isMedia = (rec.flags & ARCHIVE_FLAG_IS_MEDIA) !== 0;
-        let text = '';
-        let entities: ApiMessageEntity[] | undefined;
-        if (isMedia) {
-          const desc = unpackMediaDescriptor(rec.body);
-          const cap = desc?.caption || '';
-          const hasBlob = this.restoredBackupBlobs.has(wireHex);
-          text = hasBlob ? (cap || '📎 Восстановленный файл') : (cap ? `📎 Файл не сохранялся в копии\n${cap}` : '📎 Файл не сохранялся в копии');
+      await this.placeRestoredRelayRecords(uid, res.relayRecords);
+    }
+    this.notifyUi();
+    return res;
+  }
+
+  async restoreBackupParts(partFiles: readonly Uint8Array[], recoveryCode: string): Promise<BackupRestoreResult> {
+    return this.restoreBackupSources(partFiles.map(bytesPartSource), recoveryCode);
+  }
+
+  private async placeRestoredRelayRecords(uid: bigint, records: readonly SpiderArchiveRecord[]): Promise<void> {
+    for (const rec of records) {
+      const webChatId = this.resolveWebChatId(uid, rec.dialogId);
+      const wireHex = Array.from(rec.wireId).map((b) => b.toString(16).padStart(2, '0')).join('');
+      if (await this.archive.isRelayPlaced(uid, wireHex)) continue;
+      const uiId = this.allocateChronologicalRelayId(uid, webChatId, wireHex, rec.date);
+      const isMedia = (rec.flags & ARCHIVE_FLAG_IS_MEDIA) !== 0;
+      const isOut = (rec.flags & ARCHIVE_FLAG_OUT) !== 0 || rec.senderId === uid;
+
+      if (isMedia) {
+        const desc = unpackMediaDescriptor(rec.body);
+        const hasPersisted = await this.archive.hasMediaFile(uid, wireHex);
+        if (desc && (hasPersisted || (rec.relayObjectId && rec.relayObjectId.length === 16))) {
+          const { content, meta: mediaMeta } = buildMediaContentFromDescriptor({
+            desc,
+            origDocId: `restored_${wireHex}`,
+            relayObjectId: rec.relayObjectId,
+            relayObjectSize: rec.relayObjectSize ? Number(rec.relayObjectSize) : undefined,
+            msgDate: rec.date,
+          });
+          if (content.text) {
+            const completed = completeSpiderEntities(desc.caption, desc.entities);
+            content.text = toApiFormattedText(desc.caption, completed);
+          }
+          if (mediaMeta) {
+            mediaMeta.wireHex = wireHex;
+            this.mediaMeta.set(mediaMeta.mediaUrl, mediaMeta);
+          }
+          this.msgMeta.set(`${webChatId}:${uiId}`, {
+            encrypted: true,
+            relayOnly: true,
+            wireId: wireHex,
+          });
+          this.msgToWireId.set(`${webChatId}:${uiId}`, wireHex);
+          this.emitUpdate?.({
+            '@type': 'newMessage',
+            chatId: webChatId,
+            id: uiId,
+            message: {
+              id: uiId,
+              chatId: webChatId,
+              date: rec.date,
+              isOutgoing: isOut,
+              senderId: (rec.senderId > 0n ? rec.senderId : uid).toString(),
+              content,
+              replyInfo: rec.replyToMsgId > 0 ? { type: 'message', replyToMsgId: rec.replyToMsgId } : undefined,
+            },
+          });
         } else {
-          const body = unpackBody(rec.body);
-          const formatted = toApiFormattedText(body.text, completeSpiderEntities(body.text, body.entities));
-          text = formatted.text;
-          entities = formatted.entities;
+          const cap = desc?.caption || '';
+          const fallbackText = cap ? `📎 Файл не сохранялся в копии\n${cap}` : '📎 Файл не сохранялся в копии';
+          this.emitSyntheticTextMessage(webChatId, uiId, rec.date, fallbackText, undefined, isOut, wireHex, true, rec.replyToMsgId);
         }
+      } else {
+        const body = unpackBody(rec.body);
+        const formatted = toApiFormattedText(body.text, completeSpiderEntities(body.text, body.entities));
         this.emitSyntheticTextMessage(
           webChatId,
           uiId,
           rec.date,
-          text,
-          entities,
-          (rec.flags & ARCHIVE_FLAG_OUT) !== 0 || rec.senderId === this.currentUserId,
+          formatted.text,
+          formatted.entities,
+          isOut,
           wireHex,
           true,
           rec.replyToMsgId,
         );
       }
+      await this.archive.markRelayPlaced(uid, wireHex);
     }
-    this.notifyUi();
-    return res;
+  }
+
+  /** Probes Saved Messages on fresh install (empty archive) for an existing .spiderbackup file. */
+  async probeSavedMessagesForBackup(ownerUid: bigint = this.currentUserId): Promise<boolean> {
+    if (ownerUid === 0n || !this.rawCallApi || !this.telegramConnected) return false;
+    const uidStr = ownerUid.toString();
+    if (this.probedSavedBackupAccounts.has(uidStr)) return false;
+    const s = this.backup.getSettings(ownerUid);
+    if (s.restorePromptDismissed || s.lastBackupAt > 0 || this.archive.countSync(ownerUid) > 0) {
+      return false;
+    }
+    this.probedSavedBackupAccounts.add(uidStr);
+    try {
+      const selfChat = (this.knownPeers.get(uidStr) || { id: uidStr, type: 'chatTypePrivate' }) as ApiChat;
+      const res = await this.rawCallApi('searchMessagesInChat', {
+        peer: selfChat,
+        type: 'documents',
+        query: BACKUP_FILE_EXTENSION,
+        limit: 5,
+      } as MethodArgs<'searchMessagesInChat'>[0]) as { messages?: ApiMessage[] } | undefined;
+      const found = Boolean(res?.messages?.some((m) => m.content?.document?.fileName?.endsWith(BACKUP_FILE_EXTENSION)));
+      if (found) {
+        const cur = this.backup.getSettings(ownerUid);
+        if (!cur.restorePromptDismissed && this.archive.countSync(ownerUid) === 0) {
+          cur.backupFoundInSavedMessages = true;
+          await this.backup.saveSettings(ownerUid, cur);
+          this.notifyUi();
+        }
+      }
+      return found;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Scans Saved Messages for .spiderhistory packets sent by another own device and imports them. */
+  async checkSavedMessagesHistoryTransfers(ownerUid: bigint = this.currentUserId): Promise<void> {
+    if (ownerUid === 0n || !this.rawCallApi || !this.telegramConnected) return;
+    const uidStr = ownerUid.toString();
+    try {
+      const selfChat = (this.knownPeers.get(uidStr) || { id: uidStr, type: 'chatTypePrivate' }) as ApiChat;
+      const res = await this.rawCallApi('searchMessagesInChat', {
+        peer: selfChat,
+        type: 'documents',
+        query: '.spiderhistory',
+        limit: 10,
+      } as MethodArgs<'searchMessagesInChat'>[0]) as { messages?: ApiMessage[] } | undefined;
+      if (!res?.messages) return;
+      for (const m of res.messages) {
+        await this.tryImportHistoryDocumentMessage(ownerUid, m);
+      }
+    } catch {
+      // Best-effort startup scan
+    }
+  }
+
+  private async tryImportHistoryDocumentMessage(ownerUid: bigint, msg: ApiMessage): Promise<void> {
+    if (ownerUid === 0n || !this.rawCallApi || !msg.id || msg.id <= 0) return;
+    const doc = msg.content?.document;
+    if (!doc?.id || !doc.fileName?.endsWith('.spiderhistory')) return;
+    const key = `${ownerUid}:${msg.id}`;
+    if (this.importedHistoryMsgIds.has(key)) return;
+    this.importedHistoryMsgIds.add(key);
+    try {
+      const dl = await this.rawCallApi('downloadMedia', {
+        url: `document${doc.id}`,
+        mediaFormat: ApiMediaFormat.BlobUrl,
+      }) as { dataBlob?: Blob | string } | undefined;
+      if (!dl?.dataBlob) {
+        this.importedHistoryMsgIds.delete(key);
+        return;
+      }
+      let packet: Uint8Array;
+      if (dl.dataBlob instanceof Blob) {
+        packet = new Uint8Array(await dl.dataBlob.arrayBuffer());
+      } else {
+        const resp = await fetch(dl.dataBlob);
+        packet = new Uint8Array(await resp.arrayBuffer());
+      }
+      await this.importOwnHistoryTransfer(packet);
+    } catch {
+      this.importedHistoryMsgIds.delete(key);
+    }
   }
 
   /** Called by UI when user switches open chat or forum topic. */
@@ -1135,6 +1484,7 @@ class SpidergramDesktopRuntime {
     lastBackupAt: number;
     lastBackupError: string;
     archiveError: string;
+    backupFoundInSavedMessages: boolean;
     myFullCode: string;
   } {
     const uid = this.currentUserId;
@@ -1147,6 +1497,9 @@ class SpidergramDesktopRuntime {
     const lastBackupAt = bSet?.lastBackupAt ?? 0;
     const lastBackupError = bSet?.lastError ?? '';
     const archiveError = uid !== 0n ? (this.archive.keyErrorMessage(uid) ?? '') : '';
+    const backupFoundInSavedMessages = Boolean(
+      uid !== 0n && bSet?.backupFoundInSavedMessages && this.archive.countSync(uid) === 0,
+    );
     const hasBackup = lastBackupAt > 0;
 
     let headline = 'Всё в порядке';
@@ -1156,6 +1509,9 @@ class SpidergramDesktopRuntime {
       needsAttention = true;
     } else if (pendingTotal > 0) {
       headline = `Ждут подтверждения: ${pendingTotal}`;
+      needsAttention = true;
+    } else if (backupFoundInSavedMessages) {
+      headline = 'В Избранном найдена резервная копия';
       needsAttention = true;
     } else if (!hasCode || !hasBackup) {
       headline = 'Сделайте первую копию';
@@ -1176,6 +1532,7 @@ class SpidergramDesktopRuntime {
       lastBackupAt,
       lastBackupError,
       archiveError,
+      backupFoundInSavedMessages,
       myFullCode,
     };
   }
@@ -2656,6 +3013,14 @@ class SpidergramDesktopRuntime {
     });
 
     const wire = sealEnvelope(key.aeadKey, key.keyId, CONTEXT_MESSAGE, wireChat, this.currentUserId, descBytes, true, canPack);
+    // Persist outgoing decrypted attachment bytes in encrypted archive media store for A4 backups
+    if (!params.scheduledAt && this.currentUserId !== 0n) {
+      const outWireHex = wireIdHex(wire);
+      const fnAttr = attributes.find((a) => a.type === 'filename');
+      const outName = fnAttr?.fileName || 'file';
+      const outMime = mime || 'application/octet-stream';
+      void this.archive.putMediaFile(this.currentUserId, outWireHex, outName, outMime, plainBytes);
+    }
     const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
       ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
       : undefined;
@@ -2939,6 +3304,13 @@ class SpidergramDesktopRuntime {
     });
 
     const wire = sealEnvelope(key.aeadKey, key.keyId, CONTEXT_MESSAGE, wireChat, this.currentUserId, descBytes, true, canPack);
+    // Persist outgoing decrypted attachment bytes in encrypted archive media store for A4 backups
+    if (!params.scheduledAt && !(att as { ttlSeconds?: number }).ttlSeconds && this.currentUserId !== 0n) {
+      const outWireHex = wireIdHex(wire);
+      const outName = att.filename || (isPhoto ? 'photo.jpg' : 'file');
+      const outMime = att.mimeType || (isPhoto ? 'image/jpeg' : 'application/octet-stream');
+      void this.archive.putMediaFile(this.currentUserId, outWireHex, outName, outMime, plainBytes);
+    }
     const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
       ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
       : undefined;
@@ -3236,6 +3608,29 @@ class SpidergramDesktopRuntime {
       };
     }
 
+    // Check persistent encrypted archive media store (survives restarts & serves backup-restored files!)
+    if (meta.wireHex && this.currentUserId !== 0n) {
+      const persisted = await this.archive.getMediaFile(this.currentUserId, meta.wireHex);
+      if (persisted && persisted.data.length > 0) {
+        const mime = persisted.mimeType || meta.mime;
+        const blob = new Blob([persisted.data.slice().buffer], { type: mime });
+        this.decryptedMediaCache.set(meta.mediaUrl, { blob, mimeType: mime });
+        if (isStickerEffectRequest) {
+          const effectBytes = extractSpiderStickerEffect(persisted.data);
+          if (!effectBytes) return { handled: true as const, response: undefined };
+          const effectBlob = new Blob([effectBytes.slice().buffer], { type: 'application/x-tgsticker' });
+          return {
+            handled: true as const,
+            response: await this.formatDecryptedMediaResponse(effectBlob, 'application/x-tgsticker', params.mediaFormat),
+          };
+        }
+        return {
+          handled: true as const,
+          response: await this.formatDecryptedMediaResponse(blob, mime, params.mediaFormat),
+        };
+      }
+    }
+
     // Download ciphertext either from Yandex Cloud backup channel or from Telegram
     let cipherBytes: Uint8Array;
     if (meta.relayObjectId && meta.relayObjectSize) {
@@ -3277,6 +3672,9 @@ class SpidergramDesktopRuntime {
 
     const blob = new Blob([plainBytes.slice().buffer], { type: meta.mime });
     this.decryptedMediaCache.set(meta.mediaUrl, { blob, mimeType: meta.mime });
+    if (meta.wireHex && this.currentUserId !== 0n) {
+      void this.archive.putMediaFile(this.currentUserId, meta.wireHex, meta.fileName || 'file', meta.mime, plainBytes);
+    }
     if (isStickerEffectRequest) {
       const effectBytes = extractSpiderStickerEffect(plainBytes);
       if (!effectBytes) return { handled: true as const, response: undefined };
@@ -3427,9 +3825,34 @@ class SpidergramDesktopRuntime {
           this.decryptApiMessageInPlace(m);
           if (update['@type'] === 'updateMessageSendSucceeded') {
             this.flushPendingOutgoingNotes(m);
+            const localId = (update as { localId?: number }).localId;
+            if (typeof localId === 'number') {
+              const pending = this.pendingBackupDeliveries.get(localId);
+              if (pending && Number.isInteger(m.id) && m.id > 0) {
+                clearTimeout(pending.timer);
+                this.pendingBackupDeliveries.delete(localId);
+                pending.resolve(m.id);
+              }
+            }
+          }
+          if (this.currentUserId !== 0n && m.chatId === this.currentUserId.toString()
+            && m.content?.document?.fileName?.endsWith('.spiderhistory')) {
+            void this.tryImportHistoryDocumentMessage(this.currentUserId, m);
           }
         }
         break;
+      case 'updateMessageSendFailed': {
+        const failedLocalId = (update as { localId?: number }).localId;
+        if (typeof failedLocalId === 'number') {
+          const pending = this.pendingBackupDeliveries.get(failedLocalId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingBackupDeliveries.delete(failedLocalId);
+            pending.resolve(undefined);
+          }
+        }
+        break;
+      }
       case 'updateMessage':
       case 'updateScheduledMessage':
         if (update.message && update.chatId && update.id) {
@@ -3987,6 +4410,7 @@ class SpidergramDesktopRuntime {
       }
       msg.content = content;
       if (mediaMeta) {
+        mediaMeta.wireHex = wid;
         this.mediaMeta.set(mediaMeta.mediaUrl, mediaMeta);
       }
       this.applyExtras(msg, desc.extras, ownerUid, dialogId, wChat, senderUid, meta);

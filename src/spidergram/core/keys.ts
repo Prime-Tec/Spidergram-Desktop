@@ -307,6 +307,11 @@ export class SpiderKeyStore {
     return Boolean(this.accounts.get(ownerUid)?.plainTopics.get(dialogId)?.has(topicId));
   }
 
+  plainTopicsOf(ownerUid: bigint, dialogId: bigint): bigint[] {
+    const set = this.accounts.get(ownerUid)?.plainTopics.get(dialogId);
+    return set ? Array.from(set) : [];
+  }
+
   async setTopicPlain(ownerUid: bigint, dialogId: bigint, topicId: bigint, plain: boolean): Promise<void> {
     if (ownerUid === 0n || topicId === 0n) return;
     const rec = this.getOrCreateAccount(ownerUid);

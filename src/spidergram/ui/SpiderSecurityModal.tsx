@@ -112,6 +112,19 @@ const SpiderSecurityModal = ({ onClose }: OwnProps) => {
             >
               Подтвердить устройство
             </button>
+          ) : summary.backupFoundInSavedMessages ? (
+            <div style="display:flex;gap:0.45rem;justify-content:center;">
+              <button type="button" className="spider-btn" onClick={() => setShowBackup(true)}>
+                Восстановить копию
+              </button>
+              <button
+                type="button"
+                className="spider-btn secondary"
+                onClick={() => void spidergramRuntime.dismissRestorePrompt()}
+              >
+                Не сейчас
+              </button>
+            </div>
           ) : !summary.hasRecoveryCode || !summary.hasBackup ? (
             <button type="button" className="spider-btn" onClick={() => setShowBackup(true)}>
               {summary.hasRecoveryCode ? 'Создать первую копию' : 'Настроить копию'}
