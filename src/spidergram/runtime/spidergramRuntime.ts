@@ -163,9 +163,20 @@ import {
   reactionToTagKey,
   type RelayDeliveredMessage,
   type RelayStatus,
+  type BackupChatSetting,
+  type BackupCreateResult,
+  type BackupEstimate,
+  type BackupHostCallbacks,
+  type BackupRestoreResult,
+  type BackupSettings,
+  type BackupVerifiedDevice,
+  CHAT_FLAG_NO_COPY_ME,
+  CHAT_FLAG_NO_COPY_THEM,
+  CHAT_FLAG_SEND,
   SpiderArchiveStore,
   SpiderAutoEngine,
   SpiderAvatarsManager,
+  SpiderBackupManager,
   SpiderBoardsManager,
   SpiderCircleEngine,
   spiderDialogIdToWebChatId,
@@ -268,6 +279,7 @@ class SpidergramDesktopRuntime {
   readonly keyStore = new SpiderKeyStore(this.store);
   readonly capsStore = new SpiderCapsStore(this.store);
   readonly archive = new SpiderArchiveStore(this.store);
+  readonly backup = new SpiderBackupManager(this.store, this.archive);
   readonly boards = new SpiderBoardsManager();
   readonly noCopy = new SpiderNoCopyManager(this.store);
   readonly ghost = new SpiderGhostEngine(this.store);
@@ -316,6 +328,8 @@ class SpidergramDesktopRuntime {
   private relayFractionalSeq = 1;
   /** Decrypted blob URLs cache */
   private readonly decryptedMediaCache = new Map<string, { blob: Blob; mimeType: string }>();
+  /** Embedded media blobs restored from .spiderbackup, keyed by wireHex */
+  private readonly restoredBackupBlobs = new Map<string, { name: string; bytes: Uint8Array }>();
   /** Plain messages indexed by "chatId:msgId" and by note tagHex/nameHex for live SpiderNotes updates */
   private readonly plainMessages = new Map<string, ApiMessage>();
   private readonly noteKeyToMsgKeys = new Map<string, Set<string>>();
@@ -656,6 +670,7 @@ class SpidergramDesktopRuntime {
         this.auto.ensureIdentity(next),
         this.circle.ensureIdentity(next),
         this.archive.loadAccount(next),
+        this.backup.loadAccount(next),
       ]);
       this.relay.setContext({ ownerUid: next, telegramConnected: this.telegramConnected });
       this.relay.start();
@@ -674,7 +689,10 @@ class SpidergramDesktopRuntime {
     this.circle.stopPolling();
     this.avatars.clear();
     await this.archive.forgetAccount(uid);
+    await this.backup.forgetAccount(uid);
     await this.keyStore.forgetAccount(uid);
+    await this.noCopy.forgetAccount(uid);
+    this.restoredBackupBlobs.clear();
     if (uid === this.currentUserId) {
       this.currentUserId = 0n;
     }
@@ -760,6 +778,164 @@ class SpidergramDesktopRuntime {
     } finally {
       this.backfillRunning.delete(uidStr);
     }
+  }
+
+  // ---- A4 Encrypted Backup API (UI & scheduler) ----
+
+  private makeBackupHost(): BackupHostCallbacks {
+    return {
+      collectChatSettings: (ownerUid, excluded) => {
+        const dialogs = new Set<bigint>(this.keyStore.listChats(ownerUid));
+        const settings: BackupChatSetting[] = [];
+        for (const did of dialogs) {
+          if (excluded.has(did)) continue;
+          let flags = 0;
+          if (this.keyStore.currentForSending(ownerUid, did)) flags |= CHAT_FLAG_SEND;
+          if (did > 0n) {
+            if (this.noCopy.byMe(ownerUid, did)) flags |= CHAT_FLAG_NO_COPY_ME;
+            if (this.noCopy.byThem(ownerUid, did)) flags |= CHAT_FLAG_NO_COPY_THEM;
+          }
+          settings.push({ dialogId: did, flags, notifyMode: 0, plainTopics: [] });
+        }
+        return settings;
+      },
+      collectVerifiedDevices: (ownerUid, excluded) => {
+        const out: BackupVerifiedDevice[] = [];
+        for (const did of this.keyStore.listChats(ownerUid)) {
+          if (excluded.has(did)) continue;
+          for (const dv of this.auto.listDevices(ownerUid, did)) {
+            if (!dv.verified) continue;
+            const pub = this.auto.getDeviceEd25519Public(dv.deviceKey);
+            if (!pub) continue;
+            out.push({
+              dialogId: did,
+              userId: dv.userId,
+              deviceId: dv.deviceId,
+              verified: true,
+              ed25519Public: pub,
+              label: dv.code,
+            });
+          }
+        }
+        return out;
+      },
+      resolveLocalMedia: async (_ownerUid, rec) => {
+        const hex = Array.from(rec.wireId).map((b) => b.toString(16).padStart(2, '0')).join('');
+        return this.restoredBackupBlobs.get(hex)?.bytes;
+      },
+      applyRestoredChatSettings: async (ownerUid, settings) => {
+        for (const cs of settings) {
+          if (cs.dialogId > 0n) {
+            const byMe = (cs.flags & CHAT_FLAG_NO_COPY_ME) !== 0;
+            const byThem = (cs.flags & CHAT_FLAG_NO_COPY_THEM) !== 0;
+            if (byMe || byThem) {
+              await this.noCopy.restoreFromBackup(ownerUid, cs.dialogId, byMe, byThem);
+            }
+          }
+        }
+      },
+      applyRestoredVerifiedDevices: async (ownerUid, devices) => {
+        for (const vd of devices) {
+          if (vd.verified && vd.ed25519Public.length > 0) {
+            await this.auto.restoreVerifiedDevice(ownerUid, vd.dialogId, vd.userId, vd.deviceId, vd.ed25519Public);
+          }
+        }
+      },
+      storeRestoredFile: async (_ownerUid, blob) => {
+        const hex = Array.from(blob.id).map((b) => b.toString(16).padStart(2, '0')).join('');
+        this.restoredBackupBlobs.set(hex, { name: blob.name, bytes: blob.data });
+      },
+      deliverToSavedMessages: async (ownerUid, fileName, bytes) => {
+        if (!this.rawCallApi || !this.telegramConnected) return undefined;
+        const selfId = ownerUid.toString();
+        const selfChat = (this.knownPeers.get(selfId) || { id: selfId, type: 'chatTypePrivate' }) as ApiChat;
+        const blob = new Blob([bytes.slice().buffer], { type: 'application/octet-stream' });
+        const attachment: ApiAttachment = {
+          blobUrl: URL.createObjectURL(blob),
+          filename: fileName,
+          mimeType: 'application/octet-stream',
+          size: bytes.length,
+          shouldSendAsFile: true,
+          uniqueId: `spbk_${Date.now()}_${fileName}`,
+        };
+        const res = await this.rawCallApi('sendMessage', {
+          chat: selfChat,
+          attachment,
+          isSilent: true,
+        } as MethodArgs<'sendMessage'>[0]) as { id?: number } | undefined;
+        return res?.id;
+      },
+      deleteOldSavedMessages: async (ownerUid, msgIds) => {
+        if (!this.rawCallApi || !this.telegramConnected || msgIds.length === 0) return;
+        const selfId = ownerUid.toString();
+        const selfChat = (this.knownPeers.get(selfId) || { id: selfId, type: 'chatTypePrivate' }) as ApiChat;
+        await this.rawCallApi('deleteMessages', {
+          chat: selfChat,
+          messageIds: msgIds,
+          shouldDeleteForAll: true,
+        } as MethodArgs<'deleteMessages'>[0]).catch(() => undefined);
+      },
+    };
+  }
+
+  getBackupSettings(): BackupSettings {
+    return this.backup.getSettings(this.currentUserId);
+  }
+
+  async updateBackupSettings(next: BackupSettings): Promise<void> {
+    await this.backup.saveSettings(this.currentUserId, next);
+    this.notifyUi();
+  }
+
+  async estimateBackup(): Promise<BackupEstimate> {
+    return this.backup.estimateBackup(this.currentUserId);
+  }
+
+  async createBackupNow(manual = true): Promise<BackupCreateResult> {
+    await this.ensureLoaded();
+    const res = await this.backup.createBackup(this.currentUserId, this.makeBackupHost(), { manual });
+    this.notifyUi();
+    return res;
+  }
+
+  async restoreBackupParts(partFiles: readonly Uint8Array[], recoveryCode: string): Promise<BackupRestoreResult> {
+    await this.ensureLoaded();
+    const res = await this.backup.restoreFromParts(this.currentUserId, partFiles, recoveryCode, this.makeBackupHost());
+    if (res.ok && res.relayRecords.length > 0) {
+      // Place relay-only messages at their chronological date positions
+      for (const rec of res.relayRecords) {
+        const webChatId = this.resolveWebChatId(this.currentUserId, rec.dialogId);
+        const wireHex = Array.from(rec.wireId).map((b) => b.toString(16).padStart(2, '0')).join('');
+        const uiId = this.allocateChronologicalRelayId(this.currentUserId, webChatId, wireHex, rec.date);
+        const isMedia = (rec.flags & ARCHIVE_FLAG_IS_MEDIA) !== 0;
+        let text = '';
+        let entities: ApiMessageEntity[] | undefined;
+        if (isMedia) {
+          const desc = unpackMediaDescriptor(rec.body);
+          const cap = desc?.caption || '';
+          const hasBlob = this.restoredBackupBlobs.has(wireHex);
+          text = hasBlob ? (cap || '📎 Восстановленный файл') : (cap ? `📎 Файл не сохранялся в копии\n${cap}` : '📎 Файл не сохранялся в копии');
+        } else {
+          const body = unpackBody(rec.body);
+          const formatted = toApiFormattedText(body.text, completeSpiderEntities(body.text, body.entities));
+          text = formatted.text;
+          entities = formatted.entities;
+        }
+        this.emitSyntheticTextMessage(
+          webChatId,
+          uiId,
+          rec.date,
+          text,
+          entities,
+          (rec.flags & ARCHIVE_FLAG_OUT) !== 0 || rec.senderId === this.currentUserId,
+          wireHex,
+          true,
+          rec.replyToMsgId,
+        );
+      }
+    }
+    this.notifyUi();
+    return res;
   }
 
   /** Called by UI when user switches open chat or forum topic. */

@@ -838,6 +838,33 @@ export class SpiderAutoEngine {
     return st.enabled || st.announcedAt > 0n || st.heldKeys.length > 0 || st.members.size > 0;
   }
 
+  /** Public Ed25519 key of a known device (for A4 backup; never returns private keys). */
+  getDeviceEd25519Public(deviceKey: string): Uint8Array | undefined {
+    const b = this.devices.get(deviceKey);
+    return b ? b.ed25519.slice() : undefined;
+  }
+
+  /** Restores a locally verified device mark (public key only) from an authenticated backup. */
+  async restoreVerifiedDevice(
+    ownerUid: bigint,
+    dialogId: bigint,
+    userId: bigint,
+    deviceId: bigint,
+    ed25519Public: Uint8Array,
+  ): Promise<void> {
+    if (ownerUid === 0n || dialogId === 0n || userId === 0n || deviceId === 0n || ed25519Public.length === 0) return;
+    await this.load();
+    const dk = `${userId}:${deviceId}`;
+    const existing = this.devices.get(dk);
+    if (existing && (existing.ed25519.length !== ed25519Public.length
+      || existing.ed25519.some((v, i) => v !== ed25519Public[i]))) {
+      return; // Public key mismatch: never mark a different device verified
+    }
+    const st = this.getOrCreateChat(ownerUid, dialogId);
+    st.verified.add(dk);
+    await this.persist();
+  }
+
   /** Helper exposing ownerHasOtherTrusted for UI warnings. */
   hasOwnerOtherTrusted(ownerUid: bigint, dialogId: bigint, dk: string): boolean {
     const trust = this.computeChatTrust(ownerUid, dialogId);

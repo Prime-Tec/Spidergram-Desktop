@@ -88,6 +88,23 @@ export class SpiderNoCopyManager {
     return rule;
   }
 
+  /** Restores private-chat no-copy rules from an authenticated backup without sending messages. */
+  async restoreFromBackup(ownerUid: bigint, dialogId: bigint, byMe: boolean, byThem: boolean): Promise<void> {
+    if (ownerUid === 0n || dialogId <= 0n) return;
+    await this.load();
+    const nowSec = Math.floor(Date.now() / 1000);
+    let changed = false;
+    if (byMe && !this.byMe(ownerUid, dialogId)) {
+      this.rules.set(this.key(ownerUid, dialogId, true), { on: true, changed: nowSec });
+      changed = true;
+    }
+    if (byThem && !this.byThem(ownerUid, dialogId)) {
+      this.rules.set(this.key(ownerUid, dialogId, false), { on: true, changed: nowSec });
+      changed = true;
+    }
+    if (changed) await this.persist();
+  }
+
   async forgetAccount(ownerUid: bigint): Promise<void> {
     const prefix = `${ownerUid}_`;
     let changed = false;
