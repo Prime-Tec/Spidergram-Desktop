@@ -707,7 +707,7 @@ export class SpiderBackupManager {
     // Filter out relay-only records that were already placed previously (prevents duplicates on repeat restore!)
     const relayRecords: SpiderArchiveRecord[] = [];
     for (const r of allRecords) {
-      if ((r.flags & ARCHIVE_FLAG_RELAY_ONLY) === 0 && r.msgId > 0) continue;
+      if ((r.flags & ARCHIVE_FLAG_RELAY_ONLY) === 0 || r.msgId > 0) continue;
       const wireHex = toHex(r.wireId);
       if (await this.archive.isRelayPlaced(ownerUid, wireHex)) continue;
       relayRecords.push(r);

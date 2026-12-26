@@ -46,7 +46,7 @@ export interface BackfillDialogState {
 }
 
 export interface ArchiveBackend {
-  putRow(ownerUid: bigint, row: StoredArchiveRow, replaceSameDialogMsg: boolean): Promise<void>;
+  putRow(ownerUid: bigint, row: StoredArchiveRow, replaceSameDialogMsg: boolean, replacesWireHex?: string): Promise<void>;
   getRow(ownerUid: bigint, wireHex: string): Promise<StoredArchiveRow | undefined>;
   getAllRows(ownerUid: bigint): Promise<StoredArchiveRow[]>;
   importRowsAtomic(ownerUid: bigint, rows: StoredArchiveRow[]): Promise<number>;
@@ -112,7 +112,7 @@ export class IndexedDbArchiveBackend implements ArchiveBackend {
     return promise;
   }
 
-  async putRow(ownerUid: bigint, row: StoredArchiveRow, replaceSameDialogMsg: boolean): Promise<void> {
+  async putRow(ownerUid: bigint, row: StoredArchiveRow, replaceSameDialogMsg: boolean, replacesWireHex?: string): Promise<void> {
     const db = await this.openDb(ownerUid);
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_RECORDS, 'readwrite');
@@ -121,6 +121,9 @@ export class IndexedDbArchiveBackend implements ArchiveBackend {
       tx.onerror = () => reject(tx.error ?? new Error('idb tx failed'));
       tx.onabort = () => reject(tx.error ?? new Error('idb tx aborted'));
 
+      if (replacesWireHex && replacesWireHex !== row.wireHex) {
+        store.delete(replacesWireHex);
+      }
       if (replaceSameDialogMsg && row.msgId > 0) {
         const idx = store.index('by_dialog_msg');
         const range = IDBKeyRange.only([row.dialogId, row.msgId]);
@@ -456,11 +459,14 @@ export class MemoryWalArchiveBackend implements ArchiveBackend {
     return m;
   }
 
-  async putRow(ownerUid: bigint, row: StoredArchiveRow, replaceSameDialogMsg: boolean): Promise<void> {
+  async putRow(ownerUid: bigint, row: StoredArchiveRow, replaceSameDialogMsg: boolean, replacesWireHex?: string): Promise<void> {
     const m = this.mapOf(ownerUid);
     // Stage copy-on-write snapshot to mimic atomic WAL commit
     const staged = new Map(m);
     this.hook('before_wal_write');
+    if (replacesWireHex && replacesWireHex !== row.wireHex) {
+      staged.delete(replacesWireHex);
+    }
     if (replaceSameDialogMsg && row.msgId > 0) {
       for (const [k, v] of staged.entries()) {
         if (v.dialogId === row.dialogId && v.msgId === row.msgId && k !== row.wireHex) {
@@ -635,6 +641,8 @@ export class SpiderArchiveStore {
   private readonly memCache = new Map<string, Map<string, SpiderArchiveRecord>>();
   private readonly completedDialogs = new Map<string, Set<string>>();
   private readonly keyErrors = new Map<string, string>();
+  private readonly writeErrors = new Map<string, string>();
+  private readonly writeChains = new Map<string, Promise<unknown>>();
   private readonly loadedAccounts = new Set<string>();
   private readonly loadPromises = new Map<string, Promise<void>>();
   private readonly backend: ArchiveBackend;
@@ -649,6 +657,48 @@ export class SpiderArchiveStore {
 
   keyErrorMessage(ownerUid: bigint): string | undefined {
     return ownerUid === 0n ? undefined : this.keyErrors.get(ownerUid.toString());
+  }
+
+  hasWriteError(ownerUid: bigint): boolean {
+    return ownerUid !== 0n && this.writeErrors.has(ownerUid.toString());
+  }
+
+  lastWriteError(ownerUid: bigint): string | undefined {
+    return ownerUid === 0n ? undefined : this.writeErrors.get(ownerUid.toString());
+  }
+
+  reportWriteError(ownerUid: bigint, err: unknown): void {
+    if (ownerUid === 0n) return;
+    const msg = err instanceof Error ? err.message : String(err ?? 'archive write error');
+    this.writeErrors.set(ownerUid.toString(), msg);
+  }
+
+  /** Serialises all mutations for one account in strict FIFO order; a failed op never breaks the queue. */
+  private enqueueWrite<T>(ownerUid: bigint, task: () => Promise<T>): Promise<T> {
+    const uidStr = ownerUid.toString();
+    const prev = this.writeChains.get(uidStr) ?? Promise.resolve();
+    const next = prev.then(task, task);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.writeChains.set(uidStr, tail);
+    void tail.finally(() => {
+      if (this.writeChains.get(uidStr) === tail) {
+        this.writeChains.delete(uidStr);
+      }
+    });
+    return next;
+  }
+
+  /** Waits for all queued writes of this account to finish; returns true if no key/write error is active. */
+  async flush(ownerUid: bigint): Promise<boolean> {
+    if (ownerUid === 0n || this.hasKeyError(ownerUid)) return false;
+    const pending = this.writeChains.get(ownerUid.toString());
+    if (pending) {
+      await pending;
+    }
+    return !this.hasKeyError(ownerUid) && !this.hasWriteError(ownerUid);
   }
 
   private async getOrCreateKey(ownerUid: bigint): Promise<Uint8Array> {
@@ -741,6 +791,12 @@ export class SpiderArchiveStore {
   }
 
   async get(ownerUid: bigint, wireHex: string): Promise<SpiderArchiveRecord | undefined> {
+    const pending = this.writeChains.get(ownerUid.toString());
+    if (pending) await pending;
+    return this.getUnlocked(ownerUid, wireHex);
+  }
+
+  private async getUnlocked(ownerUid: bigint, wireHex: string): Promise<SpiderArchiveRecord | undefined> {
     const cached = this.getSync(ownerUid, wireHex);
     if (cached) return cached;
     const key = await this.getOrCreateKey(ownerUid);
@@ -755,150 +811,218 @@ export class SpiderArchiveStore {
     return rec;
   }
 
-  async put(ownerUid: bigint, record: SpiderArchiveRecord): Promise<void> {
-    if (ownerUid === 0n || record.wireId.length !== ARCHIVE_WIRE_ID_BYTES) return;
-    const key = await this.getOrCreateKey(ownerUid);
-    const wireHex = toHex(record.wireId);
-    const blob = sealArchiveRecord(key, ownerUid, record);
-    const row: StoredArchiveRow = {
-      wireHex,
-      dialogId: record.dialogId.toString(),
-      isChannel: recordChannelState(record),
-      topicId: record.topicId.toString(),
-      msgId: record.msgId,
-      senderId: record.senderId.toString(),
-      date: record.date,
-      flags: record.flags,
-      blob,
-    };
-    await this.backend.putRow(ownerUid, row, record.msgId > 0);
-    const m = this.memOf(ownerUid);
-    if (record.msgId > 0) {
-      for (const [k, existing] of m.entries()) {
-        if (existing.dialogId === record.dialogId && existing.msgId === record.msgId && k !== wireHex) {
-          m.delete(k);
-        }
+  async findByDialogMsg(ownerUid: bigint, dialogId: bigint, msgId: number): Promise<SpiderArchiveRecord | undefined> {
+    if (ownerUid === 0n || dialogId === 0n || msgId <= 0) return undefined;
+    const pending = this.writeChains.get(ownerUid.toString());
+    if (pending) await pending;
+    const m = this.memCache.get(ownerUid.toString());
+    if (m) {
+      for (const rec of m.values()) {
+        if (rec.dialogId === dialogId && rec.msgId === msgId) return rec;
       }
     }
-    m.set(wireHex, record);
+    await this.loadAccount(ownerUid);
+    const loaded = this.memCache.get(ownerUid.toString());
+    if (loaded) {
+      for (const rec of loaded.values()) {
+        if (rec.dialogId === dialogId && rec.msgId === msgId) return rec;
+      }
+    }
+    return undefined;
+  }
+
+  async put(ownerUid: bigint, record: SpiderArchiveRecord, opts?: { replacesWireHex?: string }): Promise<void> {
+    if (ownerUid === 0n || record.wireId.length !== ARCHIVE_WIRE_ID_BYTES) return;
+    return this.enqueueWrite(ownerUid, () => this.putUnlocked(ownerUid, record, opts?.replacesWireHex));
+  }
+
+  private async putUnlocked(ownerUid: bigint, record: SpiderArchiveRecord, replacesWireHex?: string): Promise<void> {
+    try {
+      const key = await this.getOrCreateKey(ownerUid);
+      const wireHex = toHex(record.wireId);
+      const normReplace = replacesWireHex && replacesWireHex !== wireHex ? replacesWireHex : undefined;
+      const blob = sealArchiveRecord(key, ownerUid, record);
+      const row: StoredArchiveRow = {
+        wireHex,
+        dialogId: record.dialogId.toString(),
+        isChannel: recordChannelState(record),
+        topicId: record.topicId.toString(),
+        msgId: record.msgId,
+        senderId: record.senderId.toString(),
+        date: record.date,
+        flags: record.flags,
+        blob,
+      };
+      await this.backend.putRow(ownerUid, row, record.msgId > 0, normReplace);
+      const m = this.memOf(ownerUid);
+      if (normReplace) {
+        m.delete(normReplace);
+      }
+      if (record.msgId > 0) {
+        for (const [k, existing] of m.entries()) {
+          if (existing.dialogId === record.dialogId && existing.msgId === record.msgId && k !== wireHex) {
+            m.delete(k);
+          }
+        }
+      }
+      m.set(wireHex, record);
+      this.writeErrors.delete(ownerUid.toString());
+    } catch (err) {
+      this.reportWriteError(ownerUid, err);
+      throw err;
+    }
   }
 
   async updateMsgId(ownerUid: bigint, wireHex: string, dialogId: bigint, msgId: number): Promise<void> {
     if (ownerUid === 0n || msgId <= 0) return;
-    const existing = await this.get(ownerUid, wireHex);
-    if (!existing) return;
-    if (existing.msgId === msgId && (existing.flags & ARCHIVE_FLAG_RELAY_ONLY) === 0) return;
-    const updated: SpiderArchiveRecord = {
-      ...existing,
-      dialogId,
-      msgId,
-      flags: existing.flags & ~ARCHIVE_FLAG_RELAY_ONLY,
-      lockKind: existing.lockKind === ARCHIVE_LOCK_RELAY_ONLY ? ARCHIVE_LOCK_TELEGRAM : existing.lockKind,
-    };
-    await this.put(ownerUid, updated);
+    return this.enqueueWrite(ownerUid, async () => {
+      const existing = await this.getUnlocked(ownerUid, wireHex);
+      if (!existing) return;
+      if (existing.msgId === msgId && (existing.flags & ARCHIVE_FLAG_RELAY_ONLY) === 0 && existing.dialogId === dialogId) return;
+      const updated: SpiderArchiveRecord = {
+        ...existing,
+        dialogId,
+        msgId,
+        flags: existing.flags & ~ARCHIVE_FLAG_RELAY_ONLY,
+        lockKind: existing.lockKind === ARCHIVE_LOCK_RELAY_ONLY ? ARCHIVE_LOCK_TELEGRAM : existing.lockKind,
+      };
+      await this.putUnlocked(ownerUid, updated);
+    });
   }
 
   async deleteByWireHexes(ownerUid: bigint, wireHexes: string[]): Promise<void> {
     if (ownerUid === 0n || wireHexes.length === 0) return;
-    await this.backend.deleteByWireHexes(ownerUid, wireHexes);
-    await this.backend.deleteMediaBlobs(ownerUid, wireHexes);
-    const m = this.memCache.get(ownerUid.toString());
-    if (m) {
-      for (const h of wireHexes) m.delete(h);
-    }
+    return this.enqueueWrite(ownerUid, async () => {
+      await this.backend.deleteByWireHexes(ownerUid, wireHexes);
+      await this.backend.deleteMediaBlobs(ownerUid, wireHexes);
+      const m = this.memCache.get(ownerUid.toString());
+      if (m) {
+        for (const h of wireHexes) m.delete(h);
+      }
+    });
   }
 
   async deleteByMsgIds(ownerUid: bigint, dialogId: bigint | undefined, msgIds: number[]): Promise<void> {
     if (ownerUid === 0n || msgIds.length === 0) return;
-    const toDropFiles: string[] = [];
-    const m = this.memCache.get(ownerUid.toString());
-    if (m) {
-      const set = new Set(msgIds);
-      for (const [k, v] of m.entries()) {
-        if (!set.has(v.msgId)) continue;
-        // Item 12: when dialogId is undefined (DM/basic-group delete), ONLY touch confirmed non-channel (0).
-        if (dialogId !== undefined ? v.dialogId === dialogId : recordChannelState(v) === 0) {
-          m.delete(k);
-          toDropFiles.push(k);
+    return this.enqueueWrite(ownerUid, async () => {
+      const toDropFiles: string[] = [];
+      const toDeleteKeys: string[] = [];
+      const m = this.memCache.get(ownerUid.toString());
+      if (m) {
+        const set = new Set(msgIds);
+        for (const [k, v] of m.entries()) {
+          if (!set.has(v.msgId)) continue;
+          // Item 12: when dialogId is undefined (DM/basic-group delete), ONLY touch confirmed non-channel (0).
+          if (dialogId !== undefined ? v.dialogId === dialogId : recordChannelState(v) === 0) {
+            toDeleteKeys.push(k);
+            toDropFiles.push(k);
+          }
         }
       }
-    }
-    await this.backend.deleteByMsgIds(ownerUid, dialogId, msgIds);
-    if (toDropFiles.length > 0) {
-      await this.backend.deleteMediaBlobs(ownerUid, toDropFiles);
-    }
+      await this.backend.deleteByMsgIds(ownerUid, dialogId, msgIds);
+      if (toDropFiles.length > 0) {
+        await this.backend.deleteMediaBlobs(ownerUid, toDropFiles);
+      }
+      if (m) {
+        for (const k of toDeleteKeys) m.delete(k);
+      }
+    });
   }
 
   async deleteUpToMsgId(ownerUid: bigint, dialogId: bigint, maxMsgId: number): Promise<void> {
     if (ownerUid === 0n || maxMsgId <= 0) return;
-    const toDropFiles: string[] = [];
-    const m = this.memCache.get(ownerUid.toString());
-    if (m) {
-      for (const [k, v] of m.entries()) {
-        if (v.dialogId === dialogId && v.msgId > 0 && v.msgId <= maxMsgId) {
-          m.delete(k);
-          toDropFiles.push(k);
+    return this.enqueueWrite(ownerUid, async () => {
+      const toDropFiles: string[] = [];
+      const toDeleteKeys: string[] = [];
+      const m = this.memCache.get(ownerUid.toString());
+      if (m) {
+        for (const [k, v] of m.entries()) {
+          if (v.dialogId === dialogId && v.msgId > 0 && v.msgId <= maxMsgId) {
+            toDeleteKeys.push(k);
+            toDropFiles.push(k);
+          }
         }
       }
-    }
-    await this.backend.deleteUpToMsgId(ownerUid, dialogId, maxMsgId);
-    if (toDropFiles.length > 0) {
-      await this.backend.deleteMediaBlobs(ownerUid, toDropFiles);
-    }
+      await this.backend.deleteUpToMsgId(ownerUid, dialogId, maxMsgId);
+      if (toDropFiles.length > 0) {
+        await this.backend.deleteMediaBlobs(ownerUid, toDropFiles);
+      }
+      if (m) {
+        for (const k of toDeleteKeys) m.delete(k);
+      }
+    });
   }
 
   async deleteBySender(ownerUid: bigint, dialogId: bigint, senderId: bigint): Promise<void> {
     if (ownerUid === 0n) return;
-    const toDropFiles: string[] = [];
-    const m = this.memCache.get(ownerUid.toString());
-    if (m) {
-      for (const [k, v] of m.entries()) {
-        if (v.dialogId === dialogId && v.senderId === senderId) {
-          m.delete(k);
-          toDropFiles.push(k);
+    return this.enqueueWrite(ownerUid, async () => {
+      const toDropFiles: string[] = [];
+      const toDeleteKeys: string[] = [];
+      const m = this.memCache.get(ownerUid.toString());
+      if (m) {
+        for (const [k, v] of m.entries()) {
+          if (v.dialogId === dialogId && v.senderId === senderId) {
+            toDeleteKeys.push(k);
+            toDropFiles.push(k);
+          }
         }
       }
-    }
-    await this.backend.deleteBySender(ownerUid, dialogId, senderId);
-    if (toDropFiles.length > 0) {
-      await this.backend.deleteMediaBlobs(ownerUid, toDropFiles);
-    }
+      await this.backend.deleteBySender(ownerUid, dialogId, senderId);
+      if (toDropFiles.length > 0) {
+        await this.backend.deleteMediaBlobs(ownerUid, toDropFiles);
+      }
+      if (m) {
+        for (const k of toDeleteKeys) m.delete(k);
+      }
+    });
   }
 
   async deleteDialog(ownerUid: bigint, dialogId: bigint): Promise<void> {
     if (ownerUid === 0n) return;
-    const toDropFiles: string[] = [];
-    const m = this.memCache.get(ownerUid.toString());
-    if (m) {
-      for (const [k, v] of m.entries()) {
-        if (v.dialogId === dialogId) {
-          m.delete(k);
-          toDropFiles.push(k);
+    return this.enqueueWrite(ownerUid, async () => {
+      const toDropFiles: string[] = [];
+      const toDeleteKeys: string[] = [];
+      const m = this.memCache.get(ownerUid.toString());
+      if (m) {
+        for (const [k, v] of m.entries()) {
+          if (v.dialogId === dialogId) {
+            toDeleteKeys.push(k);
+            toDropFiles.push(k);
+          }
         }
       }
-    }
-    await this.backend.deleteDialog(ownerUid, dialogId);
-    if (toDropFiles.length > 0) {
-      await this.backend.deleteMediaBlobs(ownerUid, toDropFiles);
-    }
+      await this.backend.deleteDialog(ownerUid, dialogId);
+      if (toDropFiles.length > 0) {
+        await this.backend.deleteMediaBlobs(ownerUid, toDropFiles);
+      }
+      if (m) {
+        for (const k of toDeleteKeys) m.delete(k);
+      }
+    });
   }
 
   async deleteTopic(ownerUid: bigint, dialogId: bigint, topicId: bigint): Promise<void> {
     if (ownerUid === 0n) return;
-    const toDropFiles: string[] = [];
-    const m = this.memCache.get(ownerUid.toString());
-    if (m) {
-      for (const [k, v] of m.entries()) {
-        if (v.dialogId === dialogId && v.topicId === topicId) {
-          m.delete(k);
-          toDropFiles.push(k);
+    return this.enqueueWrite(ownerUid, async () => {
+      const toDropFiles: string[] = [];
+      const toDeleteKeys: string[] = [];
+      const m = this.memCache.get(ownerUid.toString());
+      if (m) {
+        for (const [k, v] of m.entries()) {
+          if (v.dialogId === dialogId && v.topicId === topicId) {
+            toDeleteKeys.push(k);
+            toDropFiles.push(k);
+          }
         }
       }
-    }
-    await this.backend.deleteTopic(ownerUid, dialogId, topicId);
-    if (toDropFiles.length > 0) {
-      await this.backend.deleteMediaBlobs(ownerUid, toDropFiles);
-    }
+      await this.backend.deleteTopic(ownerUid, dialogId, topicId);
+      if (toDropFiles.length > 0) {
+        await this.backend.deleteMediaBlobs(ownerUid, toDropFiles);
+      }
+      if (m) {
+        for (const k of toDeleteKeys) m.delete(k);
+      }
+    });
   }
 
   /** Persists a decrypted encrypted-chat attachment encrypted under the DPAPI archive key (Items 1 & 7). */
@@ -910,9 +1034,11 @@ export class SpiderArchiveStore {
     data: Uint8Array,
   ): Promise<void> {
     if (ownerUid === 0n || !wireHex || data.length === 0) return;
-    const key = await this.getOrCreateKey(ownerUid);
-    const sealed = sealArchiveMediaBlob(key, ownerUid, wireHex, name, mimeType, data);
-    await this.backend.putMediaBlob(ownerUid, wireHex, sealed);
+    return this.enqueueWrite(ownerUid, async () => {
+      const key = await this.getOrCreateKey(ownerUid);
+      const sealed = sealArchiveMediaBlob(key, ownerUid, wireHex, name, mimeType, data);
+      await this.backend.putMediaBlob(ownerUid, wireHex, sealed);
+    });
   }
 
   async getMediaFile(ownerUid: bigint, wireHex: string): Promise<DecryptedArchiveMedia | undefined> {
@@ -954,34 +1080,36 @@ export class SpiderArchiveStore {
       if (this.hasKeyError(ownerUid)) throw new Error('archive key unavailable');
       return 0;
     }
-    const key = await this.getOrCreateKey(ownerUid);
-    const rows: StoredArchiveRow[] = [];
-    const byHex = new Map<string, SpiderArchiveRecord>();
-    for (const r of records) {
-      if (r.wireId.length !== ARCHIVE_WIRE_ID_BYTES) continue;
-      const wireHex = toHex(r.wireId);
-      if (byHex.has(wireHex)) continue;
-      byHex.set(wireHex, r);
-      rows.push({
-        wireHex,
-        dialogId: r.dialogId.toString(),
-        isChannel: recordChannelState(r),
-        topicId: r.topicId.toString(),
-        msgId: r.msgId,
-        senderId: r.senderId.toString(),
-        date: r.date,
-        flags: r.flags,
-        blob: sealArchiveRecord(key, ownerUid, r),
-      });
-    }
-    const added = await this.backend.importRowsAtomic(ownerUid, rows);
-    const m = this.memOf(ownerUid);
-    for (const [hex, rec] of byHex.entries()) {
-      if (!m.has(hex)) {
-        m.set(hex, rec);
+    return this.enqueueWrite(ownerUid, async () => {
+      const key = await this.getOrCreateKey(ownerUid);
+      const rows: StoredArchiveRow[] = [];
+      const byHex = new Map<string, SpiderArchiveRecord>();
+      for (const r of records) {
+        if (r.wireId.length !== ARCHIVE_WIRE_ID_BYTES) continue;
+        const wireHex = toHex(r.wireId);
+        if (byHex.has(wireHex)) continue;
+        byHex.set(wireHex, r);
+        rows.push({
+          wireHex,
+          dialogId: r.dialogId.toString(),
+          isChannel: recordChannelState(r),
+          topicId: r.topicId.toString(),
+          msgId: r.msgId,
+          senderId: r.senderId.toString(),
+          date: r.date,
+          flags: r.flags,
+          blob: sealArchiveRecord(key, ownerUid, r),
+        });
       }
-    }
-    return added;
+      const added = await this.backend.importRowsAtomic(ownerUid, rows);
+      const m = this.memOf(ownerUid);
+      for (const [hex, rec] of byHex.entries()) {
+        if (!m.has(hex)) {
+          m.set(hex, rec);
+        }
+      }
+      return added;
+    });
   }
 
   async isRelayPlaced(ownerUid: bigint, wireHex: string): Promise<boolean> {
@@ -989,7 +1117,9 @@ export class SpiderArchiveStore {
   }
 
   async markRelayPlaced(ownerUid: bigint, wireHex: string): Promise<void> {
-    await this.backend.setMeta(ownerUid, `placed_relay_${wireHex}`, '1');
+    return this.enqueueWrite(ownerUid, async () => {
+      await this.backend.setMeta(ownerUid, `placed_relay_${wireHex}`, '1');
+    });
   }
 
   countSync(ownerUid: bigint): number {
@@ -1011,18 +1141,20 @@ export class SpiderArchiveStore {
   }
 
   async setBackfillState(ownerUid: bigint, state: BackfillDialogState): Promise<void> {
-    await this.backend.setBackfillState(ownerUid, state);
-    const uidStr = ownerUid.toString();
-    let doneSet = this.completedDialogs.get(uidStr);
-    if (!doneSet) {
-      doneSet = new Set();
-      this.completedDialogs.set(uidStr, doneSet);
-    }
-    if (state.done) {
-      doneSet.add(state.dialogId);
-    } else {
-      doneSet.delete(state.dialogId);
-    }
+    return this.enqueueWrite(ownerUid, async () => {
+      await this.backend.setBackfillState(ownerUid, state);
+      const uidStr = ownerUid.toString();
+      let doneSet = this.completedDialogs.get(uidStr);
+      if (!doneSet) {
+        doneSet = new Set();
+        this.completedDialogs.set(uidStr, doneSet);
+      }
+      if (state.done) {
+        doneSet.add(state.dialogId);
+      } else {
+        doneSet.delete(state.dialogId);
+      }
+    });
   }
 
   /** Strictly per-dialog backfill completeness (false when archive has a DPAPI/storage key error). */
@@ -1032,23 +1164,28 @@ export class SpiderArchiveStore {
   }
 
   async setBackfillComplete(ownerUid: bigint, done: boolean): Promise<void> {
-    await this.backend.setMeta(ownerUid, 'backfill_complete', done ? '1' : '0');
+    return this.enqueueWrite(ownerUid, async () => {
+      await this.backend.setMeta(ownerUid, 'backfill_complete', done ? '1' : '0');
+    });
   }
 
   /** Logout wipe: erases IndexedDB archive database (incl. encrypted restored files) and DPAPI archive key. */
   async forgetAccount(ownerUid: bigint): Promise<void> {
     if (ownerUid === 0n) return;
-    const uidStr = ownerUid.toString();
-    const key = this.keyCache.get(uidStr);
-    if (key) {
-      key.fill(0);
-      this.keyCache.delete(uidStr);
-    }
-    this.memCache.delete(uidStr);
-    this.completedDialogs.delete(uidStr);
-    this.keyErrors.delete(uidStr);
-    this.loadedAccounts.delete(uidStr);
-    await this.backend.wipeAccount(ownerUid);
-    await this.secureStore.remove(`${KEY_PREFIX}${uidStr}`);
+    return this.enqueueWrite(ownerUid, async () => {
+      const uidStr = ownerUid.toString();
+      const key = this.keyCache.get(uidStr);
+      if (key) {
+        key.fill(0);
+        this.keyCache.delete(uidStr);
+      }
+      this.memCache.delete(uidStr);
+      this.completedDialogs.delete(uidStr);
+      this.keyErrors.delete(uidStr);
+      this.writeErrors.delete(uidStr);
+      this.loadedAccounts.delete(uidStr);
+      await this.backend.wipeAccount(ownerUid);
+      await this.secureStore.remove(`${KEY_PREFIX}${uidStr}`);
+    });
   }
 }

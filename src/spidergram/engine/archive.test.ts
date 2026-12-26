@@ -295,4 +295,64 @@ describe('A3 SpiderArchiveCodec & SpiderArchiveStore', () => {
     expect(await keyStore.pruneExpired()).toBe(false);
     expect(keyStore.keysForChat(uid, chatB)).toHaveLength(2);
   });
+
+  it('serialises concurrent put + updateMsgId without losing msgId and isolates write failures cleanly', async () => {
+    const secure = createMemorySecureStore();
+    const baseBackend = new MemoryWalArchiveBackend();
+    let failNextPut = false;
+    let delayFirstPut = true;
+    const wrappedBackend: typeof baseBackend = Object.create(baseBackend);
+    wrappedBackend.putRow = async (ownerUid, row, replaceSameDialogMsg, replacesWireHex) => {
+      if (failNextPut) {
+        failNextPut = false;
+        throw new Error('QuotaExceededError: disk full');
+      }
+      if (delayFirstPut) {
+        delayFirstPut = false;
+        await new Promise((r) => setTimeout(r, 35));
+      }
+      return baseBackend.putRow(ownerUid, row, replaceSameDialogMsg, replacesWireHex);
+    };
+
+    const store = new SpiderArchiveStore(secure, wrappedBackend);
+    const uid = 66606n;
+    await store.loadAccount(uid);
+
+    // Fire put(msgId=0, RELAY_ONLY) and immediately updateMsgId(55) without awaiting put
+    const rec = makeRecord({
+      dialogId: -100777n,
+      topicId: 88n,
+      msgId: 0,
+      replyToMsgId: 19,
+      flags: ARCHIVE_FLAG_OUT | ARCHIVE_FLAG_CHANNEL_KNOWN | ARCHIVE_FLAG_IS_CHANNEL | 1,
+      lockKind: 2,
+    });
+    const hex = toHex(rec.wireId);
+    const p1 = store.put(uid, rec);
+    const p2 = store.updateMsgId(uid, hex, -100777n, 55);
+    await Promise.all([p1, p2]);
+
+    const got = await store.get(uid, hex);
+    expect(got).toBeDefined();
+    expect(got!.msgId).toBe(55);
+    expect(got!.topicId).toBe(88n);
+    expect(got!.replyToMsgId).toBe(19);
+    expect(got!.flags & 1).toBe(0); // RELAY_ONLY cleared
+    expect(got!.lockKind).toBe(ARCHIVE_LOCK_TELEGRAM);
+
+    // Failed write must reject, set writeError, NOT pollute memCache, and NOT break subsequent writes
+    failNextPut = true;
+    const failedRec = makeRecord({ dialogId: -100777n, msgId: 56 });
+    await expect(store.put(uid, failedRec)).rejects.toThrow('disk full');
+    expect(store.hasSync(uid, toHex(failedRec.wireId))).toBe(false);
+    expect(store.hasWriteError(uid)).toBe(true);
+    expect(await store.flush(uid)).toBe(false);
+
+    // Next write succeeds and clears writeError
+    const recoveredRec = makeRecord({ dialogId: -100777n, msgId: 57 });
+    await store.put(uid, recoveredRec);
+    expect(store.hasSync(uid, toHex(recoveredRec.wireId))).toBe(true);
+    expect(store.hasWriteError(uid)).toBe(false);
+    expect(await store.flush(uid)).toBe(true);
+  });
 });

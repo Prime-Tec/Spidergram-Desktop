@@ -421,7 +421,7 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
                       void persistSettings({ ...settings, mediaPolicies: nextPolicies });
                     }}
                   >
-                    <option value={String(FILE_POLICY_RELAY_ONLY)} selected={(settings.mediaPolicies[i] ?? FILE_POLICY_RELAY_ONLY) === FILE_POLICY_RELAY_ONLY}>Только без Telegram</option>
+                    <option value={String(FILE_POLICY_RELAY_ONLY)} selected={(settings.mediaPolicies[i] ?? FILE_POLICY_RELAY_ONLY) === FILE_POLICY_RELAY_ONLY}>Только те, которых нет в Telegram</option>
                     <option value={String(FILE_POLICY_ALL)} selected={(settings.mediaPolicies[i] ?? FILE_POLICY_RELAY_ONLY) === FILE_POLICY_ALL}>Сохранять все</option>
                     <option value={String(FILE_POLICY_NONE)} selected={(settings.mediaPolicies[i] ?? FILE_POLICY_RELAY_ONLY) === FILE_POLICY_NONE}>Не сохранять</option>
                   </select>
