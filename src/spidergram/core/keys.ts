@@ -103,6 +103,7 @@ interface StoredAccountData {
   chats: Record<string, StoredChatEntry>;
   pruned: number[];
   plainTopics: Record<string, string[]>;
+  readOnly?: number[];
 }
 
 interface ChatRecord {
@@ -115,6 +116,7 @@ interface AccountRecord {
   byId: Map<number, SpiderChatKey>;
   pruned: Set<number>;
   plainTopics: Map<bigint, Set<bigint>>;
+  readOnly: Set<number>;
 }
 
 function compareKeysDesc(a: SpiderChatKey, b: SpiderChatKey): number {
@@ -152,6 +154,9 @@ export class SpiderKeyStore {
         const rec = this.getOrCreateAccount(ownerUid);
         if (acc.pruned) {
           for (const id of acc.pruned) rec.pruned.add(id | 0);
+        }
+        if (acc.readOnly) {
+          for (const id of acc.readOnly) rec.readOnly.add(id | 0);
         }
         if (acc.plainTopics) {
           for (const [didStr, topics] of Object.entries(acc.plainTopics)) {
@@ -205,6 +210,7 @@ export class SpiderKeyStore {
         chats,
         pruned: Array.from(rec.pruned).slice(-MAX_PRUNED_IDS),
         plainTopics,
+        readOnly: rec.readOnly.size > 0 ? Array.from(rec.readOnly) : undefined,
       };
     }
     await this.backend.save(KEYS_SLOT, JSON.stringify(out));
@@ -218,6 +224,7 @@ export class SpiderKeyStore {
         byId: new Map(),
         pruned: new Set(),
         plainTopics: new Map(),
+        readOnly: new Set(),
       };
       this.accounts.set(ownerUid, rec);
     }
@@ -260,7 +267,26 @@ export class SpiderKeyStore {
     if (topicId !== 0n && rec.plainTopics.get(dialogId)?.has(topicId)) {
       return undefined;
     }
-    return chat.keys[0];
+    for (const k of chat.keys) {
+      if (!rec.readOnly.has(k.keyId)) {
+        return k;
+      }
+    }
+    return undefined;
+  }
+
+  isReadOnlyForSending(ownerUid: bigint, keyId: number): boolean {
+    return Boolean(this.accounts.get(ownerUid)?.readOnly.has(keyId | 0));
+  }
+
+  async markReadOnlyForSending(ownerUid: bigint, keyId: number): Promise<void> {
+    if (ownerUid === 0n) return;
+    const rec = this.getOrCreateAccount(ownerUid);
+    const id = keyId | 0;
+    if (!rec.readOnly.has(id)) {
+      rec.readOnly.add(id);
+      await this.persist();
+    }
   }
 
   isTopicPlain(ownerUid: bigint, dialogId: bigint, topicId: bigint): boolean {
@@ -348,7 +374,10 @@ export class SpiderKeyStore {
     if (!rec) return;
     const chat = rec.chats.get(dialogId);
     if (chat) {
-      for (const k of chat.keys) rec.byId.delete(k.keyId);
+      for (const k of chat.keys) {
+        rec.byId.delete(k.keyId);
+        rec.readOnly.delete(k.keyId);
+      }
       rec.chats.delete(dialogId);
     }
     rec.plainTopics.delete(dialogId);
@@ -367,16 +396,21 @@ export class SpiderKeyStore {
     for (const rec of this.accounts.values()) {
       for (const chat of rec.chats.values()) {
         if (chat.keys.length <= 1) continue;
-        // Always keep newest key (index 0)
-        const kept: SpiderChatKey[] = [chat.keys[0]];
-        for (let i = 1; i < chat.keys.length; i++) {
+        // Always keep newest key (index 0) AND the newest sendable (non-readOnly) key
+        const kept: SpiderChatKey[] = [];
+        let keptSendable = false;
+        for (let i = 0; i < chat.keys.length; i++) {
           const k = chat.keys[i];
-          if (k.created < cutoff) {
+          const isSendable = !rec.readOnly.has(k.keyId);
+          const keepNewestSendable = isSendable && !keptSendable;
+          if (i > 0 && !keepNewestSendable && k.created < cutoff) {
             rec.byId.delete(k.keyId);
+            rec.readOnly.delete(k.keyId);
             rec.pruned.add(k.keyId);
             changed = true;
           } else {
             kept.push(k);
+            if (isSendable) keptSendable = true;
           }
         }
         chat.keys = kept;

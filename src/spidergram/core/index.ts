@@ -15,3 +15,4 @@ export * from './keys';
 export * from './caps';
 export * from './archiveCodec';
 export * from './backupCodec';
+export * from './historyTransfer';

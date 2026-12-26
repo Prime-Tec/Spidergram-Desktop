@@ -34,6 +34,7 @@ export const TAG_NO_COPY = 9;
 export const TAG_PART = 10;
 export const TAG_RICH = 11;
 export const TAG_EFFECT = 12;
+export const TAG_CONFIRM_DEVICES = 13;
 
 export const MEDIA_FORMAT = 1;
 export const MEDIA_FORMAT_PACKED = 2;
@@ -579,6 +580,7 @@ export interface SpiderExtras {
   replyTask?: number;
   sticker?: SpiderStickerInfo;
   noCopy?: SpiderNoCopyRule;
+  confirmDevices?: SpiderNoCopyRule;
   part?: SpiderPart;
   /** Raw TL-serialized TL_iv.RichMessage bytes (validated & decoded via GramJS in UI layer). */
   richRaw?: Uint8Array;
@@ -589,7 +591,7 @@ export function isExtrasEmpty(e: SpiderExtras | undefined): boolean {
   if (!e) return true;
   return !e.quote && !e.forward && !e.replyFrom
     && (!e.groupId || e.groupId === 0n)
-    && !e.sticker && !e.noCopy && !e.part && !e.richRaw
+    && !e.sticker && !e.noCopy && !e.confirmDevices && !e.part && !e.richRaw
     && (!e.effect || e.effect === 0n)
     && !e.poll && !e.todo
     && !e.replyOption && !e.replyTask;
@@ -647,6 +649,9 @@ export function packExtras(e: SpiderExtras): Uint8Array {
   if (e.noCopy) {
     out.writeInt32(TAG_NO_COPY).writeByteArray(packNoCopyRule(e.noCopy));
   }
+  if (e.confirmDevices) {
+    out.writeInt32(TAG_CONFIRM_DEVICES).writeByteArray(packNoCopyRule(e.confirmDevices));
+  }
   if (e.part) {
     out.writeInt32(TAG_PART).writeByteArray(packPart(e.part));
   }
@@ -683,6 +688,8 @@ export function unpackExtras(bytes: Uint8Array | undefined): SpiderExtras {
           e.sticker = unpackStickerInfo(value);
         } else if (tag === TAG_NO_COPY) {
           e.noCopy = unpackNoCopyRule(value);
+        } else if (tag === TAG_CONFIRM_DEVICES) {
+          e.confirmDevices = unpackNoCopyRule(value);
         } else if (tag === TAG_PART) {
           e.part = unpackPart(value);
         } else if (tag === TAG_RICH) {

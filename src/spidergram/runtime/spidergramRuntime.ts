@@ -73,6 +73,10 @@ import {
 import { randomBytes } from '../core/crypto';
 import { completeSpiderEntities } from '../core/entities';
 import {
+  type BackupChatSetting,
+  type BackupVerifiedDevice,
+} from '../core/backupCodec';
+import {
   decryptFileBytes,
   encryptFileBytes,
   encryptedFileLength,
@@ -163,13 +167,11 @@ import {
   reactionToTagKey,
   type RelayDeliveredMessage,
   type RelayStatus,
-  type BackupChatSetting,
   type BackupCreateResult,
   type BackupEstimate,
   type BackupHostCallbacks,
   type BackupRestoreResult,
   type BackupSettings,
-  type BackupVerifiedDevice,
   CHAT_FLAG_NO_COPY_ME,
   CHAT_FLAG_NO_COPY_THEM,
   CHAT_FLAG_SEND,
@@ -188,6 +190,7 @@ import {
   SpiderNoCopyManager,
   SpiderPartsAssembler,
   SpiderRelayEngine,
+  SpiderSecurityPrefsStore,
   SpiderTagsManager,
   SpiderThemesManager,
   tagKeyToReaction,
@@ -254,6 +257,10 @@ export interface SpiderChatUiState {
   keyExport?: string;
   devices: DeviceInfoView[];
   pendingCount: number;
+  historyOffers: DeviceInfoView[];
+  peerOutdatedConfirmWarning: boolean;
+  confirmNewDevicesActive: boolean;
+  confirmByPeer: boolean;
   relayStatus: RelayStatus;
   telegramConnected: boolean;
   capsLevel: number;
@@ -282,6 +289,7 @@ class SpidergramDesktopRuntime {
   readonly backup = new SpiderBackupManager(this.store, this.archive);
   readonly boards = new SpiderBoardsManager();
   readonly noCopy = new SpiderNoCopyManager(this.store);
+  readonly securityPrefs = new SpiderSecurityPrefsStore(this.store);
   readonly ghost = new SpiderGhostEngine(this.store);
   readonly tags = new SpiderTagsManager(this.store);
   readonly folders = new SpiderFoldersManager(this.store);
@@ -368,7 +376,7 @@ class SpidergramDesktopRuntime {
         void this.relay.sendHelloIfNeeded(key);
         this.notifyUi();
       },
-    });
+    }, undefined, this.securityPrefs);
 
     this.relay = new SpiderRelayEngine(this.store, this.keyStore, this.auto, this.capsStore, {
       onRelayMessage: (msg) => this.handleRelayMessage(msg),
@@ -485,6 +493,7 @@ class SpidergramDesktopRuntime {
           this.auto.load(),
           this.relay.load(),
           this.noCopy.load(),
+          this.securityPrefs.load(),
           this.ghost.load(),
           this.tags.load(),
           this.folders.load(),
@@ -690,8 +699,10 @@ class SpidergramDesktopRuntime {
     this.avatars.clear();
     await this.archive.forgetAccount(uid);
     await this.backup.forgetAccount(uid);
+    await this.auto.forgetAccount(uid);
     await this.keyStore.forgetAccount(uid);
     await this.noCopy.forgetAccount(uid);
+    await this.securityPrefs.forgetAccount(uid);
     this.restoredBackupBlobs.clear();
     if (uid === this.currentUserId) {
       this.currentUserId = 0n;
@@ -998,10 +1009,82 @@ class SpidergramDesktopRuntime {
       keyExport: keys[0] ? exportSpiderKey(keys[0]) : undefined,
       devices,
       pendingCount: devices.filter((d) => d.state === 1).length,
+      historyOffers: uid !== 0n && dialogId > 0n ? this.auto.pendingHistoryOffers(uid, dialogId) : [],
+      peerOutdatedConfirmWarning: uid !== 0n && dialogId > 0n && this.auto.hasPeerOutdatedConfirmWarning(uid, dialogId),
+      confirmNewDevicesActive: uid !== 0n && dialogId > 0n && this.securityPrefs.effectiveConfirmNewDevices(uid, dialogId),
+      confirmByPeer: uid !== 0n && dialogId > 0n
+        && this.securityPrefs.effective(uid, dialogId).peerConfirmNewDevices
+        && !this.securityPrefs.myConfirmNewDevices(uid, dialogId),
       relayStatus: this.relay.getStatus(),
       telegramConnected: this.telegramConnected,
       capsLevel: DESKTOP_CAPS_LEVEL,
     };
+  }
+
+  /** Builds an encrypted own-device archive transfer packet (SPHT) for a chat (or all chats if webChatId empty). */
+  async buildOwnHistoryTransfer(webChatId: string, targetDeviceKey: string): Promise<Uint8Array> {
+    await this.ensureLoaded();
+    const uid = this.currentUserId;
+    if (uid === 0n) throw new Error('not logged in');
+    const dialogId = webChatId ? safeToSpiderDialogId(webChatId) : 0n;
+    const records = await this.archive.exportRecords(uid, dialogId !== 0n ? { dialogId } : undefined);
+    const packet = await this.auto.sealOwnHistoryTransfer(uid, dialogId, targetDeviceKey, records);
+    this.notifyUi();
+    return packet;
+  }
+
+  /** Sends an encrypted own-device archive transfer packet via Saved Messages (.spiderhistory). */
+  async sendOwnHistoryTransfer(webChatId: string, targetDeviceKey: string): Promise<boolean> {
+    const packet = await this.buildOwnHistoryTransfer(webChatId, targetDeviceKey);
+    if (!this.rawCallApi) return false;
+    const uid = this.currentUserId;
+    const dialogId = webChatId ? safeToSpiderDialogId(webChatId) : 0n;
+    const selfChatId = uid.toString();
+    const selfPeer = this.knownPeers.get(selfChatId) ?? { id: selfChatId, accessHash: '0' } as ApiPeer;
+    const safeTarget = targetDeviceKey.replace(':', '_');
+    const name = `spidergram-history-${dialogId}-${safeTarget}.spiderhistory`;
+    const copy = new Uint8Array(packet.length);
+    copy.set(packet);
+    const blob = new Blob([copy], { type: 'application/octet-stream' });
+    const blobUrl = URL.createObjectURL(blob);
+    try {
+      await this.rawCallApi('sendMessage', {
+        chat: selfPeer,
+        text: '',
+        attachment: {
+          blobUrl,
+          filename: name,
+          mimeType: 'application/octet-stream',
+          size: packet.length,
+        },
+      } as Parameters<Methods['sendMessage']>[0]);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  }
+
+  /** Verifies and atomically imports an incoming own-device SPHT archive transfer packet. */
+  async importOwnHistoryTransfer(packet: Uint8Array): Promise<number> {
+    await this.ensureLoaded();
+    const uid = this.currentUserId;
+    if (uid === 0n) return -1;
+    const opened = this.auto.openOwnHistoryTransfer(uid, packet);
+    if (!opened || opened.senderUid !== uid) return -1;
+    const imported = await this.archive.importRecordsAtomic(uid, opened.records);
+    this.notifyUi();
+    return imported;
+  }
+
+  async dismissHistoryOffer(webChatId: string, targetDeviceKey: string): Promise<void> {
+    await this.ensureLoaded();
+    const uid = this.currentUserId;
+    const dialogId = safeToSpiderDialogId(webChatId);
+    if (uid === 0n || dialogId <= 0n) return;
+    await this.auto.dismissHistoryOffer(uid, dialogId, targetDeviceKey);
+    this.notifyUi();
   }
 
   // ---- User actions from SpiderEncryptionModal / Lock Button ----
@@ -2031,10 +2114,12 @@ class SpidergramDesktopRuntime {
     const wireChat = wireChatId(this.currentUserId, dialogId);
     const extras: SpiderExtras = {};
 
-    // Carry our NoCopy switch on every outgoing DM message if touched
+    // Carry our NoCopy and ConfirmNewDevices switches on outgoing DM messages if touched
     if (dialogId > 0n) {
       const myNoCopy = this.noCopy.getRule(this.currentUserId, dialogId, true);
       if (myNoCopy) extras.noCopy = myNoCopy;
+      const myConfirm = this.securityPrefs.outgoingConfirmRule(this.currentUserId, dialogId);
+      if (myConfirm) extras.confirmDevices = myConfirm;
     }
 
     // Carry quote inside ciphertext (Telegram cannot quote ciphertext!)
@@ -3776,6 +3861,14 @@ class SpidergramDesktopRuntime {
       if (extras.noCopy.on || this.noCopy.isProtected(ownerUid, dialogId)) {
         msg.isProtected = true;
       }
+    }
+    if (extras.confirmDevices && dialogId > 0n) {
+      const isMine = senderUid === ownerUid;
+      void this.securityPrefs.onIncomingConfirmRule(ownerUid, dialogId, isMine, extras.confirmDevices).then((changed) => {
+        if (changed) {
+          void this.auto.onConfirmDevicesSettingChanged(ownerUid, dialogId).then(() => this.notifyUi());
+        }
+      });
     }
     if (extras.richRaw) {
       const rich = decodeRichMessageSafe(extras.richRaw);

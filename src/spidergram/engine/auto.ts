@@ -21,6 +21,12 @@ import {
 } from '../core/keys';
 import { computeTrust, ownerHasOtherTrusted, type TrustResult, userOfDeviceKey } from '../core/trust';
 import { unwrapBytes } from '../core/codec';
+import { type SpiderArchiveRecord } from '../core/archiveCodec';
+import {
+  type OpenedHistoryTransfer, openHistoryTransfer, sealHistoryForOwnDevice,
+} from '../core/historyTransfer';
+import { BeReader } from '../core/bytes';
+import type { SpiderSecurityPrefsStore } from './securityPrefs';
 
 export const ROTATE_AFTER_SECONDS = 7n * 24n * 3600n;
 const ANSWER_WINDOW_SECONDS = 3n * 24n * 3600n;
@@ -30,6 +36,8 @@ const REANNOUNCE_GAP_SECONDS = 6n * 3600n;
 const CLOCK_SKEW_SECONDS = 300n;
 const MAX_HELD_KEYS = 8;
 const MAX_VOUCHES = 512;
+export const MAX_DM_NEW_DEVICE_ROTATIONS_PER_DAY = 8;
+const ONE_DAY_SECONDS = 86_400n;
 
 export const DEVICE_STATE_TRUSTED = 0;
 export const DEVICE_STATE_PENDING = 1;
@@ -59,6 +67,11 @@ interface ChatAutoState {
   localRejected: Set<string>;
   heldKeys: HeldKey[];
   verified: Set<string>;
+  rotatedForDevice: Set<string>;
+  dmNewDeviceRotations: bigint[];
+  rotatedForUnconfirmed: Set<string>;
+  peerOutdatedConfirmWarning: boolean;
+  historyOffers: Set<string>;
 }
 
 export interface DeviceInfoView {
@@ -109,6 +122,11 @@ interface SerializedChatAuto {
   lr: string[];
   ver: string[];
   hk: Array<{ sk: string; su: string; ec: string; kid: number; s: string; ra: string }>;
+  rotDev?: string[];
+  dmRots?: string[];
+  rotUnc?: string[];
+  peerOldConf?: boolean;
+  histOff?: string[];
 }
 
 interface SerializedAutoStore {
@@ -148,6 +166,7 @@ export class SpiderAutoEngine {
   private readonly capsStore: SpiderCapsStore;
   private readonly transport: AutoTransport;
   private readonly nowFn: () => bigint;
+  private securityPrefs?: SpiderSecurityPrefsStore;
 
   private readonly identities = new Map<bigint, DeviceIdentity>();
   private readonly devices = new Map<string, DeviceBundle>();
@@ -162,12 +181,18 @@ export class SpiderAutoEngine {
     capsStore: SpiderCapsStore,
     transport: AutoTransport,
     nowFn: () => bigint = () => BigInt(Math.floor(Date.now() / 1000)),
+    securityPrefs?: SpiderSecurityPrefsStore,
   ) {
     this.backend = backend;
     this.keyStore = keyStore;
     this.capsStore = capsStore;
     this.transport = transport;
     this.nowFn = nowFn;
+    this.securityPrefs = securityPrefs;
+  }
+
+  attachSecurityPrefs(prefs: SpiderSecurityPrefsStore): void {
+    this.securityPrefs = prefs;
   }
 
   async load(): Promise<void> {
@@ -218,6 +243,11 @@ export class SpiderAutoEngine {
               localTrust: new Set(c.lt || []),
               localRejected: new Set(c.lr || []),
               verified: new Set(c.ver || []),
+              rotatedForDevice: new Set(c.rotDev || []),
+              dmNewDeviceRotations: (c.dmRots || []).map((t) => BigInt(t)),
+              rotatedForUnconfirmed: new Set(c.rotUnc || []),
+              peerOutdatedConfirmWarning: Boolean(c.peerOldConf),
+              historyOffers: new Set(c.histOff || []),
               heldKeys: (c.hk || []).map((h) => ({
                 senderKey: h.sk,
                 senderUid: BigInt(h.su),
@@ -268,6 +298,11 @@ export class SpiderAutoEngine {
         lt: Array.from(c.localTrust),
         lr: Array.from(c.localRejected),
         ver: Array.from(c.verified),
+        rotDev: c.rotatedForDevice.size > 0 ? Array.from(c.rotatedForDevice) : undefined,
+        dmRots: c.dmNewDeviceRotations.length > 0 ? c.dmNewDeviceRotations.map((t) => t.toString()) : undefined,
+        rotUnc: c.rotatedForUnconfirmed.size > 0 ? Array.from(c.rotatedForUnconfirmed) : undefined,
+        peerOldConf: c.peerOutdatedConfirmWarning || undefined,
+        histOff: c.historyOffers.size > 0 ? Array.from(c.historyOffers) : undefined,
         hk: c.heldKeys.map((h) => ({
           sk: h.senderKey,
           su: h.senderUid.toString(),
@@ -318,6 +353,11 @@ export class SpiderAutoEngine {
         localRejected: new Set(),
         heldKeys: [],
         verified: new Set(),
+        rotatedForDevice: new Set(),
+        dmNewDeviceRotations: [],
+        rotatedForUnconfirmed: new Set(),
+        peerOutdatedConfirmWarning: false,
+        historyOffers: new Set(),
       };
       this.chats.set(ck, state);
     }
@@ -342,18 +382,68 @@ export class SpiderAutoEngine {
     const state = this.chats.get(chatMapKey(ownerUid, dialogId));
     if (!state) return undefined;
     const isDm = dialogId > 0n;
+    const dmConfirmOn = isDm && Boolean(this.securityPrefs?.effectiveConfirmNewDevices(ownerUid, dialogId));
     const admins = isDm ? undefined : this.cachedAdmins.get(chatMapKey(ownerUid, dialogId));
     return computeTrust({
       self: bundleKey(id.bundle),
       pinned: this.devices,
       vouches: state.vouches.values(),
-      autoTrust: isDm,
+      autoTrust: isDm && !dmConfirmOn,
       chatMembers: state.members,
       firstSeen: state.firstSeen,
       localTrust: state.localTrust,
       localRejected: state.localRejected,
       groupAdmins: admins,
     });
+  }
+
+  /**
+   * Called when "Confirm new devices" (or Max Protection, or peer's TAG_CONFIRM_DEVICES) changes.
+   * Snapshots already-trusted DM devices into localTrust so existing active devices stay connected
+   * while any newly announced device afterwards stays PENDING until confirmed.
+   */
+  async onConfirmDevicesSettingChanged(ownerUid: bigint, dialogId = 0n): Promise<void> {
+    if (ownerUid === 0n) return;
+    await this.load();
+    const id = this.identities.get(ownerUid);
+    if (!id) return;
+    const selfKey = bundleKey(id.bundle);
+    let changed = false;
+    for (const [ck, state] of this.chats.entries()) {
+      const sep = ck.indexOf(':');
+      if (sep <= 0) continue;
+      const uid = BigInt(ck.slice(0, sep));
+      const did = BigInt(ck.slice(sep + 1));
+      if (uid !== ownerUid || did <= 0n) continue;
+      if (dialogId > 0n && did !== dialogId) continue;
+      if (this.securityPrefs?.effectiveConfirmNewDevices(ownerUid, did)) {
+        const prev = computeTrust({
+          self: selfKey,
+          pinned: this.devices,
+          vouches: state.vouches.values(),
+          autoTrust: true,
+          chatMembers: state.members,
+          firstSeen: state.firstSeen,
+          localTrust: state.localTrust,
+          localRejected: state.localRejected,
+        });
+        for (const k of prev.trusted) {
+          if (k === selfKey || prev.rejected.has(k)) continue;
+          if (state.served.has(k) || state.verified.has(k) || state.members.has(k)) {
+            if (!state.localTrust.has(k)) {
+              state.localTrust.add(k);
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    if (changed) {
+      await this.persist();
+    }
+    if (dialogId > 0n) {
+      this.transport.onStateChanged?.(ownerUid, dialogId);
+    }
   }
 
   trustedOthers(ownerUid: bigint, dialogId: bigint): string[] | undefined {
@@ -474,6 +564,13 @@ export class SpiderAutoEngine {
 
       const id = this.identities.get(ownerUid);
       if (id && dk !== bundleKey(id.bundle)) {
+        const now = this.nowFn();
+        if (dialogId > 0n && ann.bundle.userId === ownerUid && now - ann.created <= ANSWER_WINDOW_SECONDS) {
+          const trustNow = this.computeChatTrust(ownerUid, dialogId);
+          if (!trustNow?.rejected.has(dk)) {
+            state.historyOffers.add(dk);
+          }
+        }
         await this.maybeServeKeys(ownerUid, dialogId, ann.bundle, ann.created);
       }
       await this.persist();
@@ -521,7 +618,9 @@ export class SpiderAutoEngine {
       if (id && keys.secretForMe) {
         const now = this.nowFn();
         const safeCreated = keys.epochCreated > now + CLOCK_SKEW_SECONDS ? now : keys.epochCreated;
-        const accepted = await this.tryAcceptKey(ownerUid, dialogId, senderKey, keys.sender.userId, safeCreated, keys.epochKeyId, keys.secretForMe);
+        const accepted = await this.tryAcceptKey(
+          ownerUid, dialogId, senderKey, keys.sender.userId, safeCreated, keys.epochKeyId, keys.secretForMe, keys.recipients,
+        );
         if (!accepted) {
           this.holdKey(state, {
             senderKey,
@@ -567,6 +666,7 @@ export class SpiderAutoEngine {
     epochCreated: bigint,
     _epochKeyId: number,
     secret: Uint8Array,
+    recipients?: ReadonlyArray<[bigint, bigint]>,
   ): Promise<boolean> {
     const state = this.getOrCreateChat(ownerUid, dialogId);
     const isDm = dialogId > 0n;
@@ -579,6 +679,15 @@ export class SpiderAutoEngine {
 
     let trust = this.computeChatTrust(ownerUid, dialogId);
     let trusted = Boolean(trust?.trusted.has(senderKey));
+
+    // A5 DM deadlock recovery (all old own devices lost while confirmNewDevices is active):
+    // when this fresh device has no chat keys yet and announced in this DM, accept KEYS from the peer.
+    if (!trusted && isDm && !hasExistingKeys && state.announcedAt > 0n
+      && senderUid === dialogId && !state.localRejected.has(senderKey)) {
+      state.localTrust.add(senderKey);
+      trust = this.computeChatTrust(ownerUid, dialogId);
+      trusted = Boolean(trust?.trusted.has(senderKey));
+    }
 
     // Group Admin TOFU (Вариант Б, 2026-12-08 + spider.32 historical-only rule):
     // When joining a group with no keys yet, accept immediately if sender is a group admin.
@@ -594,10 +703,37 @@ export class SpiderAutoEngine {
     if (!trusted) {
       return false;
     }
+
+    // A5: if we require device confirmation in this DM and peer (e.g. older build) shared this epoch
+    // with an unconfirmed recipient, accept for reading only and rotate ONCE cleanly for confirmed devices.
+    let markReadOnly = false;
+    let needCleanRotate = false;
+    const id = this.identities.get(ownerUid);
+    const selfKey = id ? bundleKey(id.bundle) : '';
+    if (isDm && senderKey !== selfKey && recipients && this.securityPrefs?.myConfirmNewDevices(ownerUid, dialogId)) {
+      for (const [ru, rd] of recipients) {
+        const rk = deviceKey(ru, rd);
+        if (rk !== selfKey && rk !== senderKey && !trust?.trusted.has(rk)) {
+          markReadOnly = true;
+          state.peerOutdatedConfirmWarning = true;
+          if (!state.rotatedForUnconfirmed.has(rk)) {
+            state.rotatedForUnconfirmed.add(rk);
+            needCleanRotate = true;
+          }
+        }
+      }
+    }
+
     const key = makeSpiderChatKey(ownerUid, dialogId, secret, epochCreated);
     const added = await this.keyStore.addKey(key, true);
+    if (markReadOnly) {
+      await this.keyStore.markReadOnlyForSending(ownerUid, key.keyId);
+    }
     if (added) {
       this.transport.onNewKeyReceived?.(ownerUid, dialogId, key);
+    }
+    if (needCleanRotate) {
+      await this.rotateKey(ownerUid, dialogId);
     }
     return true;
   }
@@ -648,10 +784,11 @@ export class SpiderAutoEngine {
       return; // Never hand out keys to untrusted devices
     }
 
+    const isDm = dialogId > 0n;
     const keys = this.keyStore.keysForChat(ownerUid, dialogId);
     if (keys.length === 0) {
       // DM deadlock breaker: if both announced in a DM and nobody has a key yet, lower userId creates it
-      if (dialogId > 0n && ownerUid < dialogId) {
+      if (isDm && ownerUid < dialogId) {
         const created = await this.keyStore.generate(ownerUid, dialogId, now);
         await this.sendKeyToRecipients(id, dialogId, created, [recipient]);
         state.served.set(rk, announceCreated);
@@ -659,12 +796,33 @@ export class SpiderAutoEngine {
       return;
     }
 
-    // DM unverified new device gets only the current key, not 30-day history
-    const isDm = dialogId > 0n;
-    const isExplicitlyVerified = state.verified.has(rk) || Boolean(trust.approvedBy.has(rk));
-    const epochsToSend = isDm && !isExplicitlyVerified
-      ? [keys[0]]
-      : keys.filter((k, i) => i === 0 || (i < SERVE_MAX_EPOCHS && now - k.created <= SERVE_HISTORY_SECONDS));
+    if (isDm) {
+      // A2: new DM device immediately triggers key rotation (never receives old chat keys).
+      if (!state.rotatedForDevice.has(rk)) {
+        const cutoff = now - ONE_DAY_SECONDS;
+        state.dmNewDeviceRotations = state.dmNewDeviceRotations.filter((ts) => ts >= cutoff);
+        if (state.dmNewDeviceRotations.length < MAX_DM_NEW_DEVICE_ROTATIONS_PER_DAY) {
+          state.rotatedForDevice.add(rk);
+          state.dmNewDeviceRotations.push(now);
+          await this.rotateKey(ownerUid, dialogId);
+          state.served.set(rk, announceCreated);
+        }
+        // If daily cap (>= 8/day) reached, stop auto-rotating and do not serve old keys.
+        return;
+      }
+      // Repeated ANNOUNCE from an already-rotated DM device: serve ONLY the newest sendable epoch.
+      const sendable = keys.find((k) => !this.keyStore.isReadOnlyForSending(ownerUid, k.keyId));
+      if (sendable) {
+        await this.sendKeyToRecipients(id, dialogId, sendable, [recipient]);
+        state.served.set(rk, announceCreated);
+      }
+      return;
+    }
+
+    // Group chats (Release A): keep serving up to 3 recent epochs (Release B changes group history).
+    const epochsToSend = keys
+      .filter((k) => !this.keyStore.isReadOnlyForSending(ownerUid, k.keyId))
+      .filter((k, i) => i === 0 || (i < SERVE_MAX_EPOCHS && now - k.created <= SERVE_HISTORY_SECONDS));
 
     for (const epoch of epochsToSend) {
       await this.sendKeyToRecipients(id, dialogId, epoch, [recipient]);
@@ -705,11 +863,30 @@ export class SpiderAutoEngine {
 
     const keys = this.keyStore.keysForChat(ownerUid, dialogId);
     if (keys.length > 0) {
-      const epochs = keys.filter((k, i) => i === 0 || (i < SERVE_MAX_EPOCHS && now - k.created <= SERVE_HISTORY_SECONDS));
-      for (const epoch of epochs) {
-        await this.sendKeyToRecipients(id, dialogId, epoch, [target]);
+      if (dialogId > 0n) {
+        // A2: confirmed new DM device receives a freshly rotated key, never past epochs.
+        if (target.userId === ownerUid) {
+          state.historyOffers.add(targetKey);
+        }
+        if (!state.rotatedForDevice.has(targetKey)) {
+          state.rotatedForDevice.add(targetKey);
+          await this.rotateKey(ownerUid, dialogId);
+        } else {
+          const sendable = keys.find((k) => !this.keyStore.isReadOnlyForSending(ownerUid, k.keyId));
+          if (sendable) {
+            await this.sendKeyToRecipients(id, dialogId, sendable, [target]);
+          }
+        }
+        state.served.set(targetKey, now);
+      } else {
+        const epochs = keys
+          .filter((k) => !this.keyStore.isReadOnlyForSending(ownerUid, k.keyId))
+          .filter((k, i) => i === 0 || (i < SERVE_MAX_EPOCHS && now - k.created <= SERVE_HISTORY_SECONDS));
+        for (const epoch of epochs) {
+          await this.sendKeyToRecipients(id, dialogId, epoch, [target]);
+        }
+        state.served.set(targetKey, now);
       }
-      state.served.set(targetKey, now);
     }
     await this.persist();
     this.transport.onStateChanged?.(ownerUid, dialogId);
@@ -825,6 +1002,116 @@ export class SpiderAutoEngine {
 
   pendingDevices(ownerUid: bigint, dialogId: bigint): DeviceInfoView[] {
     return this.listDevices(ownerUid, dialogId).filter((d) => d.state === DEVICE_STATE_PENDING);
+  }
+
+  hasPeerOutdatedConfirmWarning(ownerUid: bigint, dialogId: bigint): boolean {
+    return Boolean(this.chats.get(chatMapKey(ownerUid, dialogId))?.peerOutdatedConfirmWarning);
+  }
+
+  /** Own new devices (same account) eligible for optional 1-tap encrypted archive transfer (A2). */
+  pendingHistoryOffers(ownerUid: bigint, dialogId: bigint): DeviceInfoView[] {
+    if (ownerUid === 0n || dialogId <= 0n) return [];
+    const id = this.identities.get(ownerUid);
+    const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+    if (!id || !state || state.historyOffers.size === 0) return [];
+    const trust = this.computeChatTrust(ownerUid, dialogId);
+    if (!trust) return [];
+    const selfKey = bundleKey(id.bundle);
+    const out: DeviceInfoView[] = [];
+    for (const dk of state.historyOffers) {
+      if (dk === selfKey || trust.rejected.has(dk) || !trust.trusted.has(dk)) continue;
+      const b = this.devices.get(dk);
+      if (!b || b.userId !== ownerUid) continue;
+      out.push({
+        deviceKey: dk,
+        userId: b.userId,
+        deviceId: b.deviceId,
+        code: bundleCode(b),
+        fullCode: bundleFullCode(b),
+        isSelf: false,
+        state: DEVICE_STATE_TRUSTED,
+        approvedBy: trust.approvedBy.get(dk),
+        verified: state.verified.has(dk) || trust.approvedBy.has(dk),
+        firstSeen: state.firstSeen.get(dk) ?? 0n,
+      });
+    }
+    return out;
+  }
+
+  async dismissHistoryOffer(ownerUid: bigint, dialogId: bigint, targetKey: string): Promise<void> {
+    const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+    if (state && state.historyOffers.delete(targetKey)) {
+      await this.persist();
+      this.transport.onStateChanged?.(ownerUid, dialogId);
+    }
+  }
+
+  /**
+   * Seals A3 archive records strictly for another trusted device of the SAME account (A2).
+   * Throws if target belongs to a peer (different userId) or is rejected.
+   */
+  async sealOwnHistoryTransfer(
+    ownerUid: bigint,
+    dialogId: bigint,
+    targetKey: string,
+    records: readonly SpiderArchiveRecord[],
+  ): Promise<Uint8Array> {
+    await this.load();
+    const id = await this.ensureIdentity(ownerUid);
+    const target = this.devices.get(targetKey);
+    if (!target || target.userId !== ownerUid || target.deviceId === id.bundle.deviceId) {
+      throw new Error('own-device history transfer only allowed for another device of the same account');
+    }
+    const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+    if (state) {
+      const trust = this.computeChatTrust(ownerUid, dialogId);
+      if (trust?.rejected.has(targetKey)) {
+        throw new Error('target device is rejected');
+      }
+      state.historyOffers.delete(targetKey);
+      await this.persist();
+    }
+    return sealHistoryForOwnDevice(id, target, dialogId, records, this.nowFn());
+  }
+
+  /**
+   * Verifies and opens an incoming SPHT own-device history transfer packet.
+   * Enforces senderUid === ownerUid and Ed25519 signature by a known non-rejected own device.
+   */
+  openOwnHistoryTransfer(ownerUid: bigint, packet: Uint8Array): OpenedHistoryTransfer | undefined {
+    if (ownerUid === 0n || packet.length < 66) return undefined;
+    const id = this.identities.get(ownerUid);
+    if (!id) return undefined;
+    const rd = new BeReader(packet);
+    const m0 = rd.getByte(); const m1 = rd.getByte(); const m2 = rd.getByte(); const m3 = rd.getByte();
+    if (m0 !== 0x53 || m1 !== 0x50 || m2 !== 0x48 || m3 !== 0x54) return undefined; // "SPHT"
+    rd.getByte(); // version
+    rd.getByte(); // kind
+    const dialogId = rd.getInt64();
+    const senderUid = rd.getInt64();
+    const senderDeviceId = rd.getInt64();
+    if (senderUid !== ownerUid) return undefined;
+    const senderKey = deviceKey(senderUid, senderDeviceId);
+    const senderBundle = this.devices.get(senderKey);
+    if (!senderBundle) return undefined;
+    if (dialogId !== 0n) {
+      const trust = this.computeChatTrust(ownerUid, dialogId);
+      if (trust?.rejected.has(senderKey)) return undefined;
+    }
+    const opened = openHistoryTransfer(packet, id, senderBundle);
+    if (!opened || opened.senderUid !== ownerUid) return undefined;
+    return opened;
+  }
+
+  listEnabledDialogs(ownerUid: bigint): bigint[] {
+    const out: bigint[] = [];
+    const prefix = `${ownerUid}:`;
+    for (const [ck, st] of this.chats.entries()) {
+      if (st.enabled && ck.startsWith(prefix)) {
+        out.push(BigInt(ck.slice(prefix.length)));
+      }
+    }
+    return out;
   }
 
   /** True if encryption is enabled/announced in this chat, not opted out, and no key is stored yet. */
