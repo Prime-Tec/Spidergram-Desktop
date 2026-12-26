@@ -1034,7 +1034,7 @@ export class SpiderV2Engine {
           }
           if (recvChain.badJumpCount >= BAD_JUMP_LIMIT_PER_MIN) return recvOf('RATE_LIMITED');
         }
-        let tmpCk = recvChain.chainKey.slice();
+        let tmpCk: Uint8Array = recvChain.chainKey.slice();
         newSkipped = [];
         for (let idx = recvChain.nextIndex; idx < parsed.msgIndex; idx++) {
           const skMk = deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
@@ -1138,7 +1138,7 @@ export class SpiderV2Engine {
     }
 
     if (rollbackDetected) {
-      let tmpSend = ep.sendChain.chainKey.slice();
+      let tmpSend: Uint8Array = ep.sendChain.chainKey.slice();
       for (let sIdx = ep.sendChain.nextIndex; sIdx <= parsed.msgIndex; sIdx++) {
         const nextS = deriveNextChainKey(tmpSend, chatId, ep.epochId, ep.myIdx, sIdx);
         tmpSend.fill(0);
