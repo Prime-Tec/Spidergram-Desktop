@@ -233,9 +233,9 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
               value={String(chatOv.maxProtection)}
               onChange={(e) => handleMaxOverrideChange(Number((e.target as HTMLSelectElement).value))}
             >
-              <option value={String(OVERRIDE_INHERIT)}>Как в общих настройках</option>
-              <option value={String(OVERRIDE_ON)}>Включено</option>
-              <option value={String(OVERRIDE_OFF)}>Выключено</option>
+              <option value={String(OVERRIDE_INHERIT)} selected={chatOv.maxProtection === OVERRIDE_INHERIT}>Как в общих настройках</option>
+              <option value={String(OVERRIDE_ON)} selected={chatOv.maxProtection === OVERRIDE_ON}>Включено</option>
+              <option value={String(OVERRIDE_OFF)} selected={chatOv.maxProtection === OVERRIDE_OFF}>Выключено</option>
             </select>
           </div>
 
@@ -269,9 +269,9 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
               value={String(maxLocked ? OVERRIDE_ON : chatOv.alwaysEncrypt)}
               onChange={(e) => void applyChatOverride({ alwaysEncrypt: Number((e.target as HTMLSelectElement).value) })}
             >
-              <option value={String(OVERRIDE_INHERIT)}>Как в общих настройках</option>
-              <option value={String(OVERRIDE_ON)}>Включено</option>
-              <option value={String(OVERRIDE_OFF)}>Выключено</option>
+              <option value={String(OVERRIDE_INHERIT)} selected={!maxLocked && chatOv.alwaysEncrypt === OVERRIDE_INHERIT}>Как в общих настройках</option>
+              <option value={String(OVERRIDE_ON)} selected={maxLocked || chatOv.alwaysEncrypt === OVERRIDE_ON}>Включено</option>
+              <option value={String(OVERRIDE_OFF)} selected={!maxLocked && chatOv.alwaysEncrypt === OVERRIDE_OFF}>Выключено</option>
             </select>
           </div>
 
@@ -284,9 +284,9 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
               value={String(maxLocked ? OVERRIDE_ON : chatOv.noScreenshots)}
               onChange={(e) => void applyChatOverride({ noScreenshots: Number((e.target as HTMLSelectElement).value) })}
             >
-              <option value={String(OVERRIDE_INHERIT)}>Как в общих настройках</option>
-              <option value={String(OVERRIDE_ON)}>Включено</option>
-              <option value={String(OVERRIDE_OFF)}>Выключено</option>
+              <option value={String(OVERRIDE_INHERIT)} selected={!maxLocked && chatOv.noScreenshots === OVERRIDE_INHERIT}>Как в общих настройках</option>
+              <option value={String(OVERRIDE_ON)} selected={maxLocked || chatOv.noScreenshots === OVERRIDE_ON}>Включено</option>
+              <option value={String(OVERRIDE_OFF)} selected={!maxLocked && chatOv.noScreenshots === OVERRIDE_OFF}>Выключено</option>
             </select>
           </div>
 
@@ -299,10 +299,10 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
               value={String(maxLocked ? NOTIFY_NOTHING : chatOv.notifyMode)}
               onChange={(e) => void applyChatOverride({ notifyMode: Number((e.target as HTMLSelectElement).value) })}
             >
-              <option value={String(NOTIFY_INHERIT)}>Как в общих настройках</option>
-              <option value={String(NOTIFY_NAME_AND_TEXT)}>Имя и текст</option>
-              <option value={String(NOTIFY_NAME_ONLY)}>Только имя</option>
-              <option value={String(NOTIFY_NOTHING)}>Ничего</option>
+              <option value={String(NOTIFY_INHERIT)} selected={!maxLocked && chatOv.notifyMode === NOTIFY_INHERIT}>Как в общих настройках</option>
+              <option value={String(NOTIFY_NAME_AND_TEXT)} selected={!maxLocked && chatOv.notifyMode === NOTIFY_NAME_AND_TEXT}>Имя и текст</option>
+              <option value={String(NOTIFY_NAME_ONLY)} selected={!maxLocked && chatOv.notifyMode === NOTIFY_NAME_ONLY}>Только имя</option>
+              <option value={String(NOTIFY_NOTHING)} selected={maxLocked || chatOv.notifyMode === NOTIFY_NOTHING}>Ничего</option>
             </select>
           </div>
 
@@ -321,9 +321,9 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
                 value={String(maxLocked ? OVERRIDE_ON : chatOv.confirmNewDevices)}
                 onChange={(e) => void applyChatOverride({ confirmNewDevices: Number((e.target as HTMLSelectElement).value) })}
               >
-                <option value={String(OVERRIDE_INHERIT)}>Как в общих настройках</option>
-                <option value={String(OVERRIDE_ON)}>Включено</option>
-                <option value={String(OVERRIDE_OFF)}>Выключено</option>
+                <option value={String(OVERRIDE_INHERIT)} selected={!maxLocked && chatOv.confirmNewDevices === OVERRIDE_INHERIT}>Как в общих настройках</option>
+                <option value={String(OVERRIDE_ON)} selected={maxLocked || chatOv.confirmNewDevices === OVERRIDE_ON}>Включено</option>
+                <option value={String(OVERRIDE_OFF)} selected={!maxLocked && chatOv.confirmNewDevices === OVERRIDE_OFF}>Выключено</option>
               </select>
             </div>
           )}

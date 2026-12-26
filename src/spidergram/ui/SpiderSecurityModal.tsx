@@ -221,9 +221,9 @@ const SpiderSecurityModal = ({ onClose }: OwnProps) => {
               value={String(effNotify)}
               onChange={(e) => void updateGlobal({ notifyMode: Number((e.target as HTMLSelectElement).value) })}
             >
-              <option value={String(NOTIFY_NAME_AND_TEXT)}>Имя и текст</option>
-              <option value={String(NOTIFY_NAME_ONLY)}>Только имя</option>
-              <option value={String(NOTIFY_NOTHING)}>Ничего</option>
+              <option value={String(NOTIFY_NAME_AND_TEXT)} selected={effNotify === NOTIFY_NAME_AND_TEXT}>Имя и текст</option>
+              <option value={String(NOTIFY_NAME_ONLY)} selected={effNotify === NOTIFY_NAME_ONLY}>Только имя</option>
+              <option value={String(NOTIFY_NOTHING)} selected={effNotify === NOTIFY_NOTHING}>Ничего</option>
             </select>
           </div>
 

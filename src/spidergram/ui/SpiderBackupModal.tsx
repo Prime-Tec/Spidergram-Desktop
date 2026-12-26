@@ -309,8 +309,8 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
                     destination: (e.target as HTMLSelectElement).value as BackupDestination,
                   })}
                 >
-                  <option value="saved_messages">В «Избранное» Telegram</option>
-                  <option value="folder">В папку на компьютере</option>
+                  <option value="saved_messages" selected={settings.destination === 'saved_messages'}>В «Избранное» Telegram</option>
+                  <option value="folder" selected={settings.destination === 'folder'}>В папку на компьютере</option>
                 </select>
               </div>
               <div className="spider-row">
@@ -324,10 +324,10 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
                     schedule: (e.target as HTMLSelectElement).value as BackupSchedule,
                   })}
                 >
-                  <option value="daily">Каждый день</option>
-                  <option value="weekly">Раз в неделю</option>
-                  <option value="monthly">Раз в месяц</option>
-                  <option value="off">Вручную</option>
+                  <option value="daily" selected={settings.schedule === 'daily'}>Каждый день</option>
+                  <option value="weekly" selected={settings.schedule === 'weekly'}>Раз в неделю</option>
+                  <option value="monthly" selected={settings.schedule === 'monthly'}>Раз в месяц</option>
+                  <option value="off" selected={settings.schedule === 'off'}>Вручную</option>
                 </select>
               </div>
               <div className="spider-row">
@@ -341,10 +341,10 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
                     maxFileSizeBytes: Number((e.target as HTMLSelectElement).value),
                   })}
                 >
-                  <option value={String(10 * 1024 * 1024)}>До 10 МБ</option>
-                  <option value={String(50 * 1024 * 1024)}>До 50 МБ</option>
-                  <option value={String(200 * 1024 * 1024)}>До 200 МБ</option>
-                  <option value="0">Без ограничения</option>
+                  <option value={String(10 * 1024 * 1024)} selected={settings.maxFileSizeBytes === 10 * 1024 * 1024}>До 10 МБ</option>
+                  <option value={String(50 * 1024 * 1024)} selected={settings.maxFileSizeBytes === 50 * 1024 * 1024}>До 50 МБ</option>
+                  <option value={String(200 * 1024 * 1024)} selected={settings.maxFileSizeBytes === 200 * 1024 * 1024}>До 200 МБ</option>
+                  <option value="0" selected={settings.maxFileSizeBytes === 0}>Без ограничения</option>
                 </select>
               </div>
               {estimate && (
@@ -369,9 +369,9 @@ const SpiderBackupModal = ({ onClose }: OwnProps) => {
                       void persistSettings({ ...settings, mediaPolicies: nextPolicies });
                     }}
                   >
-                    <option value={String(FILE_POLICY_RELAY_ONLY)}>Только без Telegram</option>
-                    <option value={String(FILE_POLICY_ALL)}>Сохранять все</option>
-                    <option value={String(FILE_POLICY_NONE)}>Не сохранять</option>
+                    <option value={String(FILE_POLICY_RELAY_ONLY)} selected={(settings.mediaPolicies[i] ?? FILE_POLICY_RELAY_ONLY) === FILE_POLICY_RELAY_ONLY}>Только без Telegram</option>
+                    <option value={String(FILE_POLICY_ALL)} selected={(settings.mediaPolicies[i] ?? FILE_POLICY_RELAY_ONLY) === FILE_POLICY_ALL}>Сохранять все</option>
+                    <option value={String(FILE_POLICY_NONE)} selected={(settings.mediaPolicies[i] ?? FILE_POLICY_RELAY_ONLY) === FILE_POLICY_NONE}>Не сохранять</option>
                   </select>
                 </div>
               ))}
