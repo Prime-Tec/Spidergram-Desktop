@@ -1,0 +1,243 @@
+/**
+ * SpiderMusic & SpiderOwnMusic (v2.5): device-local playlists referencing Telegram/encrypted audio messages,
+ * service link key extraction (YouTube / Spotify / Yandex Music), playback queue, and optional
+ * operator-configured HTTPS resolver (never called automatically).
+ * Compatible with Android SpiderMusic.java, SpiderMusicLink.java, SpiderOwnMusic.java (commit 808ec7f3).
+ */
+import type { SecureStoreBackend } from '../core/keys';
+
+const MUSIC_SLOT = 'spider_music_v1';
+
+// ---- SpiderMusicLink (verbatim URL key extraction from Android SpiderMusicLink.java) ----
+
+const URL_RE = /https?:\/\/[^\s<>\u00ab\u00bb"']{1,1000}/gi;
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const SPOTIFY_ID_RE = /^[A-Za-z0-9]{22}$/;
+const YANDEX_ID_RE = /^[0-9]{1,20}$/;
+
+function matchId(prefix: string, re: RegExp, raw: string | null | undefined): string | undefined {
+  if (!raw || !re.test(raw)) return undefined;
+  return prefix + raw;
+}
+
+export function extractMusicLinkKey(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl || rawUrl.length > 1008) return undefined;
+  let url = rawUrl.trim();
+  while (url.length > 0 && '.,;:!?)]}'.includes(url[url.length - 1])) {
+    url = url.slice(0, -1);
+  }
+  try {
+    const uri = new URL(url);
+    if (uri.protocol !== 'https:' && uri.protocol !== 'http:') return undefined;
+    if (uri.username || uri.password || uri.port) return undefined;
+    const host = uri.hostname.toLowerCase();
+    const parts = uri.pathname.split('/');
+
+    if (host === 'youtu.be') {
+      return parts.length === 2 ? matchId('yt:', VIDEO_ID_RE, parts[1]) : undefined;
+    }
+    if (
+      host === 'youtube.com' || host === 'www.youtube.com'
+      || host === 'm.youtube.com' || host === 'music.youtube.com'
+    ) {
+      if (parts.length === 2 && parts[1] === 'watch') {
+        return matchId('yt:', VIDEO_ID_RE, uri.searchParams.get('v'));
+      }
+      if (parts.length === 3 && (parts[1] === 'shorts' || parts[1] === 'live' || parts[1] === 'embed')) {
+        return matchId('yt:', VIDEO_ID_RE, parts[2]);
+      }
+      return undefined;
+    }
+    if (host === 'open.spotify.com') {
+      const i = parts.length > 1 && (/^intl-[a-zA-Z-]{2,12}$/.test(parts[1]) || parts[1] === 'embed') ? 2 : 1;
+      if (parts.length === i + 2 && parts[i] === 'track') {
+        return matchId('sp:', SPOTIFY_ID_RE, parts[i + 1]);
+      }
+      return undefined;
+    }
+    if (
+      host === 'music.yandex.ru' || host === 'music.yandex.com'
+      || host === 'music.yandex.kz' || host === 'music.yandex.by'
+    ) {
+      if (parts.length === 3 && parts[1] === 'track') {
+        return matchId('ya:', YANDEX_ID_RE, parts[2]);
+      }
+      if (parts.length === 5 && parts[1] === 'album' && parts[3] === 'track' && YANDEX_ID_RE.test(parts[2])) {
+        return matchId('ya:', YANDEX_ID_RE, parts[4]);
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+export function extractMusicLinksInText(text: string | undefined, limit = 16): string[] {
+  if (!text || limit <= 0) return [];
+  const keys = new Set<string>();
+  URL_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = URL_RE.exec(text)) !== null && keys.size < limit) {
+    const k = extractMusicLinkKey(m[0]);
+    if (k) keys.add(k);
+  }
+  return Array.from(keys);
+}
+
+// ---- SpiderOwnMusic origin validation (verbatim from SpiderOwnMusic.validOrigin) ----
+
+export function validateOwnMusicOrigin(input: string | undefined): string | undefined {
+  if (input === undefined || input.length > 255) return undefined;
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'https:' || !u.hostname || u.username || u.password || u.search || u.hash || u.port) {
+      return undefined;
+    }
+    if (u.pathname && u.pathname !== '/') return undefined;
+    return `https://${u.hostname.toLowerCase()}`;
+  } catch {
+    return undefined;
+  }
+}
+
+// ---- Playlists & Queue ----
+
+export interface SpiderMusicTrack {
+  webChatId: string;
+  messageId: number;
+  relayWire?: string;
+  title: string;
+  performer?: string;
+  duration?: number;
+  linkKey?: string;
+}
+
+export interface SpiderMusicPlaylist {
+  id: string;
+  name: string;
+  tracks: SpiderMusicTrack[];
+}
+
+interface AccountMusicData {
+  playlists: SpiderMusicPlaylist[];
+  ownOrigin: string;
+  shuffle: boolean;
+  repeatMode: 'none' | 'all' | 'one';
+}
+
+export class SpiderMusicManager {
+  private readonly backend: SecureStoreBackend;
+  private readonly byAccount = new Map<string, AccountMusicData>();
+  private loaded = false;
+
+  constructor(backend: SecureStoreBackend) {
+    this.backend = backend;
+  }
+
+  async load(): Promise<void> {
+    if (this.loaded) return;
+    const raw = await this.backend.load(MUSIC_SLOT);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as Record<string, Partial<AccountMusicData>>;
+        for (const [k, v] of Object.entries(parsed)) {
+          this.byAccount.set(k, {
+            playlists: Array.isArray(v.playlists) ? v.playlists : [],
+            ownOrigin: typeof v.ownOrigin === 'string' ? v.ownOrigin : '',
+            shuffle: Boolean(v.shuffle),
+            repeatMode: v.repeatMode === 'all' || v.repeatMode === 'one' ? v.repeatMode : 'none',
+          });
+        }
+      } catch {
+        // Ignore corrupted music state
+      }
+    }
+    this.loaded = true;
+  }
+
+  private async persist(): Promise<void> {
+    await this.backend.save(MUSIC_SLOT, JSON.stringify(Object.fromEntries(this.byAccount.entries())));
+  }
+
+  private box(ownerUid: bigint): AccountMusicData {
+    const k = ownerUid.toString();
+    let b = this.byAccount.get(k);
+    if (!b) {
+      b = { playlists: [], ownOrigin: '', shuffle: false, repeatMode: 'none' };
+      this.byAccount.set(k, b);
+    }
+    return b;
+  }
+
+  listPlaylists(ownerUid: bigint): SpiderMusicPlaylist[] {
+    return this.box(ownerUid).playlists;
+  }
+
+  async createPlaylist(ownerUid: bigint, name: string): Promise<SpiderMusicPlaylist> {
+    await this.load();
+    const pl: SpiderMusicPlaylist = {
+      id: `pl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      name: name.trim() || 'Плейлист',
+      tracks: [],
+    };
+    this.box(ownerUid).playlists.push(pl);
+    await this.persist();
+    return pl;
+  }
+
+  async deletePlaylist(ownerUid: bigint, playlistId: string): Promise<boolean> {
+    await this.load();
+    const b = this.box(ownerUid);
+    const before = b.playlists.length;
+    b.playlists = b.playlists.filter((p) => p.id !== playlistId);
+    if (b.playlists.length === before) return false;
+    await this.persist();
+    return true;
+  }
+
+  async addTrack(ownerUid: bigint, playlistId: string, track: SpiderMusicTrack): Promise<boolean> {
+    await this.load();
+    const pl = this.box(ownerUid).playlists.find((p) => p.id === playlistId);
+    if (!pl) return false;
+    const exists = pl.tracks.some((t) => (
+      t.webChatId === track.webChatId
+      && (track.relayWire ? t.relayWire === track.relayWire : t.messageId === track.messageId)
+    ));
+    if (exists) return false;
+    pl.tracks.push(track);
+    await this.persist();
+    return true;
+  }
+
+  async removeTrack(ownerUid: bigint, playlistId: string, index: number): Promise<boolean> {
+    await this.load();
+    const pl = this.box(ownerUid).playlists.find((p) => p.id === playlistId);
+    if (!pl || index < 0 || index >= pl.tracks.length) return false;
+    pl.tracks.splice(index, 1);
+    await this.persist();
+    return true;
+  }
+
+  getOwnOrigin(ownerUid: bigint): string {
+    return this.box(ownerUid).ownOrigin;
+  }
+
+  async setOwnOrigin(ownerUid: bigint, origin: string): Promise<boolean> {
+    const clean = validateOwnMusicOrigin(origin);
+    if (clean === undefined) return false;
+    await this.load();
+    this.box(ownerUid).ownOrigin = clean;
+    await this.persist();
+    return true;
+  }
+
+  findTrackByLinkKey(ownerUid: bigint, linkKey: string): SpiderMusicTrack | undefined {
+    for (const pl of this.box(ownerUid).playlists) {
+      const hit = pl.tracks.find((t) => t.linkKey === linkKey);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+}

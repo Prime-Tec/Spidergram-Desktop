@@ -124,14 +124,18 @@ import {
   type RelayStatus,
   SpiderAutoEngine,
   SpiderBoardsManager,
+  SpiderCircleEngine,
   spiderDialogIdToWebChatId,
   SpiderFoldersManager,
   SpiderGhostEngine,
   SpiderGifsManager,
+  type SpiderLookData,
+  SpiderMusicManager,
   SpiderNoCopyManager,
   SpiderPartsAssembler,
   SpiderRelayEngine,
   SpiderTagsManager,
+  SpiderThemesManager,
   tagKeyToReaction,
   webChatIdToSpiderDialogId,
 } from '../engine';
@@ -206,6 +210,9 @@ class SpidergramDesktopRuntime {
   readonly tags = new SpiderTagsManager(this.store);
   readonly folders = new SpiderFoldersManager(this.store);
   readonly gifs = new SpiderGifsManager(this.store);
+  readonly circle = new SpiderCircleEngine(this.store, () => this.notifyUi());
+  readonly music = new SpiderMusicManager(this.store);
+  readonly themes = new SpiderThemesManager(this.store);
   readonly parts = new SpiderPartsAssembler();
   readonly auto: SpiderAutoEngine;
   readonly relay: SpiderRelayEngine;
@@ -346,6 +353,9 @@ class SpidergramDesktopRuntime {
           this.tags.load(),
           this.folders.load(),
           this.gifs.load(),
+          this.circle.load(),
+          this.music.load(),
+          this.themes.load(),
         ]);
         this.initialized = true;
         this.notifyUi();
@@ -370,8 +380,10 @@ class SpidergramDesktopRuntime {
     this.currentUserId = next;
     void this.ensureLoaded().then(async () => {
       await this.auto.ensureIdentity(next);
+      await this.circle.ensureIdentity(next);
       this.relay.setContext({ ownerUid: next, telegramConnected: this.telegramConnected });
       this.relay.start();
+      this.circle.startPolling(next, false);
       this.notifyUi();
     });
   }
@@ -625,6 +637,28 @@ class SpidergramDesktopRuntime {
     } catch {
       // Ignore network errors when flushing read
     }
+  }
+
+  async setOwnSpiderLook(partial: Partial<SpiderLookData>): Promise<boolean> {
+    await this.ensureLoaded();
+    if (this.currentUserId === 0n) return false;
+    const prev = this.circle.getLook(this.currentUserId) ?? {
+      at: BigInt(Math.floor(Date.now() / 1000)),
+      status: 0n,
+      until: 0,
+      nameColor: -1,
+      nameIcon: 0n,
+      profileColor: -1,
+      profileIcon: 0n,
+    };
+    const next: SpiderLookData = {
+      ...prev,
+      ...partial,
+      at: BigInt(Math.floor(Date.now() / 1000)),
+    };
+    const published = await this.circle.setOwnLook(this.currentUserId, next);
+    this.notifyUi();
+    return published;
   }
 
   async pingRelay(): Promise<boolean> {
@@ -1650,6 +1684,7 @@ class SpidergramDesktopRuntime {
       case 'updateAuthorizationState':
         if (update.authorizationState === 'authorizationStateWaitPhoneNumber') {
           this.relay.stop();
+          this.circle.stopPolling();
         }
         break;
       case 'newMessage':

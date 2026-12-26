@@ -1,0 +1,116 @@
+name: Spidergram Desktop Release (Manual)
+
+# Standby release workflow: NEVER runs automatically on pushes to master.
+# Triggered ONLY manually via workflow_dispatch or an explicit release tag v*
+# after the project owner explicitly approves a release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify Tests & TypeScript
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Rewrite GitHub SSH to HTTPS for git deps
+        run: |
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('package-lock.json') }}
+          restore-keys: ${{ runner.os }}-npm-
+      - run: npm ci --no-audit --no-fund
+      - run: npx vitest run --config vitest.spidergram.config.ts
+      - env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          npx tsc -p tsconfig.spidergram.json --noEmit
+          npx tsc -p tsconfig.app.json --noEmit
+
+  build-and-release:
+    name: Build Windows x64 & Publish GitHub Release
+    needs: [verify]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tauri -> target
+      - name: Rewrite GitHub SSH to HTTPS for git deps
+        shell: bash
+        run: |
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+      - uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/npm-cache
+          key: ${{ runner.os }}-npm-${{ hashFiles('package-lock.json') }}
+          restore-keys: ${{ runner.os }}-npm-
+      - run: npm ci --no-audit --no-fund
+
+      - name: Verify required Telegram API secrets
+        shell: pwsh
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          if (-not $env:TELEGRAM_API_ID -or -not $env:TELEGRAM_API_HASH) {
+            Write-Error "Missing TELEGRAM_API_ID or TELEGRAM_API_HASH repository secrets."
+            exit 1
+          }
+
+      - name: Build Tauri v2 Windows Installer & Portable EXE
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+          APP_ENV: production
+          APP_TITLE: Spidergram
+          APP_NAME: Spidergram
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: npx tauri build
+
+      - name: Package release binaries & SHA256SUMS
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_out | Out-Null
+          Copy-Item "tauri/target/release/spidergram_desktop.exe" "release_out/Spidergram-portable.exe"
+          Get-ChildItem "tauri/target/release/bundle/nsis/*.exe" | ForEach-Object {
+            Copy-Item $_.FullName "release_out/Spidergram-Setup.exe"
+          }
+          $hashes = Get-ChildItem release_out/*.exe | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $hashes | Out-File -FilePath release_out/SHA256SUMS.txt -Encoding ascii
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $pre = if ("${{ inputs.prerelease }}" -eq "true") { "--prerelease" } else { "" }
+          gh release create "${{ inputs.tag }}" release_out/Spidergram-Setup.exe release_out/Spidergram-portable.exe release_out/SHA256SUMS.txt --title "Spidergram Desktop ${{ inputs.tag }}" --notes "Windows x64 desktop build of Spidergram (Tauri v2, DPAPI key protection, Yandex Cloud backup channel)." $pre

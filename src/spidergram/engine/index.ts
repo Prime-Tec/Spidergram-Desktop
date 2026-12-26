@@ -5,3 +5,6 @@ export * from './board';
 export * from './features';
 export * from './ghost';
 export * from './localFeatures';
+export * from './circle';
+export * from './music';
+export * from './themes';
