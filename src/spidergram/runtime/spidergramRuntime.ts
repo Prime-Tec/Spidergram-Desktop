@@ -187,6 +187,12 @@ import {
   SpiderGifsManager,
   type SpiderLookData,
   SpiderMusicManager,
+  NOTIFY_NAME_AND_TEXT,
+  NOTIFY_NAME_ONLY,
+  NOTIFY_NOTHING,
+  type EffectiveSecurityConfig,
+  type SecurityChatOverride,
+  type SecurityGlobalConfig,
   SpiderNoCopyManager,
   SpiderPartsAssembler,
   SpiderRelayEngine,
@@ -618,7 +624,7 @@ class SpidergramDesktopRuntime {
     }
   }
 
-  /** True if plaintext must never leave the device for this chat/thread (encrypted or waiting for key). */
+  /** True if plaintext must never leave the device for this chat/thread (encrypted, alwaysEncrypt, or waiting for key). */
   shouldBlockPlaintext(webChatId: string | undefined, threadId?: number | string | bigint): boolean {
     if (!webChatId || this.currentUserId === 0n) return false;
     const dialogId = safeToSpiderDialogId(webChatId);
@@ -626,9 +632,71 @@ class SpidergramDesktopRuntime {
     const tid = typeof threadId === 'bigint'
       ? threadId
       : (threadId && Number(threadId) > 0 ? BigInt(Number(threadId)) : 0n);
-    if (this.keyStore.currentForSending(this.currentUserId, dialogId, tid)) return true;
+    const alwaysEnc = this.securityPrefs.effective(this.currentUserId, dialogId).alwaysEncrypt;
+    if (alwaysEnc && (this.auto.isAutoEnabled(this.currentUserId, dialogId) || this.keyStore.keysForChat(this.currentUserId, dialogId).length > 0)) {
+      return true;
+    }
+    if (this.keyStore.currentForSending(this.currentUserId, dialogId, tid, alwaysEnc)) return true;
     if (tid > 0n && this.keyStore.isTopicPlain(this.currentUserId, dialogId, tid)) return false;
     return this.auto.waitsForKey(this.currentUserId, dialogId);
+  }
+
+  /** Effective sending key honoring A5 alwaysEncrypt (overrides paused lock / plain topic). */
+  getEffectiveSendingKey(ownerUid: bigint, dialogId: bigint, topicId = 0n): SpiderChatKey | undefined {
+    const alwaysEnc = this.securityPrefs.effective(ownerUid, dialogId).alwaysEncrypt;
+    return this.keyStore.currentForSending(ownerUid, dialogId, topicId, alwaysEnc);
+  }
+
+  /** Computes A5 notification display policy for a chat message (name+text [default], name only, nothing). */
+  getNotificationPrivacy(
+    webChatId: string | undefined,
+    msg: Partial<ApiMessage> | undefined,
+  ): {
+    mode: number;
+    isEncrypted: boolean;
+    hideIdentity: boolean;
+    hideBody: boolean;
+    replacementTitle?: string;
+    replacementBody?: string;
+  } {
+    const encrypted = this.isMessageEncrypted(webChatId, msg);
+    if (!encrypted || !webChatId || this.currentUserId === 0n) {
+      return {
+        mode: NOTIFY_NAME_AND_TEXT,
+        isEncrypted: encrypted,
+        hideIdentity: false,
+        hideBody: false,
+      };
+    }
+    const dialogId = safeToSpiderDialogId(webChatId);
+    const mode = dialogId !== 0n
+      ? this.securityPrefs.effective(this.currentUserId, dialogId).notifyMode
+      : NOTIFY_NAME_AND_TEXT;
+    if (mode === NOTIFY_NOTHING) {
+      return {
+        mode,
+        isEncrypted: true,
+        hideIdentity: true,
+        hideBody: true,
+        replacementTitle: 'Spidergram',
+        replacementBody: 'Новое сообщение',
+      };
+    }
+    if (mode === NOTIFY_NAME_ONLY) {
+      return {
+        mode,
+        isEncrypted: true,
+        hideIdentity: false,
+        hideBody: true,
+        replacementBody: '🔒 Шифрованное сообщение',
+      };
+    }
+    return {
+      mode: NOTIFY_NAME_AND_TEXT,
+      isEncrypted: true,
+      hideIdentity: false,
+      hideBody: false,
+    };
   }
 
   isOpenChatEncryptedOrWaiting(): boolean {
@@ -962,11 +1030,124 @@ class SpidergramDesktopRuntime {
       openDialogId: dialogId,
       telegramConnected: this.telegramConnected,
     });
-    const protectedNow = Boolean(
-      this.currentUserId !== 0n && dialogId > 0n && this.noCopy.isProtected(this.currentUserId, dialogId),
-    );
-    void setWindowScreenProtection(protectedNow);
+    this.refreshWindowScreenProtection();
     this.notifyUi();
+  }
+
+  /** Re-applies SetWindowDisplayAffinity for the currently open chat (always resets to false outside protected chats). */
+  refreshWindowScreenProtection(): void {
+    const uid = this.currentUserId;
+    const dialogId = this.openWebChatId ? safeToSpiderDialogId(this.openWebChatId) : 0n;
+    const hasEnc = uid !== 0n && dialogId !== 0n
+      && (this.auto.isAutoEnabled(uid, dialogId) || this.keyStore.keysForChat(uid, dialogId).length > 0);
+    const noShots = hasEnc && this.securityPrefs.effective(uid, dialogId).noScreenshots;
+    const noCopyProt = uid !== 0n && dialogId > 0n && this.noCopy.isProtected(uid, dialogId);
+    void setWindowScreenProtection(Boolean(noShots || noCopyProt));
+  }
+
+  // ---- A5 / A6 Security settings helpers for UI ----
+
+  getSecurityGlobal(): SecurityGlobalConfig {
+    return this.securityPrefs.getGlobal(this.currentUserId);
+  }
+
+  async setSecurityGlobal(next: SecurityGlobalConfig): Promise<void> {
+    await this.ensureLoaded();
+    if (this.currentUserId === 0n) return;
+    await this.securityPrefs.setGlobal(this.currentUserId, next);
+    await this.securityPrefs.touchMyConfirmTimestamp(this.currentUserId, 0n);
+    await this.auto.onConfirmDevicesSettingChanged(this.currentUserId, 0n);
+    this.refreshWindowScreenProtection();
+    this.notifyUi();
+  }
+
+  getSecurityChatOverride(webChatId: string): SecurityChatOverride {
+    const dialogId = safeToSpiderDialogId(webChatId);
+    return this.securityPrefs.getChatOverride(this.currentUserId, dialogId);
+  }
+
+  async setSecurityChatOverride(webChatId: string, next: SecurityChatOverride): Promise<void> {
+    await this.ensureLoaded();
+    const dialogId = safeToSpiderDialogId(webChatId);
+    if (this.currentUserId === 0n || dialogId === 0n) return;
+    await this.securityPrefs.setChatOverride(this.currentUserId, dialogId, next);
+    if (dialogId > 0n) {
+      await this.securityPrefs.touchMyConfirmTimestamp(this.currentUserId, dialogId);
+      await this.auto.onConfirmDevicesSettingChanged(this.currentUserId, dialogId);
+    }
+    this.refreshWindowScreenProtection();
+    this.notifyUi();
+  }
+
+  getSecurityEffective(webChatId: string): EffectiveSecurityConfig {
+    const dialogId = safeToSpiderDialogId(webChatId);
+    return this.securityPrefs.effective(this.currentUserId, dialogId);
+  }
+
+  listEnabledWebChats(): Array<{ webChatId: string; dialogId: bigint; isPrivate: boolean; pending: number; noCopyByMe: boolean; noCopyByThem: boolean }> {
+    const uid = this.currentUserId;
+    if (uid === 0n) return [];
+    const out: Array<{ webChatId: string; dialogId: bigint; isPrivate: boolean; pending: number; noCopyByMe: boolean; noCopyByThem: boolean }> = [];
+    for (const did of this.auto.listEnabledDialogs(uid)) {
+      const mapped = this.dialogToWebChat.get(`${uid}:${did}`) ?? spiderDialogIdToWebChatId(did, false);
+      out.push({
+        webChatId: mapped,
+        dialogId: did,
+        isPrivate: did > 0n,
+        pending: this.auto.pendingDevices(uid, did).length,
+        noCopyByMe: did > 0n && this.noCopy.byMe(uid, did),
+        noCopyByThem: did > 0n && this.noCopy.byThem(uid, did),
+      });
+    }
+    return out;
+  }
+
+  getSecurityStatusSummary(): {
+    headline: string;
+    needsAttention: boolean;
+    pendingTotal: number;
+    hasBackup: boolean;
+    hasRecoveryCode: boolean;
+    lastBackupAt: number;
+    lastBackupError: string;
+    myFullCode: string;
+  } {
+    const uid = this.currentUserId;
+    const chats = this.listEnabledWebChats();
+    const pendingTotal = chats.reduce((acc, c) => acc + c.pending, 0);
+    const id = uid !== 0n ? this.auto.getIdentity(uid) : undefined;
+    const myFullCode = id ? bundleFullCode(id.bundle) : '—';
+    const bSet = uid !== 0n ? this.backup.getSettings(uid) : undefined;
+    const hasCode = Boolean(uid !== 0n && this.backup.hasRecoveryCode(uid) && bSet?.recoveryCodeConfirmed);
+    const lastBackupAt = bSet?.lastBackupAt ?? 0;
+    const lastBackupError = bSet?.lastError ?? '';
+    const hasBackup = lastBackupAt > 0;
+
+    let headline = 'Всё в порядке';
+    let needsAttention = false;
+    if (pendingTotal > 0) {
+      headline = `Ждут подтверждения: ${pendingTotal}`;
+      needsAttention = true;
+    } else if (!hasCode || !hasBackup) {
+      headline = 'Сделайте первую копию';
+      needsAttention = true;
+    } else if (lastBackupError) {
+      headline = 'Последняя копия не сохранилась';
+      needsAttention = true;
+    } else if (uid !== 0n && this.backup.needsQuietAttention(uid)) {
+      headline = 'Копия старше 30 дней';
+      needsAttention = true;
+    }
+    return {
+      headline,
+      needsAttention,
+      pendingTotal,
+      hasBackup,
+      hasRecoveryCode: hasCode,
+      lastBackupAt,
+      lastBackupError,
+      myFullCode,
+    };
   }
 
   getMessageMeta(webChatId: string, msgId: number): SpiderMessageMeta | undefined {
@@ -985,7 +1166,7 @@ class SpidergramDesktopRuntime {
     const topicId = threadId && Number(threadId) > 0 ? BigInt(Number(threadId)) : 0n;
     const supported = uid !== 0n && dialogId !== 0n && isSupportedSpiderDialog(uid, dialogId);
     const keys = uid !== 0n && dialogId !== 0n ? this.keyStore.keysForChat(uid, dialogId) : [];
-    const sendingKey = uid !== 0n && dialogId !== 0n ? this.keyStore.currentForSending(uid, dialogId, topicId) : undefined;
+    const sendingKey = uid !== 0n && dialogId !== 0n ? this.getEffectiveSendingKey(uid, dialogId, topicId) : undefined;
     const id = uid !== 0n ? this.auto.getIdentity(uid) : undefined;
     const devices = uid !== 0n && dialogId !== 0n ? this.auto.listDevices(uid, dialogId) : [];
 
@@ -1089,16 +1270,23 @@ class SpidergramDesktopRuntime {
 
   // ---- User actions from SpiderEncryptionModal / Lock Button ----
 
-  async toggleChatEncryption(webChatId: string, threadId?: number | string, peer?: ApiPeer): Promise<void> {
+  async toggleChatEncryption(
+    webChatId: string,
+    threadId?: number | string,
+    peer?: ApiPeer,
+  ): Promise<{ ok: boolean; blockedByAlwaysEncrypt?: boolean; message?: string }> {
     await this.ensureLoaded();
     if (peer) this.knownPeers.set(webChatId, peer);
     const uid = this.currentUserId;
     const dialogId = safeToSpiderDialogId(webChatId);
-    if (uid === 0n || dialogId === 0n || !isSupportedSpiderDialog(uid, dialogId)) return;
+    if (uid === 0n || dialogId === 0n || !isSupportedSpiderDialog(uid, dialogId)) {
+      return { ok: false };
+    }
     this.dialogToWebChat.set(`${uid}:${dialogId}`, webChatId);
 
     const topicId = threadId && Number(threadId) > 0 ? BigInt(Number(threadId)) : 0n;
     const keys = this.keyStore.keysForChat(uid, dialogId);
+    const alwaysEnc = this.securityPrefs.effective(uid, dialogId).alwaysEncrypt;
 
     if (keys.length === 0) {
       await this.auto.enableChat(uid, dialogId, true);
@@ -1106,12 +1294,20 @@ class SpidergramDesktopRuntime {
       if (created) void this.relay.sendHelloIfNeeded(created);
     } else if (topicId !== 0n) {
       const currentlyPlain = this.keyStore.isTopicPlain(uid, dialogId, topicId);
+      if (!currentlyPlain && alwaysEnc) {
+        return { ok: false, blockedByAlwaysEncrypt: true, message: 'Этот чат всегда шифруется' };
+      }
       await this.keyStore.setTopicPlain(uid, dialogId, topicId, !currentlyPlain);
     } else {
-      const sending = Boolean(this.keyStore.currentForSending(uid, dialogId));
+      const sending = Boolean(this.getEffectiveSendingKey(uid, dialogId));
+      if (sending && alwaysEnc) {
+        return { ok: false, blockedByAlwaysEncrypt: true, message: 'Этот чат всегда шифруется' };
+      }
       await this.keyStore.setSendEnabled(uid, dialogId, !sending);
     }
+    this.refreshWindowScreenProtection();
     this.notifyUi();
+    return { ok: true };
   }
 
   async importManualKey(webChatId: string, exportedText: string): Promise<boolean> {
@@ -1160,7 +1356,7 @@ class SpidergramDesktopRuntime {
     }
     const currentlyByMe = this.noCopy.byMe(uid, dialogId);
     const nextOn = !currentlyByMe;
-    const sendingKey = this.keyStore.currentForSending(uid, dialogId);
+    const sendingKey = this.getEffectiveSendingKey(uid, dialogId);
     if (nextOn && !sendingKey) {
       return { ok: false, message: 'Сначала включите шифрование Spidergram в этом чате.' };
     }
@@ -1786,7 +1982,7 @@ class SpidergramDesktopRuntime {
         if (this.ghost.shouldHideForChat(this.currentUserId, dialogId, GHOST_TYPING)) {
           return { handled: true, response: undefined };
         }
-        const key = this.keyStore.currentForSending(this.currentUserId, dialogId);
+        const key = this.getEffectiveSendingKey(this.currentUserId, dialogId);
         if (key && !this.telegramConnected) {
           const topicId = params.threadId && Number(params.threadId) > 0 ? BigInt(Number(params.threadId)) : 0n;
           void this.relay.sendLive(key, params.action.type === 'cancel' ? 0 : 1, topicId);
@@ -1807,7 +2003,7 @@ class SpidergramDesktopRuntime {
       if (params?.chat && params.draft) {
         const dialogId = safeToSpiderDialogId(params.chat.id);
         const tid = params.threadId && Number(params.threadId) > 0 ? BigInt(Number(params.threadId)) : 0n;
-        const key = this.keyStore.currentForSending(this.currentUserId, dialogId, tid);
+        const key = this.getEffectiveSendingKey(this.currentUserId, dialogId, tid);
         if (!key && this.shouldBlockPlaintext(params.chat.id, tid)) {
           // Fail-closed: waiting for encryption key, never upload plaintext draft
           return { handled: true, response: undefined };
@@ -1876,7 +2072,7 @@ class SpidergramDesktopRuntime {
       throw new Error('Spidergram: отложенная пересылка пока требует подключения к Telegram');
     }
 
-    const targetKey = this.keyStore.currentForSending(this.currentUserId, toDialogId, threadId);
+    const targetKey = this.getEffectiveSendingKey(this.currentUserId, toDialogId, threadId);
     if (!targetKey && this.shouldBlockPlaintext(toChat.id, threadId)) {
       throw new Error('Spidergram: ключ шифрования целевого чата ещё не получен');
     }
@@ -2051,7 +2247,7 @@ class SpidergramDesktopRuntime {
 
     const replyInfo = params.replyInfo;
     const threadId = replyInfo?.type === 'message' && replyInfo.replyToTopId ? BigInt(replyInfo.replyToTopId) : 0n;
-    const key = this.keyStore.currentForSending(this.currentUserId, dialogId, threadId);
+    const key = this.getEffectiveSendingKey(this.currentUserId, dialogId, threadId);
     if (!key) {
       // Fail-closed: if encryption is enabled/announced in this chat and key has not arrived yet, never leak plaintext!
       if (this.shouldBlockPlaintext(chat.id, threadId)) {
@@ -2901,7 +3097,7 @@ class SpidergramDesktopRuntime {
       return { handled: false as const, args };
     }
     const dialogId = safeToSpiderDialogId(chat.id);
-    const key = this.keyStore.currentForSending(this.currentUserId, dialogId);
+    const key = this.getEffectiveSendingKey(this.currentUserId, dialogId);
     const isScheduled = Boolean(params.message.isScheduled);
     const wasEncrypted = this.isMessageEncrypted(chat.id, params.message);
     if (!key) {
@@ -3853,7 +4049,7 @@ class SpidergramDesktopRuntime {
             chat: { isProtected: isProt },
           });
           if (this.openWebChatId === msg.chatId) {
-            void setWindowScreenProtection(isProt);
+            this.refreshWindowScreenProtection();
           }
           this.notifyUi();
         }

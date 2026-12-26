@@ -15,6 +15,10 @@ import useFlag from '../../../hooks/useFlag';
 import useLang from '../../../hooks/useLang';
 import useLastCallback from '../../../hooks/useLastCallback';
 
+import { spidergramRuntime } from '../../../spidergram/runtime/spidergramRuntime';
+import SpiderBackupModal from '../../../spidergram/ui/SpiderBackupModal';
+
+import Button from '../../ui/Button';
 import ConfirmDialog from '../../ui/ConfirmDialog';
 
 type OwnProps = {
@@ -30,6 +34,8 @@ const SignOutDialog = ({ isOpen, onClose }: OwnProps) => {
   const lang = useLang();
   const [isWalletCheckDone, markWalletCheckDone, unmarkWalletCheckDone] = useFlag();
   const [isWalletCheckTimedOut, setIsWalletCheckTimedOut] = useState(false);
+  const [hasSpiderData, setHasSpiderData] = useState(false);
+  const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
   const walletCheckIdRef = useRef(0);
   const isWalletAvailable = useSelector(selectIsWalletAvailable);
   const hasLocalOnlyWalletPhrase = useSelector(selectHasLocalOnlyWalletPhrase);
@@ -70,11 +76,24 @@ const SignOutDialog = ({ isOpen, onClose }: OwnProps) => {
   useEffect(() => {
     if (isOpen) {
       if (isWalletAvailable) checkWallets();
+      const uid = spidergramRuntime.getCurrentUserId();
+      if (uid !== 0n) {
+        if (spidergramRuntime.keyStore.hasAnyKeys(uid)) {
+          setHasSpiderData(true);
+        } else {
+          void spidergramRuntime.archive.exportRecords(uid)
+            .then((recs) => setHasSpiderData(recs.length > 0))
+            .catch(() => setHasSpiderData(false));
+        }
+      } else {
+        setHasSpiderData(false);
+      }
       return;
     }
 
     walletCheckIdRef.current++;
     unmarkWalletCheckDone();
+    setIsBackupModalOpen(false);
   }, [isOpen, isWalletAvailable, checkWallets, unmarkWalletCheckDone]);
 
   const handleConfirm = useLastCallback(() => {
@@ -100,6 +119,24 @@ const SignOutDialog = ({ isOpen, onClose }: OwnProps) => {
       </p>
       {hasUnbackedWallet && !unbackedWalletNanos && <p>{lang('WalletLogoutWarning')}</p>}
       {isKeyRotationWarned && <p>{lang('WalletLogoutKeyRotation')}</p>}
+      {hasSpiderData && (
+        <div className="mt-2">
+          <p>
+            При выходе ключи и локальный архив шифрованных сообщений на этом компьютере будут удалены.
+            Сделайте резервную копию, чтобы не потерять переписку.
+          </p>
+          <Button
+            size="smaller"
+            color="primary"
+            onClick={() => setIsBackupModalOpen(true)}
+          >
+            Создать копию перед выходом
+          </Button>
+        </div>
+      )}
+      {isBackupModalOpen && (
+        <SpiderBackupModal onClose={() => setIsBackupModalOpen(false)} />
+      )}
     </ConfirmDialog>
   );
 };

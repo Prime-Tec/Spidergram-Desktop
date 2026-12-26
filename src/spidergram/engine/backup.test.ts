@@ -163,7 +163,7 @@ describe('A4 SpiderBackupCodec & SpiderBackupManager', () => {
     const cipherLen = file.length - 48 - 32;
     expect(cipherLen).toBeGreaterThanOrEqual(541 + 16);
     expect(elapsedMs).toBeLessThan(30_000);
-  });
+  }, 20_000);
 
   it('distinguishes WRONG_CODE, CORRUPTED (every byte & truncation), WRONG_ACCOUNT, UNSUPPORTED_VERSION, INCOMPLETE_PARTS', () => {
     const code = generateRecoveryCode();

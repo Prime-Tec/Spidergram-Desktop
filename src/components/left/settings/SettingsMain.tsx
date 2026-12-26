@@ -1,5 +1,7 @@
-import { memo, useEffect } from '../../../lib/teact/teact';
+import { memo, useEffect, useState } from '../../../lib/teact/teact';
 import { getActions, withGlobal } from '../../../global';
+import { spidergramRuntime } from '../../../spidergram/runtime/spidergramRuntime';
+import SpiderSecurityModal from '../../../spidergram/ui/SpiderSecurityModal';
 
 import type { ApiStarsAmount, ApiTonAmount } from '../../../api/types';
 import { SettingsScreens } from '../../../types';
@@ -77,6 +79,15 @@ const SettingsMain = ({
 
   const { isMobile } = useAppLayout();
   const isMobileDevice = isMobile && (IS_IOS || IS_ANDROID);
+  const [isSpiderSecurityOpen, setIsSpiderSecurityOpen] = useState(false);
+  const [spiderSummary, setSpiderSummary] = useState(() => spidergramRuntime.getSecurityStatusSummary());
+
+  useEffect(() => {
+    setSpiderSummary(spidergramRuntime.getSecurityStatusSummary());
+    return spidergramRuntime.subscribeUi(() => {
+      setSpiderSummary(spidergramRuntime.getSecurityStatusSummary());
+    });
+  }, []);
 
   useEffect(() => {
     if (currentUserId) {
@@ -132,6 +143,17 @@ const SettingsMain = ({
             />
           </Island>
         )}
+
+        <Island>
+          <Row
+            before={<RowIcon name="lock-filled" color="green" />}
+            title="Защита и копия"
+            subtitle={spiderSummary.headline}
+            dividerInset={RowDividerInset.IconCompact}
+            onClick={() => setIsSpiderSecurityOpen(true)}
+            testId="settings-spider-security"
+          />
+        </Island>
 
         <Island>
           <Row
@@ -324,6 +346,9 @@ const SettingsMain = ({
           />
         </Island>
       </div>
+      {isSpiderSecurityOpen && (
+        <SpiderSecurityModal onClose={() => setIsSpiderSecurityOpen(false)} />
+      )}
     </div>
   );
 };

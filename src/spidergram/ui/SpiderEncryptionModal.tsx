@@ -3,6 +3,16 @@ import { memo, useEffect, useState } from '../../lib/teact/teact';
 import type { ApiPeer } from '../../api/types';
 import { DEVICE_STATE_PENDING, DEVICE_STATE_REJECTED, DEVICE_STATE_TRUSTED } from '../engine/auto';
 import {
+  NOTIFY_INHERIT,
+  NOTIFY_NAME_AND_TEXT,
+  NOTIFY_NAME_ONLY,
+  NOTIFY_NOTHING,
+  OVERRIDE_INHERIT,
+  OVERRIDE_OFF,
+  OVERRIDE_ON,
+  type SecurityChatOverride,
+} from '../engine/securityPrefs';
+import {
   type SpiderChatUiState,
   spidergramRuntime,
   type SpiderUpdateUiState,
@@ -17,29 +27,57 @@ type OwnProps = {
   onClose: () => void;
 };
 
+/** Unified "Защита чата" screen (A6), matching Android SpiderEncryptionActivity layout and order. */
 const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) => {
   const [state, setState] = useState<SpiderChatUiState>(() => spidergramRuntime.getChatUiState(chatId, threadId));
   const [updateState, setUpdateState] = useState<SpiderUpdateUiState>(() => spidergramRuntime.getUpdateUiState());
+  const [chatOv, setChatOv] = useState<SecurityChatOverride>(() => spidergramRuntime.getSecurityChatOverride(chatId));
+  const [chatEff, setChatEff] = useState(() => spidergramRuntime.getSecurityEffective(chatId));
   const [importInput, setImportInput] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [showExport, setShowExport] = useState(false);
+  const [confirmMaxOff, setConfirmMaxOff] = useState(false);
+  const [pendingMaxVal, setPendingMaxVal] = useState<number>(OVERRIDE_INHERIT);
 
-  useEffect(() => {
+  const sync = () => {
     setState(spidergramRuntime.getChatUiState(chatId, threadId));
     setUpdateState(spidergramRuntime.getUpdateUiState());
-    return spidergramRuntime.subscribeUi(() => {
-      setState(spidergramRuntime.getChatUiState(chatId, threadId));
-      setUpdateState(spidergramRuntime.getUpdateUiState());
-    });
+    setChatOv(spidergramRuntime.getSecurityChatOverride(chatId));
+    setChatEff(spidergramRuntime.getSecurityEffective(chatId));
+  };
+
+  useEffect(() => {
+    sync();
+    return spidergramRuntime.subscribeUi(sync);
   }, [chatId, threadId]);
 
   const handleToggle = async () => {
-    await spidergramRuntime.toggleChatEncryption(chatId, threadId, peer);
+    const res = await spidergramRuntime.toggleChatEncryption(chatId, threadId, peer);
+    if (res.blockedByAlwaysEncrypt && res.message) {
+      setStatusMsg(res.message);
+    }
   };
 
   const handleToggleNoCopy = async () => {
     const res = await spidergramRuntime.toggleNoCopy(chatId, peer);
     setStatusMsg(res.message);
+  };
+
+  const applyChatOverride = async (patch: Partial<SecurityChatOverride>) => {
+    const next = { ...chatOv, ...patch };
+    setChatOv(next);
+    await spidergramRuntime.setSecurityChatOverride(chatId, next);
+  };
+
+  const handleMaxOverrideChange = (val: number) => {
+    const globalMax = spidergramRuntime.getSecurityGlobal().maxProtection;
+    const disabling = chatEff.maxProtection && (val === OVERRIDE_OFF || (val === OVERRIDE_INHERIT && !globalMax));
+    if (disabling) {
+      setPendingMaxVal(val);
+      setConfirmMaxOff(true);
+    } else {
+      void applyChatOverride({ maxProtection: val });
+    }
   };
 
   const handleImport = async () => {
@@ -61,7 +99,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
   const handlePingRelay = async () => {
     setStatusMsg('Проверка запасного канала...');
     const ok = await spidergramRuntime.pingRelay();
-    setStatusMsg(ok ? 'Запасной канал Yandex Cloud отвечает.' : 'Запасной канал недоступен.');
+    setStatusMsg(ok ? 'Запасной канал отвечает.' : 'Запасной канал недоступен.');
   };
 
   const handleCheckUpdate = async () => {
@@ -76,23 +114,12 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
     }
   };
 
-  const handleInstallUpdate = () => {
-    setStatusMsg('');
-    void spidergramRuntime.installAvailableUpdate();
-  };
-
-  const formatUpdateProgress = () => {
-    const p = updateState.progress;
-    if (!p) return '';
-    if (p.stage === 'checksum') return 'Получение контрольной суммы SHA-256...';
-    if (p.stage === 'downloading') {
-      const dlMb = (p.downloaded / (1024 * 1024)).toFixed(1);
-      const totMb = p.total > 0 ? ` / ${(p.total / (1024 * 1024)).toFixed(1)} МБ` : ' МБ';
-      return `Загрузка: ${p.percent}% (${dlMb}${totMb})`;
-    }
-    if (p.stage === 'verifying') return 'Проверка подписи SHA-256...';
-    if (p.stage === 'installing') return 'Запуск установки...';
-    return 'Перезапуск Spidergram...';
+  const handleSendHistory = async (targetDevKey: string) => {
+    setStatusMsg('Шифрование и отправка истории...');
+    const ok = await spidergramRuntime.sendOwnHistoryTransfer(chatId, targetDevKey);
+    setStatusMsg(ok
+      ? 'История зашифрована и отправлена в «Избранное» для нового устройства.'
+      : 'Не удалось отправить историю.');
   };
 
   const copyText = (text: string, label: string) => {
@@ -101,35 +128,217 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
     });
   };
 
+  const pendingDevices = state.devices.filter((d) => d.state === DEVICE_STATE_PENDING && !d.isSelf);
+  const maxLocked = chatEff.maxProtection;
+
   return (
     <div className="spider-modal-backdrop" onClick={onClose}>
       <div className="spider-modal" onClick={(e) => e.stopPropagation()}>
         <div className="spider-modal-header">
-          <h3 className="spider-modal-title">🔒 Шифрование Spidergram</h3>
+          <h3 className="spider-modal-title">🔒 Защита чата</h3>
           <button type="button" className="spider-modal-close" onClick={onClose} aria-label="Закрыть">×</button>
         </div>
 
+        {/* 1. Encryption status + device code + backup channel */}
         <div className="spider-row">
           <div>
             <strong>{state.isSendingEncrypted ? 'Шифрование включено' : state.hasKey ? 'Шифрование на паузе' : 'Шифрование выключено'}</strong>
             <div className="spider-hint">
-              AES-256-GCM-SIV · X25519 + ML-KEM-768 · уровень {state.capsLevel}
+              Запасной канал: {state.relayStatus.reachable ? 'на связи' : 'нет ответа'}
+              {' · '}
+              Telegram: {state.telegramConnected ? 'подключён' : 'офлайн'}
             </div>
           </div>
-          <button type="button" className="spider-btn" onClick={handleToggle}>
+          <button type="button" className="spider-btn" onClick={() => void handleToggle()}>
             {state.isSendingEncrypted ? 'Выключить' : 'Включить'}
           </button>
         </div>
 
+        {state.peerOutdatedConfirmWarning && (
+          <div className="spider-hint" style="color:#e65100;margin-bottom:0.5rem;">
+            ⚠️ Собеседник на старой версии Spidergram — попросите обновиться, чтобы новые устройства ждали подтверждения.
+          </div>
+        )}
+
+        {/* 2. Pending 1-tap approvals & own-device history transfer offers */}
+        {pendingDevices.length > 0 && (
+          <div className="spider-section">
+            <div className="spider-section-title">Ждут подтверждения ({pendingDevices.length})</div>
+            {pendingDevices.map((dev) => (
+              <div key={dev.deviceKey} className="spider-device-card">
+                <div className="spider-row">
+                  <span>Новое устройство (пользователь {dev.userId.toString()})</span>
+                  <span className="spider-device-badge pending">Ждёт</span>
+                </div>
+                <div className="spider-code-box">{dev.fullCode}</div>
+                <div className="spider-row" style="margin-top:0.45rem;justify-content:flex-end;">
+                  <button
+                    type="button"
+                    className="spider-btn"
+                    onClick={() => void spidergramRuntime.approveDevice(chatId, dev.deviceKey)}
+                  >
+                    Подтвердить
+                  </button>
+                  <button
+                    type="button"
+                    className="spider-btn danger"
+                    onClick={() => void spidergramRuntime.rejectDevice(chatId, dev.deviceKey)}
+                  >
+                    Отклонить
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {state.historyOffers.length > 0 && (
+          <div className="spider-section">
+            <div className="spider-section-title">Новое ваше устройство</div>
+            {state.historyOffers.map((dev) => (
+              <div key={dev.deviceKey} className="spider-device-card">
+                <div className="spider-hint" style="margin-bottom:0.35rem;">
+                  Открыть на новом устройстве старые сообщения? Код: <strong>{dev.code}</strong>
+                </div>
+                <div className="spider-row" style="justify-content:flex-end;">
+                  <button
+                    type="button"
+                    className="spider-btn"
+                    onClick={() => void handleSendHistory(dev.deviceKey)}
+                  >
+                    Открыть старые сообщения
+                  </button>
+                  <button
+                    type="button"
+                    className="spider-btn secondary"
+                    onClick={() => void spidergramRuntime.dismissHistoryOffer(chatId, dev.deviceKey)}
+                  >
+                    Позже
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* 3. Per-chat A5 security switches */}
+        <div className="spider-section">
+          <div className="spider-section-title">Защита в этом чате</div>
+
+          <div className="spider-row">
+            <span><strong>Максимальная защита</strong></span>
+            <select
+              className="spider-input"
+              style="width:auto;"
+              value={String(chatOv.maxProtection)}
+              onChange={(e) => handleMaxOverrideChange(Number((e.target as HTMLSelectElement).value))}
+            >
+              <option value={String(OVERRIDE_INHERIT)}>Как в общих настройках</option>
+              <option value={String(OVERRIDE_ON)}>Включено</option>
+              <option value={String(OVERRIDE_OFF)}>Выключено</option>
+            </select>
+          </div>
+
+          {confirmMaxOff && (
+            <div className="spider-device-card" style="margin-bottom:0.5rem;">
+              <div style="font-weight:600;margin-bottom:0.25rem;">Выключить максимальную защиту для чата?</div>
+              <div className="spider-row" style="justify-content:flex-end;">
+                <button type="button" className="spider-btn secondary" onClick={() => setConfirmMaxOff(false)}>
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  className="spider-btn danger"
+                  onClick={() => {
+                    setConfirmMaxOff(false);
+                    void applyChatOverride({ maxProtection: pendingMaxVal });
+                  }}
+                >
+                  Выключить
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="spider-row" style={maxLocked ? 'opacity:0.55;' : undefined}>
+            <span>Всегда шифровать</span>
+            <select
+              className="spider-input"
+              style="width:auto;"
+              disabled={maxLocked}
+              value={String(maxLocked ? OVERRIDE_ON : chatOv.alwaysEncrypt)}
+              onChange={(e) => void applyChatOverride({ alwaysEncrypt: Number((e.target as HTMLSelectElement).value) })}
+            >
+              <option value={String(OVERRIDE_INHERIT)}>Как в общих настройках</option>
+              <option value={String(OVERRIDE_ON)}>Включено</option>
+              <option value={String(OVERRIDE_OFF)}>Выключено</option>
+            </select>
+          </div>
+
+          <div className="spider-row" style={maxLocked ? 'opacity:0.55;' : undefined}>
+            <span>Запретить снимки экрана</span>
+            <select
+              className="spider-input"
+              style="width:auto;"
+              disabled={maxLocked}
+              value={String(maxLocked ? OVERRIDE_ON : chatOv.noScreenshots)}
+              onChange={(e) => void applyChatOverride({ noScreenshots: Number((e.target as HTMLSelectElement).value) })}
+            >
+              <option value={String(OVERRIDE_INHERIT)}>Как в общих настройках</option>
+              <option value={String(OVERRIDE_ON)}>Включено</option>
+              <option value={String(OVERRIDE_OFF)}>Выключено</option>
+            </select>
+          </div>
+
+          <div className="spider-row" style={maxLocked ? 'opacity:0.55;' : undefined}>
+            <span>Уведомления</span>
+            <select
+              className="spider-input"
+              style="width:auto;"
+              disabled={maxLocked}
+              value={String(maxLocked ? NOTIFY_NOTHING : chatOv.notifyMode)}
+              onChange={(e) => void applyChatOverride({ notifyMode: Number((e.target as HTMLSelectElement).value) })}
+            >
+              <option value={String(NOTIFY_INHERIT)}>Как в общих настройках</option>
+              <option value={String(NOTIFY_NAME_AND_TEXT)}>Имя и текст</option>
+              <option value={String(NOTIFY_NAME_ONLY)}>Только имя</option>
+              <option value={String(NOTIFY_NOTHING)}>Ничего</option>
+            </select>
+          </div>
+
+          {state.isPrivateChat && (
+            <div className="spider-row" style={maxLocked ? 'opacity:0.55;' : undefined}>
+              <div>
+                <span>Подтверждать новые устройства</span>
+                {state.confirmByPeer && (
+                  <div className="spider-hint">Включено собеседником</div>
+                )}
+              </div>
+              <select
+                className="spider-input"
+                style="width:auto;"
+                disabled={maxLocked}
+                value={String(maxLocked ? OVERRIDE_ON : chatOv.confirmNewDevices)}
+                onChange={(e) => void applyChatOverride({ confirmNewDevices: Number((e.target as HTMLSelectElement).value) })}
+              >
+                <option value={String(OVERRIDE_INHERIT)}>Как в общих настройках</option>
+                <option value={String(OVERRIDE_ON)}>Включено</option>
+                <option value={String(OVERRIDE_OFF)}>Выключено</option>
+              </select>
+            </div>
+          )}
+        </div>
+
+        {/* 4. Forbid copying (DM only) */}
         {state.isPrivateChat && (
           <div className="spider-section">
             <div className="spider-row">
               <div>
-                <strong>🛡 Запрет копирования и пересылки</strong>
+                <strong>Запретить копирование</strong>
                 <div className="spider-hint">
                   {state.isNoCopyProtected
-                    ? `Включён${state.noCopyByMe && state.noCopyByThem ? ' обоими' : state.noCopyByMe ? ' вами' : ' собеседником'} (защита окна Windows активна).`
-                    : 'Без Premium и без уведомления Telegram: запрещает копирование, пересылку и снимки экрана.'}
+                    ? `Включено${state.noCopyByMe && state.noCopyByThem ? ' обоими' : state.noCopyByMe ? ' вами' : ' собеседником'} · действует у обоих`
+                    : 'Действует у обоих · запрещает копирование, пересылку и снимки экрана'}
                 </div>
                 {state.noCopyByMe && !state.peerSupportsNoCopy && state.devices.length > 1 && (
                   <div className="spider-hint" style="color:#e65100;">
@@ -140,7 +349,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
               <button
                 type="button"
                 className={state.noCopyByMe ? 'spider-btn danger' : 'spider-btn secondary'}
-                onClick={handleToggleNoCopy}
+                onClick={() => void handleToggleNoCopy()}
               >
                 {state.noCopyByMe ? 'Снять мой запрет' : 'Запретить'}
               </button>
@@ -148,37 +357,21 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
           </div>
         )}
 
+        {/* 5. Devices in chat */}
         <div className="spider-section">
-          <div className="spider-section-title">Код этого устройства (Windows)</div>
-          <div className="spider-code-box">{state.myFullCode}</div>
-          <div className="spider-row" style="margin-top:0.4rem;">
-            <span className="spider-hint">Ключи защищены Windows DPAPI</span>
+          <div className="spider-section-title">Устройства в чате ({state.devices.length})</div>
+          <div className="spider-code-box" style="margin-bottom:0.4rem;">{state.myFullCode}</div>
+          <div className="spider-row" style="margin-bottom:0.55rem;">
+            <span className="spider-hint">Код этого компьютера</span>
             <button type="button" className="spider-btn secondary" onClick={() => copyText(state.myFullCode, 'Код')}>
               Копировать
             </button>
           </div>
-        </div>
-
-        <div className="spider-section">
-          <div className="spider-section-title">
-            Устройства и коды ({state.devices.length})
-          </div>
-          {state.devices.length === 0 && (
-            <div className="spider-hint">Пока нет других устройств в этом чате.</div>
-          )}
-          {state.devices.map((dev) => {
-            const badgeClass = dev.state === DEVICE_STATE_TRUSTED
-              ? 'trusted'
-              : dev.state === DEVICE_STATE_PENDING
-                ? 'pending'
-                : 'rejected';
-            const badgeText = dev.isSelf
-              ? 'Это устройство'
-              : dev.state === DEVICE_STATE_TRUSTED
-                ? (dev.verified ? 'Сверено' : 'Доверено (TOFU)')
-                : dev.state === DEVICE_STATE_PENDING
-                  ? 'Ожидает подтверждения'
-                  : 'Отклонено';
+          {state.devices.filter((d) => !d.isSelf && d.state !== DEVICE_STATE_PENDING).map((dev) => {
+            const badgeClass = dev.state === DEVICE_STATE_TRUSTED ? 'trusted' : 'rejected';
+            const badgeText = dev.state === DEVICE_STATE_TRUSTED
+              ? (dev.verified ? 'Код сверен' : 'Подключено')
+              : 'Отклонено';
 
             return (
               <div key={dev.deviceKey} className="spider-device-card">
@@ -187,15 +380,15 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
                   <span className={`spider-device-badge ${badgeClass}`}>{badgeText}</span>
                 </div>
                 <div className="spider-code-box">{dev.fullCode}</div>
-                {!dev.isSelf && dev.state !== DEVICE_STATE_REJECTED && (
+                {dev.state !== DEVICE_STATE_REJECTED && (
                   <div className="spider-row" style="margin-top:0.45rem;justify-content:flex-end;">
-                    {(!dev.verified || dev.state === DEVICE_STATE_PENDING) && (
+                    {!dev.verified && (
                       <button
                         type="button"
                         className="spider-btn"
                         onClick={() => void spidergramRuntime.approveDevice(chatId, dev.deviceKey)}
                       >
-                        {dev.state === DEVICE_STATE_PENDING ? 'Подтвердить' : 'Код сверен'}
+                        Код сверен
                       </button>
                     )}
                     <button
@@ -212,16 +405,17 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
           })}
         </div>
 
+        {/* 6. Rare actions at bottom */}
         <div className="spider-section">
-          <div className="spider-section-title">Ключ чата</div>
+          <div className="spider-section-title">Дополнительно</div>
           {state.keyFingerprint && (
             <div className="spider-row">
-              <span>Отпечаток: <code>{state.keyFingerprint}</code></span>
+              <span>Ключ: <code>{state.keyFingerprint}</code></span>
               <div style="display:flex;gap:0.35rem;">
                 <button type="button" className="spider-btn secondary" onClick={() => setShowExport(!showExport)}>
                   {showExport ? 'Скрыть' : 'Экспорт'}
                 </button>
-                <button type="button" className="spider-btn secondary" onClick={handleRotate}>
+                <button type="button" className="spider-btn secondary" onClick={() => void handleRotate()}>
                   Сменить ключ
                 </button>
               </div>
@@ -248,62 +442,19 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
               value={importInput}
               onInput={(e) => setImportInput((e.target as HTMLInputElement).value)}
             />
-            <button type="button" className="spider-btn secondary" onClick={handleImport}>Импорт</button>
-          </div>
-        </div>
-
-        <div className="spider-section">
-          <div className="spider-section-title">Запасной канал (без VPN) и обновления</div>
-          <div className="spider-row">
-            <span>
-              Yandex Cloud: <strong>{state.relayStatus.reachable ? 'на связи' : 'нет ответа'}</strong>
-              {' · '}
-              Telegram: <strong>{state.telegramConnected ? 'подключён' : 'офлайн'}</strong>
-            </span>
-            <button type="button" className="spider-btn secondary" onClick={handlePingRelay}>
-              Проверить
-            </button>
+            <button type="button" className="spider-btn secondary" onClick={() => void handleImport()}>Импорт</button>
           </div>
           <div className="spider-row">
-            <span className="spider-hint">
-              {updateState.hasUpdate && updateState.release
-                ? `Доступно обновление: ${updateState.release.tagName} (сейчас v${updateState.currentVersion})`
-                : `Spidergram Desktop v${updateState.currentVersion}`}
-            </span>
+            <span className="spider-hint">Spidergram Desktop v{updateState.currentVersion}</span>
             <div style="display:flex;gap:0.35rem;">
-              {updateState.hasUpdate && updateState.canSelfUpdate && (
-                <button
-                  type="button"
-                  className="spider-btn"
-                  disabled={updateState.installing}
-                  onClick={handleInstallUpdate}
-                >
-                  {updateState.installing ? 'Обновление...' : 'Обновить'}
-                </button>
-              )}
-              <button
-                type="button"
-                className="spider-btn secondary"
-                disabled={updateState.checking || updateState.installing}
-                onClick={handleCheckUpdate}
-              >
-                {updateState.checking ? 'Проверка...' : 'Проверить'}
+              <button type="button" className="spider-btn secondary" onClick={() => void handlePingRelay()}>
+                Запасной канал
+              </button>
+              <button type="button" className="spider-btn secondary" onClick={() => void handleCheckUpdate()}>
+                Обновления
               </button>
             </div>
           </div>
-          {updateState.installing && updateState.progress && (
-            <div>
-              <div className="spider-hint">{formatUpdateProgress()}</div>
-              <div className="spider-progress-track">
-                <div className="spider-progress-fill" style={`width:${updateState.progress.percent}%`} />
-              </div>
-            </div>
-          )}
-          {updateState.error && (
-            <div className="spider-hint" style="color:#f85149;">
-              {updateState.error}
-            </div>
-          )}
         </div>
 
         {statusMsg && (

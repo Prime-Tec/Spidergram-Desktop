@@ -239,6 +239,14 @@ function getNotificationContent(chat: ApiChat, message: ApiMessage, reaction?: A
 
   const { isScreenLocked } = global.passcode;
   const isSelf = chat.id === global.currentUserId;
+  const spiderPriv = spidergramRuntime.getNotificationPrivacy(chat.id, message);
+
+  if (spiderPriv.hideIdentity) {
+    return {
+      title: spiderPriv.replacementTitle || 'Spidergram',
+      body: spiderPriv.replacementBody || 'Новое сообщение',
+    };
+  }
 
   let body: string;
   if (
@@ -246,27 +254,32 @@ function getNotificationContent(chat: ApiChat, message: ApiMessage, reaction?: A
     && getShouldShowMessagePreview(chat, selectNotifyDefaults(global), getChatNotifyException(global, chat))
   ) {
     const senderName = sender ? getMessageSenderName(lang, chat.id, sender) : undefined;
-    let summary = isActionMessage(message)
-      ? jsxToHtml(<span><ActionMessageText message={message} asPreview /></span>)[0].textContent || ''
-      : previewToPlainText(buildMessagePreview(message, {
-        lang, statefulContent: getMessageStatefulContent(global, message),
-      }), lang);
+    if (spiderPriv.hideBody) {
+      const summary = spiderPriv.replacementBody || '🔒 Шифрованное сообщение';
+      body = senderName ? `${senderName}: ${summary}` : summary;
+    } else {
+      let summary = isActionMessage(message)
+        ? jsxToHtml(<span><ActionMessageText message={message} asPreview /></span>)[0].textContent || ''
+        : previewToPlainText(buildMessagePreview(message, {
+          lang, statefulContent: getMessageStatefulContent(global, message),
+        }), lang);
 
-    // The chat list preview stays without the comment, as in the Android app
-    const { action } = message.content;
+      // The chat list preview stays without the comment, as in the Android app
+      const { action } = message.content;
 
-    if (action?.type === 'gramTransfer' && action.comment) {
-      summary = `${summary}: ${action.comment}`;
+      if (action?.type === 'gramTransfer' && action.comment) {
+        summary = `${summary}: ${action.comment}`;
+      }
+
+      if (hasReaction) {
+        const emoji = getReactionEmoji(reaction);
+        summary = lang('PushReactText', { emoji, summary });
+      }
+
+      summary = spidergramRuntime.sanitizeNotificationText(summary);
+
+      body = senderName ? `${senderName}: ${summary}` : summary;
     }
-
-    if (hasReaction) {
-      const emoji = getReactionEmoji(reaction);
-      summary = lang('PushReactText', { emoji, summary });
-    }
-
-    summary = spidergramRuntime.sanitizeNotificationText(summary);
-
-    body = senderName ? `${senderName}: ${summary}` : summary;
   } else {
     body = lang('NotificationMessageTextHidden');
   }
@@ -376,7 +389,8 @@ export async function notifyAboutMessage({
     await loadCustomEmoji(activeReaction.reaction.documentId);
   }
 
-  const icon = getGlobal().passcode.isScreenLocked ? undefined : await getAvatar(chat);
+  const spiderPriv = spidergramRuntime.getNotificationPrivacy(chat.id, message);
+  const icon = (getGlobal().passcode.isScreenLocked || spiderPriv.hideIdentity) ? undefined : await getAvatar(chat);
 
   const {
     title,

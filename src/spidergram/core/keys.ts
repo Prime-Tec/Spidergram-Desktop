@@ -259,13 +259,21 @@ export class SpiderKeyStore {
     return Boolean(this.accounts.get(ownerUid)?.pruned.has(keyId | 0));
   }
 
-  currentForSending(ownerUid: bigint, dialogId: bigint, topicId = 0n): SpiderChatKey | undefined {
+  currentForSending(
+    ownerUid: bigint,
+    dialogId: bigint,
+    topicId = 0n,
+    ignorePlainOverrides = false,
+  ): SpiderChatKey | undefined {
     const rec = this.accounts.get(ownerUid);
     if (!rec) return undefined;
     const chat = rec.chats.get(dialogId);
-    if (!chat || !chat.send || chat.keys.length === 0) return undefined;
-    if (topicId !== 0n && rec.plainTopics.get(dialogId)?.has(topicId)) {
-      return undefined;
+    if (!chat || chat.keys.length === 0) return undefined;
+    if (!ignorePlainOverrides) {
+      if (!chat.send) return undefined;
+      if (topicId !== 0n && rec.plainTopics.get(dialogId)?.has(topicId)) {
+        return undefined;
+      }
     }
     for (const k of chat.keys) {
       if (!rec.readOnly.has(k.keyId)) {

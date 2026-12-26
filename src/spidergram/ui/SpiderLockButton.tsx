@@ -30,7 +30,8 @@ const SpiderLockButton = ({ chatId, threadId, peer }: OwnProps) => {
 
   const handleClick = (e: React.MouseEvent) => {
     e.preventDefault();
-    if (!state.hasKey || state.pendingCount > 0 || e.shiftKey) {
+    const eff = spidergramRuntime.getSecurityEffective(chatId);
+    if (!state.hasKey || state.pendingCount > 0 || e.shiftKey || (state.isSendingEncrypted && eff.alwaysEncrypt)) {
       setIsModalOpen(true);
     } else {
       void spidergramRuntime.toggleChatEncryption(chatId, threadId, peer);
@@ -43,10 +44,10 @@ const SpiderLockButton = ({ chatId, threadId, peer }: OwnProps) => {
   };
 
   const title = state.isSendingEncrypted
-    ? 'Шифрование Spidergram включено (клик — выкл, ПКМ — устройства и настройки)'
+    ? 'Шифрование включено (ПКМ — Защита чата)'
     : state.hasKey
-      ? 'Шифрование Spidergram на паузе (клик — вкл, ПКМ — устройства и настройки)'
-      : 'Включить сквозное шифрование Spidergram (ПКМ — настройки)';
+      ? 'Шифрование на паузе (ПКМ — Защита чата)'
+      : 'Защита чата';
 
   const btnClass = [
     'spider-lock-btn',

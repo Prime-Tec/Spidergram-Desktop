@@ -15,10 +15,9 @@ type TabId = 'ghost' | 'premium' | 'themes';
 
 const NAME_COLOR_LABELS = ['По умолчанию', 'Красный', 'Оранжевый', 'Фиолетовый', 'Зелёный', 'Голубой', 'Синий', 'Розовый'];
 
-const SpiderGhostButton = () => {
+export const SpiderGhostModal = memo(({ onClose }: { onClose: () => void }) => {
   const [state, setState] = useState<GhostUiState>(() => spidergramRuntime.getGhostUiState());
   const [updateState, setUpdateState] = useState<SpiderUpdateUiState>(() => spidergramRuntime.getUpdateUiState());
-  const [isModalOpen, setIsModalOpen] = useState(false);
   const [tab, setTab] = useState<TabId>('ghost');
   const [statusMsg, setStatusMsg] = useState('');
   const [, setTick] = useState(0);
@@ -35,20 +34,6 @@ const SpiderGhostButton = () => {
 
   const uid = spidergramRuntime.getCurrentUserId();
 
-  const handleClick = (e: React.MouseEvent) => {
-    e.preventDefault();
-    if (e.shiftKey) {
-      setIsModalOpen(true);
-      return;
-    }
-    void spidergramRuntime.toggleGhostMode();
-  };
-
-  const handleContextMenu = (e: React.MouseEvent) => {
-    e.preventDefault();
-    setIsModalOpen(true);
-  };
-
   const handleImportTheme = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -63,10 +48,6 @@ const SpiderGhostButton = () => {
   };
 
   const openChatId = spidergramRuntime.getOpenWebChatId();
-  const title = state.enabled
-    ? 'Режим призрака включён (клик — выкл, ПКМ — центр Spidergram)'
-    : 'Режим призрака выключен (клик — вкл, ПКМ — центр Spidergram)';
-
   const ownLook = uid !== 0n ? spidergramRuntime.circle.getLook(uid) : undefined;
   const circleJoined = uid !== 0n ? spidergramRuntime.circle.isJoined(uid) : false;
   const themes = spidergramRuntime.themes.listThemes();
@@ -87,29 +68,11 @@ const SpiderGhostButton = () => {
   };
 
   return (
-    <span className="spider-lock-wrap">
-      <button
-        type="button"
-        className={`spider-lock-btn${state.enabled ? ' is-encrypted' : ''}`}
-        title={title}
-        aria-label={title}
-        onClick={handleClick}
-        onContextMenu={handleContextMenu}
-      >
-        <svg width="20" height="20" viewBox="0 0 24 24" fill={state.enabled ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.9">
-          <path d="M12 2a7 7 0 0 0-7 7v11l2.5-2 2.25 2L12 18l2.25 2 2.25-2L19 20V9a7 7 0 0 0-7-7z" />
-          <circle cx="9.5" cy="10" r="1.1" fill={state.enabled ? '#fff' : 'currentColor'} stroke="none" />
-          <circle cx="14.5" cy="10" r="1.1" fill={state.enabled ? '#fff' : 'currentColor'} stroke="none" />
-        </svg>
-        {updateState.hasUpdate && <span className="spider-update-dot" aria-hidden="true" />}
-      </button>
-
-      {isModalOpen && (
-        <div className="spider-modal-backdrop" onClick={() => setIsModalOpen(false)}>
+        <div className="spider-modal-backdrop" onClick={onClose}>
           <div className="spider-modal" onClick={(e) => e.stopPropagation()}>
             <div className="spider-modal-header">
               <h3 className="spider-modal-title">🕷 Spidergram Desktop</h3>
-              <button type="button" className="spider-modal-close" onClick={() => setIsModalOpen(false)} aria-label="Закрыть">×</button>
+              <button type="button" className="spider-modal-close" onClick={onClose} aria-label="Закрыть">×</button>
             </div>
 
             <div className="spider-row" style="gap:0.35rem;margin-bottom:0.85rem;justify-content:flex-start;flex-wrap:wrap;">
@@ -411,6 +374,61 @@ const SpiderGhostButton = () => {
             )}
           </div>
         </div>
+  );
+});
+
+const SpiderGhostButton = () => {
+  const [state, setState] = useState<GhostUiState>(() => spidergramRuntime.getGhostUiState());
+  const [updateState, setUpdateState] = useState<SpiderUpdateUiState>(() => spidergramRuntime.getUpdateUiState());
+  const [isModalOpen, setIsModalOpen] = useState(false);
+
+  useEffect(() => {
+    setState(spidergramRuntime.getGhostUiState());
+    setUpdateState(spidergramRuntime.getUpdateUiState());
+    return spidergramRuntime.subscribeUi(() => {
+      setState(spidergramRuntime.getGhostUiState());
+      setUpdateState(spidergramRuntime.getUpdateUiState());
+    });
+  }, []);
+
+  const handleClick = (e: React.MouseEvent) => {
+    e.preventDefault();
+    if (e.shiftKey) {
+      setIsModalOpen(true);
+      return;
+    }
+    void spidergramRuntime.toggleGhostMode();
+  };
+
+  const handleContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    setIsModalOpen(true);
+  };
+
+  const title = state.enabled
+    ? 'Режим призрака включён (клик — выкл, ПКМ — центр Spidergram)'
+    : 'Режим призрака выключен (клик — вкл, ПКМ — центр Spidergram)';
+
+  return (
+    <span className="spider-lock-wrap">
+      <button
+        type="button"
+        className={`spider-lock-btn${state.enabled ? ' is-encrypted' : ''}`}
+        title={title}
+        aria-label={title}
+        onClick={handleClick}
+        onContextMenu={handleContextMenu}
+      >
+        <svg width="20" height="20" viewBox="0 0 24 24" fill={state.enabled ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.9">
+          <path d="M12 2a7 7 0 0 0-7 7v11l2.5-2 2.25 2L12 18l2.25 2 2.25-2L19 20V9a7 7 0 0 0-7-7z" />
+          <circle cx="9.5" cy="10" r="1.1" fill={state.enabled ? '#fff' : 'currentColor'} stroke="none" />
+          <circle cx="14.5" cy="10" r="1.1" fill={state.enabled ? '#fff' : 'currentColor'} stroke="none" />
+        </svg>
+        {updateState.hasUpdate && <span className="spider-update-dot" aria-hidden="true" />}
+      </button>
+
+      {isModalOpen && (
+        <SpiderGhostModal onClose={() => setIsModalOpen(false)} />
       )}
     </span>
   );
