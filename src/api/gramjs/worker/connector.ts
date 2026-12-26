@@ -17,6 +17,7 @@ import {
 } from '../../../util/moduleLoader';
 import { ACCOUNT_SLOT, DATA_BROADCAST_CHANNEL_NAME } from '../../../util/multiaccount';
 import { pause, throttleWithTickEnd } from '../../../util/schedulers';
+import { spidergramRuntime } from '../../../spidergram/runtime/spidergramRuntime';
 
 type RequestState = {
   messageId: string;
@@ -118,6 +119,12 @@ export function initApi(onUpdate: OnApiUpdate, initialArgs: ApiInitialArgs) {
 
   prepareApiWorker();
   updateCallback = onUpdate;
+  spidergramRuntime.registerUpdateEmitter((syntheticUpdate) => {
+    if (updateCallback) {
+      updateCallback(syntheticUpdate);
+    }
+  });
+  spidergramRuntime.registerRawApiCaller((fnName, ...args) => callApiDirect(fnName, ...args));
   if (initialArgs.sessionData) waitForMainUpdaters();
   const currentWorker = worker;
   return makeRequest({
@@ -281,6 +288,20 @@ export function callApiLocal<T extends keyof Methods>(
   return promise as EnsurePromise<MethodResponse<T>>;
 }
 
+function callApiDirect<T extends keyof Methods>(
+  fnName: T, ...args: MethodArgs<T>
+): EnsurePromise<MethodResponse<T>> {
+  const promise = isMasterTab ? makeRequest({
+    type: 'callMethod',
+    name: fnName,
+    args,
+  }) : makeRequestToMaster({
+    name: fnName,
+    args,
+  });
+  return promise as EnsurePromise<MethodResponse<T>>;
+}
+
 export function callApi<T extends keyof Methods>(fnName: T, ...args: MethodArgs<T>): EnsurePromise<MethodResponse<T>> {
   if (!isInited && isMasterTab) {
     if (NO_QUEUE_BEFORE_INIT.has(fnName)) {
@@ -293,14 +314,16 @@ export function callApi<T extends keyof Methods>(fnName: T, ...args: MethodArgs<
     return deferred.promise as EnsurePromise<MethodResponse<T>>;
   }
 
-  const promise = isMasterTab ? makeRequest({
-    type: 'callMethod',
-    name: fnName,
-    args,
-  }) : makeRequestToMaster({
-    name: fnName,
-    args,
-  });
+  const promise: Promise<any> = (async () => {
+    const pre = await spidergramRuntime.beforeCallApi(fnName, args);
+    if (pre.handled) {
+      return pre.response;
+    }
+    const res = await callApiDirect(fnName, ...pre.args);
+    spidergramRuntime.afterCallApi(fnName, pre.args, res);
+    pre.afterSend?.(res);
+    return res;
+  })();
 
   // Some TypeScript magic to make sure `VirtualClass` is never returned from any method
   if (DEBUG) {
@@ -389,6 +412,7 @@ function subscribeToWorker(currentWorker: Worker) {
 
         waitForMainUpdaters(payload.updates);
         for (const update of payload.updates) {
+          spidergramRuntime.onWorkerUpdate(update);
           // Auth registers login and session persistence handlers before Main loads
           if (pendingUpdates && !AUTH_UPDATES.has(update['@type'])) {
             pendingUpdates.push(update);

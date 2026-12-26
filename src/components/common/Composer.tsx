@@ -224,6 +224,7 @@ import useVoiceRecording from '../middle/composer/hooks/useVoiceRecording';
 
 import AttachmentModal from '../middle/composer/AttachmentModal.async';
 import AttachMenu from '../middle/composer/AttachMenu';
+import SpiderLockButton from '../../spidergram/ui/SpiderLockButton';
 import BotCommandMenu from '../middle/composer/BotCommandMenu.async';
 import BotKeyboard from '../middle/composer/BotKeyboard';
 import BotMenuButton from '../middle/composer/BotMenuButton';
@@ -3549,6 +3550,13 @@ const Composer = ({
                 </Button>
               )}
             </>
+          )}
+          {!isNeedPremium && isInMessageList && (
+            <SpiderLockButton
+              chatId={chatId}
+              threadId={threadId}
+              peer={chat}
+            />
           )}
           {!isNeedPremium && (
             <AttachMenu

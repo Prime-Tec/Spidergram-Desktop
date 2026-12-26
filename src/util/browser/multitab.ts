@@ -310,7 +310,7 @@ export function handleMessage({ data }: { data: BroadcastChannelMessage }) {
         name, messageId, token, args, withCallback,
       } = data;
 
-      const argsWithCallback = (withCallback ? [...args, (...callbackArgs: any[]) => {
+      const argsWithCallback = (withCallback ? [...(args as unknown[]), (...callbackArgs: any[]) => {
         channel.postMessage({
           type: 'messageCallback',
           token,

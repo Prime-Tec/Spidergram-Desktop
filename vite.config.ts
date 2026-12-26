@@ -88,7 +88,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
   const publicUrl = new URL(baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`);
   const socialImageUrl = new URL(isProductionApp ? 'icon-512x512.png' : 'icon-dev-512x512.png', publicUrl).href;
   const widgetSandbox = await createWidgetSandbox();
-  const csp = buildCsp(appEnv);
+  const csp = buildCsp();
   const responseHeaders = {
     'Content-Security-Policy': csp,
     'Service-Worker-Allowed': '/',
@@ -303,13 +303,13 @@ function setViteEnv(env: Record<string, string>) {
   });
 }
 
-function buildCsp(appEnv: string) {
+function buildCsp() {
   return `
   default-src 'self';
-  connect-src 'self' wss://*.web.telegram.org blob: http: https: wss: ${appEnv === 'development' ? 'ipc:' : ''};
+  connect-src 'self' wss://*.web.telegram.org blob: http: https: wss: ipc:;
   script-src 'self' 'wasm-unsafe-eval'
     https://t.me/_websync_ https://telegram.me/_websync_ https://telegram.dog/_websync_;
-  worker-src 'self'${appEnv === 'development' ? ' blob:' : ''};
+  worker-src 'self' blob:;
   style-src 'self' 'unsafe-inline';
   font-src 'self' data:;
   img-src 'self' data: blob: https://ss3.4sqi.net/img/categories_v2/;

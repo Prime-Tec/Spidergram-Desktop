@@ -22,6 +22,7 @@ import useLang from '../../../hooks/useLang';
 import AnimatedCounter from '../../common/AnimatedCounter';
 import Icon from '../../common/icons/Icon';
 import MessageOutgoingStatus from '../../common/MessageOutgoingStatus';
+import SpiderMessageBadge from '../../../spidergram/ui/SpiderMessageBadge';
 
 import './MessageMeta.scss';
 
@@ -223,6 +224,7 @@ const MessageMeta = ({
         )}
         {message.isEdited && !shouldShowPrimaryEditedDate && `${lang('MessageMetaEdited')} `}
         {message.isVideoProcessingPending && !shouldShowPrimaryEditedDate && `${lang('MessageMetaApproximate')} `}
+        <SpiderMessageBadge chatId={message.chatId} messageId={message.id} />
         {date}
       </span>
       {outgoingStatus && (

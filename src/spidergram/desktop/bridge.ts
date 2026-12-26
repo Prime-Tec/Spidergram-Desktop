@@ -8,26 +8,27 @@
 import { fromBase64, toBase64 } from '../core/bytes';
 import type { SecureStoreBackend } from '../core/keys';
 
-declare global {
-  interface Window {
-    __TAURI_INTERNALS__?: {
-      invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-    };
-    tauri?: {
-      version: string;
-    };
-  }
+interface TauriInternalsWindow {
+  __TAURI_INTERNALS__?: {
+    invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+}
+
+function getTauriInvoke() {
+  if (typeof window === 'undefined') return undefined;
+  return (window as unknown as TauriInternalsWindow).__TAURI_INTERNALS__?.invoke;
 }
 
 export function isTauriRuntime(): boolean {
-  return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__?.invoke);
+  return Boolean(getTauriInvoke());
 }
 
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (!isTauriRuntime()) {
+  const inv = getTauriInvoke();
+  if (!inv) {
     throw new Error(`Tauri runtime unavailable for command ${cmd}`);
   }
-  return window.__TAURI_INTERNALS__!.invoke<T>(cmd, args);
+  return inv<T>(cmd, args);
 }
 
 /**
