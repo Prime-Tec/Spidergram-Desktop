@@ -10,5 +10,12 @@
     "esModuleInterop": true,
     "types": ["node"]
   },
-  "include": ["src/spidergram/**/*.ts"]
+  "include": [
+    "src/spidergram/core/**/*.ts",
+    "src/spidergram/engine/**/*.ts",
+    "src/spidergram/desktop/**/*.ts"
+  ],
+  "exclude": [
+    "src/spidergram/core/rich.ts"
+  ]
 }
