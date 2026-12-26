@@ -7,6 +7,7 @@
  */
 import { fromBase64, toBase64 } from '../core/bytes';
 import type { SecureStoreBackend } from '../core/keys';
+import { UPDATE_PLATFORM_DESKTOP, verifyUpdateSignature } from '../core/updateVerify';
 
 interface TauriInternalsWindow {
   __TAURI_INTERNALS__?: {
@@ -195,15 +196,28 @@ export function compareSemver(remoteTag: string, localVersion: string): number {
 export async function checkDesktopUpdate(): Promise<DesktopUpdateCheckResult> {
   const info = await getDesktopUpdaterInfo();
   try {
-    const res = isTauriRuntime()
-      ? await tauriInvoke<RelayHttpResult>('spider_check_update')
-      : await (async () => {
-        const r = await fetch('https://api.github.com/repos/Prime-Tec/Spidergram-Desktop/releases/latest', {
-          headers: { Accept: 'application/vnd.github+json' },
-        });
-        return { status: r.status, body: await r.text() };
-      })();
-    if (res.status === 404) {
+    let res: RelayHttpResult;
+    if (isTauriRuntime()) {
+      res = await tauriInvoke<RelayHttpResult>('spider_check_update');
+    } else {
+      const mResp = await fetch('https://github.com/Prime-Tec/Spidergram-Desktop/releases/latest/download/update.json', {
+        headers: { Accept: 'application/json' },
+      });
+      if (mResp.status !== 200) {
+        res = { status: mResp.status, body: '' };
+      } else {
+        const jsonBytes = new Uint8Array(await mResp.arrayBuffer());
+        const sResp = await fetch('https://github.com/Prime-Tec/Spidergram-Desktop/releases/latest/download/update.json.sig');
+        const sigBytes = sResp.status === 200 ? new Uint8Array(await sResp.arrayBuffer()) : undefined;
+        if (!sigBytes || !verifyUpdateSignature(jsonBytes, sigBytes, UPDATE_PLATFORM_DESKTOP)) {
+          res = { status: 403, body: '{"error":"signature_invalid"}' };
+        } else {
+          res = { status: 200, body: new TextDecoder().decode(jsonBytes) };
+        }
+      }
+    }
+    if (res.status === 404 || res.status === 403) {
+      // 404 = no update.json yet; 403 = missing or invalid Ed25519 signature (never offer unsigned updates).
       return {
         currentVersion: info.version,
         isPortable: info.isPortable,
@@ -217,17 +231,17 @@ export async function checkDesktopUpdate(): Promise<DesktopUpdateCheckResult> {
         isPortable: info.isPortable,
         canSelfUpdate: info.canSelfUpdate,
         hasUpdate: false,
-        error: `GitHub ответил HTTP ${res.status}`,
+        error: `Сервер обновлений ответил HTTP ${res.status}`,
       };
     }
     const data = JSON.parse(res.body) as {
-      tag_name?: string;
-      name?: string;
-      body?: string;
+      version?: string;
+      tag?: string;
+      notes?: string;
       html_url?: string;
-      assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
+      assets?: Record<string, { sha256?: string; size?: number }>;
     };
-    if (!data.tag_name) {
+    if (!data.version) {
       return {
         currentVersion: info.version,
         isPortable: info.isPortable,
@@ -235,29 +249,30 @@ export async function checkDesktopUpdate(): Promise<DesktopUpdateCheckResult> {
         hasUpdate: false,
       };
     }
-    const assets = (data.assets || [])
-      .filter((a) => a.name && a.browser_download_url)
-      .map((a) => ({
-        name: a.name!,
-        downloadUrl: a.browser_download_url!,
-        size: a.size || 0,
+    const tagName = data.tag && data.tag.startsWith('v')
+      ? data.tag
+      : (data.version.startsWith('v') ? data.version : `v${data.version}`);
+    const assetMap = data.assets || {};
+    const assets = Object.entries(assetMap)
+      .filter(([, meta]) => Boolean(meta?.sha256))
+      .map(([name, meta]) => ({
+        name,
+        downloadUrl: `https://github.com/Prime-Tec/Spidergram-Desktop/releases/download/${tagName}/${name}`,
+        size: meta.size || 0,
       }));
     const release: GithubReleaseInfo = {
-      tagName: data.tag_name,
-      name: data.name || data.tag_name,
-      body: data.body || '',
-      htmlUrl: data.html_url || '',
+      tagName,
+      name: `Spidergram ${tagName}`,
+      body: data.notes || '',
+      htmlUrl: data.html_url || `https://github.com/Prime-Tec/Spidergram-Desktop/releases/tag/${tagName}`,
       assets,
     };
-    const hasUpdate = compareSemver(release.tagName, info.version) > 0;
+    const hasUpdate = compareSemver(data.version, info.version) > 0;
     const preferred: UpdateAssetName = info.isPortable ? 'Spidergram-portable.exe' : 'Spidergram-Setup.exe';
     const fallback: UpdateAssetName = info.isPortable ? 'Spidergram-Setup.exe' : 'Spidergram-portable.exe';
-    const hasSums = assets.some((a) => a.name === 'SHA256SUMS.txt');
-    const chosenAsset = hasSums
-      ? (assets.some((a) => a.name === preferred)
-        ? preferred
-        : assets.some((a) => a.name === fallback) ? fallback : undefined)
-      : undefined;
+    const chosenAsset = assets.some((a) => a.name === preferred)
+      ? preferred
+      : assets.some((a) => a.name === fallback) ? fallback : undefined;
 
     return {
       currentVersion: info.version,

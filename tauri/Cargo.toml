@@ -33,6 +33,7 @@ ab_glyph   = "0.2.33"
 tauri-plugin-os = "2.4.0"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2"] }
 base64 = "0.22"
+ring = "0.17.14"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
