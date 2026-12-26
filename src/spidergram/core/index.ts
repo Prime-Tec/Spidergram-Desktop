@@ -13,3 +13,4 @@ export * from './formats';
 export * from './entities';
 export * from './keys';
 export * from './caps';
+export * from './archiveCodec';

@@ -9,3 +9,4 @@ export * from './circle';
 export * from './avatars';
 export * from './music';
 export * from './themes';
+export * from './archive';

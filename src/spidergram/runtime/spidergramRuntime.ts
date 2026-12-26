@@ -29,6 +29,17 @@ import type {
 import { ApiMediaFormat, ApiMessageEntityTypes } from '../../api/types';
 import type { MethodArgs, Methods } from '../../api/gramjs/methods/types';
 
+import {
+  ARCHIVE_FLAG_FORWARDED,
+  ARCHIVE_FLAG_IS_CHANNEL,
+  ARCHIVE_FLAG_IS_MEDIA,
+  ARCHIVE_FLAG_OUT,
+  ARCHIVE_FLAG_RELAY_ONLY,
+  ARCHIVE_LOCK_FORWARDED,
+  ARCHIVE_LOCK_RELAY_ONLY,
+  ARCHIVE_LOCK_TELEGRAM,
+  type SpiderArchiveRecord,
+} from '../core/archiveCodec';
 import { fromHex } from '../core/bytes';
 import {
   CAPS_NO_COPY,
@@ -152,6 +163,7 @@ import {
   reactionToTagKey,
   type RelayDeliveredMessage,
   type RelayStatus,
+  SpiderArchiveStore,
   SpiderAutoEngine,
   SpiderAvatarsManager,
   SpiderBoardsManager,
@@ -255,6 +267,7 @@ class SpidergramDesktopRuntime {
   readonly store = createDpapiSecureStore();
   readonly keyStore = new SpiderKeyStore(this.store);
   readonly capsStore = new SpiderCapsStore(this.store);
+  readonly archive = new SpiderArchiveStore(this.store);
   readonly boards = new SpiderBoardsManager();
   readonly noCopy = new SpiderNoCopyManager(this.store);
   readonly ghost = new SpiderGhostEngine(this.store);
@@ -324,6 +337,7 @@ class SpidergramDesktopRuntime {
     checkedOnce: false,
   };
   private startupUpdateScheduled = false;
+  private readonly backfillRunning = new Set<string>();
 
   setPartCipherLimitForTests(bytes: bigint): void {
     this.partCipherLimitBytes = bytes > 0n ? bytes : DEFAULT_PART_CIPHER_LIMIT;
@@ -638,13 +652,114 @@ class SpidergramDesktopRuntime {
     if (next <= 0n || next === this.currentUserId) return;
     this.currentUserId = next;
     void this.ensureLoaded().then(async () => {
-      await this.auto.ensureIdentity(next);
-      await this.circle.ensureIdentity(next);
+      await Promise.all([
+        this.auto.ensureIdentity(next),
+        this.circle.ensureIdentity(next),
+        this.archive.loadAccount(next),
+      ]);
       this.relay.setContext({ ownerUid: next, telegramConnected: this.telegramConnected });
       this.relay.start();
       this.circle.startPolling(next, false);
+      this.scheduleArchiveBackfill(next);
       this.notifyUi();
     });
+  }
+
+  /** Wipes all local Spidergram secrets and the per-account encrypted archive on logout. */
+  async forgetAccount(ownerUid?: bigint): Promise<void> {
+    const uid = ownerUid ?? this.currentUserId;
+    if (uid === 0n) return;
+    this.backfillRunning.delete(uid.toString());
+    this.relay.stop();
+    this.circle.stopPolling();
+    this.avatars.clear();
+    await this.archive.forgetAccount(uid);
+    await this.keyStore.forgetAccount(uid);
+    if (uid === this.currentUserId) {
+      this.currentUserId = 0n;
+    }
+    this.msgMeta.clear();
+    this.mediaMeta.clear();
+    this.msgToWireId.clear();
+    this.telegramWireToMsgId.clear();
+    this.relayWireToUiId.clear();
+    this.decryptedMediaCache.clear();
+    this.notifyUi();
+  }
+
+  /** Paced 90-day archive backfill over Telegram history (resumes across restarts). */
+  scheduleArchiveBackfill(ownerUid: bigint): void {
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || this.backfillRunning.has(uidStr)) return;
+    this.backfillRunning.add(uidStr);
+    setTimeout(() => {
+      void this.runArchiveBackfillLoop(ownerUid);
+    }, 5000);
+  }
+
+  private async runArchiveBackfillLoop(ownerUid: bigint): Promise<void> {
+    const uidStr = ownerUid.toString();
+    try {
+      if (await this.archive.isBackfillComplete(ownerUid)) return;
+      const cutoff = Math.floor(Date.now() / 1000) - 90 * 24 * 3600;
+      const dialogIds = this.keyStore.listChats(ownerUid);
+      for (const dialogId of dialogIds) {
+        if (this.currentUserId !== ownerUid || !this.telegramConnected || !this.rawCallApi) {
+          return;
+        }
+        const st = await this.archive.getBackfillState(ownerUid, dialogId);
+        if (st?.done) continue;
+        const webChatId = this.dialogToWebChat.get(`${ownerUid}:${dialogId}`);
+        const peer = webChatId ? (this.knownPeers.get(webChatId) as ApiChat | undefined) : undefined;
+        if (!peer) continue;
+
+        let offsetId = st?.minMid ?? 0;
+        let done = false;
+        while (!done && this.currentUserId === ownerUid && this.telegramConnected && this.rawCallApi) {
+          try {
+            const res = await this.rawCallApi('fetchMessages', {
+              chat: peer,
+              offsetId,
+              limit: 50,
+            } as MethodArgs<'fetchMessages'>[0]) as { messages?: ApiMessage[] } | undefined;
+            const msgs = res?.messages ?? [];
+            let nextMin = offsetId;
+            for (const m of msgs) {
+              this.decryptApiMessageInPlace(m);
+              if (m.id > 0 && (nextMin === 0 || m.id < nextMin)) nextMin = m.id;
+              if (m.date > 0 && m.date < cutoff) done = true;
+            }
+            if (msgs.length < 50 || nextMin === offsetId) done = true;
+            offsetId = nextMin;
+            await this.archive.setBackfillState(ownerUid, {
+              dialogId: dialogId.toString(),
+              minMid: offsetId,
+              done,
+              updatedAt: Math.floor(Date.now() / 1000),
+            });
+            if (!done) {
+              await new Promise((r) => setTimeout(r, 1200));
+            }
+          } catch {
+            return; // Pause until next session / reconnect without losing cursor
+          }
+        }
+      }
+      // Check if every chat with keys is done
+      let allDone = true;
+      for (const dialogId of dialogIds) {
+        const st = await this.archive.getBackfillState(ownerUid, dialogId);
+        if (!st?.done) {
+          allDone = false;
+          break;
+        }
+      }
+      if (allDone && dialogIds.length > 0) {
+        await this.archive.setBackfillComplete(ownerUid, true);
+      }
+    } finally {
+      this.backfillRunning.delete(uidStr);
+    }
   }
 
   /** Called by UI when user switches open chat or forum topic. */
@@ -1202,14 +1317,41 @@ class SpidergramDesktopRuntime {
 
     if (fnName === 'deleteMessages') {
       const [params] = args as unknown as [{ chat: ApiChat; messageIds: number[] }];
-      if (params?.chat && params.messageIds?.some((id) => isRelayUiMessageId(id))) {
-        await this.deleteRelayMessages(params.chat.id, params.messageIds.filter((id) => isRelayUiMessageId(id)));
+      if (params?.chat && params.messageIds?.length) {
+        const dialogId = safeToSpiderDialogId(params.chat.id);
         const tgIds = params.messageIds.filter((id) => !isRelayUiMessageId(id));
-        if (tgIds.length === 0) {
-          return { handled: true, response: undefined };
+        if (this.currentUserId !== 0n && tgIds.length > 0) {
+          void this.archive.deleteByMsgIds(this.currentUserId, dialogId !== 0n ? dialogId : undefined, tgIds);
         }
-        const nextArgs = [{ ...params, messageIds: tgIds }] as unknown as MethodArgs<T>;
-        return { handled: false, args: nextArgs };
+        if (params.messageIds.some((id) => isRelayUiMessageId(id))) {
+          await this.deleteRelayMessages(params.chat.id, params.messageIds.filter((id) => isRelayUiMessageId(id)));
+          if (tgIds.length === 0) {
+            return { handled: true, response: undefined };
+          }
+          const nextArgs = [{ ...params, messageIds: tgIds }] as unknown as MethodArgs<T>;
+          return { handled: false, args: nextArgs };
+        }
+      }
+    }
+
+    if (fnName === 'deleteHistory') {
+      const [params] = args as unknown as [{ chat?: ApiChat }];
+      if (params?.chat && this.currentUserId !== 0n) {
+        const dialogId = safeToSpiderDialogId(params.chat.id);
+        if (dialogId !== 0n) {
+          void this.archive.deleteDialog(this.currentUserId, dialogId);
+        }
+      }
+    }
+
+    if (fnName === 'deleteParticipantHistory') {
+      const [params] = args as unknown as [{ chat?: ApiChat; peer?: ApiPeer }];
+      if (params?.chat && params?.peer && this.currentUserId !== 0n) {
+        const dialogId = safeToSpiderDialogId(params.chat.id);
+        const senderId = safeToSpiderDialogId(params.peer.id);
+        if (dialogId !== 0n && senderId !== 0n) {
+          void this.archive.deleteBySender(this.currentUserId, dialogId, senderId);
+        }
       }
     }
 
@@ -1852,6 +1994,28 @@ class SpidergramDesktopRuntime {
     const nowSec = BigInt(Math.floor(Date.now() / 1000));
     const replyToId = nextReplyInfo?.type === 'message' ? nextReplyInfo.replyToMsgId : 0;
     const replyWireStr = replyToId ? this.msgToWireId.get(`${chat.id}:${replyToId}`) : undefined;
+
+    // Pre-archive outgoing text message so clearing cache / key expiry never loses our own message
+    if (!isScheduled) {
+      let outFlags = ARCHIVE_FLAG_OUT;
+      if (!this.telegramConnected || isRelayUiMessageId(replyToId)) outFlags |= ARCHIVE_FLAG_RELAY_ONLY;
+      if (isWebChannelChatId(chat.id)) outFlags |= ARCHIVE_FLAG_IS_CHANNEL;
+      void this.archive.put(this.currentUserId, {
+        wireId: wireIdBytes(wire),
+        dialogId,
+        topicId: threadId,
+        msgId: 0,
+        senderId: this.currentUserId,
+        date: Number(nowSec),
+        editDate: 0,
+        replyToMsgId: replyToId > 0 && Number.isInteger(replyToId) ? replyToId : 0,
+        groupedId: 0n,
+        replyWire: replyWireStr ? fromHex(replyWireStr) : undefined,
+        lockKind: (outFlags & ARCHIVE_FLAG_RELAY_ONLY) !== 0 ? ARCHIVE_LOCK_RELAY_ONLY : ARCHIVE_LOCK_TELEGRAM,
+        flags: outFlags,
+        body,
+      });
+    }
 
     // If Telegram is offline or replying to a relay-only message, send ONLY over Yandex Cloud relay
     // (never for scheduled messages — until Stage 4, scheduled messages go strictly via Telegram).
@@ -2497,6 +2661,28 @@ class SpidergramDesktopRuntime {
     );
     const origWireHex = this.msgToWireId.get(`${chat.id}:${params.message.id}`);
 
+    // Archive edited text immediately so the old version is replaced in the local archive
+    if (!isScheduled) {
+      const nowEdit = Math.floor(Date.now() / 1000);
+      let eFlags = ARCHIVE_FLAG_OUT;
+      if (isRelayUiMessageId(params.message.id) || !this.telegramConnected) eFlags |= ARCHIVE_FLAG_RELAY_ONLY;
+      if (isWebChannelChatId(chat.id)) eFlags |= ARCHIVE_FLAG_IS_CHANNEL;
+      void this.archive.put(this.currentUserId, {
+        wireId: wireIdBytes(wire),
+        dialogId,
+        topicId: 0n,
+        msgId: Number.isInteger(params.message.id) && params.message.id > 0 ? params.message.id : 0,
+        senderId: this.currentUserId,
+        date: params.message.date || nowEdit,
+        editDate: nowEdit,
+        replyToMsgId: 0,
+        groupedId: 0n,
+        lockKind: (eFlags & ARCHIVE_FLAG_RELAY_ONLY) !== 0 ? ARCHIVE_LOCK_RELAY_ONLY : ARCHIVE_LOCK_TELEGRAM,
+        flags: eFlags,
+        body,
+      });
+    }
+
     if (!isScheduled && (isRelayUiMessageId(params.message.id) || !this.telegramConnected)) {
       const id = this.auto.getIdentity(this.currentUserId);
       const rawEnv = unwrapBytes(wire);
@@ -2680,10 +2866,18 @@ class SpidergramDesktopRuntime {
         if (isApiMessage(m)) this.decryptApiMessageInPlace(m);
       }
     }
-    if (fnName === 'fetchMessages' && obj.replyMessages && typeof obj.replyMessages === 'object') {
+    if (obj.replyMessages && typeof obj.replyMessages === 'object') {
       for (const m of Object.values(obj.replyMessages as Record<string, unknown>)) {
         if (isApiMessage(m)) this.decryptApiMessageInPlace(m);
       }
+    }
+    if (Array.isArray(obj.pinnedMessages)) {
+      for (const m of obj.pinnedMessages) {
+        if (isApiMessage(m)) this.decryptApiMessageInPlace(m);
+      }
+    }
+    if (isApiMessage(obj.topMessage)) {
+      this.decryptApiMessageInPlace(obj.topMessage);
     }
     // v2.4 SpiderFolders: merge local folders (id >= 1000) into fetchChatFolders response
     if (fnName === 'fetchChatFolders' && this.currentUserId !== 0n && obj.byId && typeof obj.byId === 'object') {
@@ -2753,6 +2947,47 @@ class SpidergramDesktopRuntime {
       case 'updateScheduledMessage':
         if (update.message && update.chatId && update.id) {
           this.decryptPartialMessageUpdate(update.chatId, update.id, update.message);
+        }
+        break;
+      case 'updateCommonBoxMessages':
+        if (update.messageUpdate?.content?.text?.text && Array.isArray(update.ids)) {
+          for (const mid of update.ids) {
+            this.decryptPartialMessageUpdate('', mid, update.messageUpdate);
+          }
+        }
+        break;
+      case 'updateChannelMessages':
+        if (update.messageUpdate?.content?.text?.text && update.channelId && Array.isArray(update.ids)) {
+          for (const mid of update.ids) {
+            this.decryptPartialMessageUpdate(update.channelId, mid, update.messageUpdate);
+          }
+        }
+        break;
+      case 'deleteMessages':
+        if (this.currentUserId !== 0n && Array.isArray(update.ids) && update.ids.length > 0) {
+          const did = update.chatId ? safeToSpiderDialogId(update.chatId) : 0n;
+          void this.archive.deleteByMsgIds(
+            this.currentUserId,
+            did !== 0n ? did : undefined,
+            update.ids.filter((id) => Number.isInteger(id) && id > 0),
+          );
+        }
+        break;
+      case 'deleteHistory':
+        if (this.currentUserId !== 0n && update.chatId) {
+          const did = safeToSpiderDialogId(update.chatId);
+          if (did !== 0n) {
+            void this.archive.deleteDialog(this.currentUserId, did);
+          }
+        }
+        break;
+      case 'deleteParticipantHistory':
+        if (this.currentUserId !== 0n && update.chatId && update.peerId) {
+          const did = safeToSpiderDialogId(update.chatId);
+          const sid = safeToSpiderDialogId(update.peerId);
+          if (did !== 0n && sid !== 0n) {
+            void this.archive.deleteBySender(this.currentUserId, did, sid);
+          }
         }
         break;
       case 'updateChat':
@@ -3171,9 +3406,45 @@ class SpidergramDesktopRuntime {
     if (!env) return false;
 
     const wid = wireIdHex(rawText);
+    const widBytes = wireIdBytes(rawText);
     const key = this.keyStore.byKeyId(ownerUid, env.keyId);
-    if (!key) {
-      if (this.keyStore.isPruned(ownerUid, env.keyId)) {
+    const viewOnce = Boolean(msg.content?.ttlSeconds);
+
+    let opened: { media: boolean; body: Uint8Array } | undefined;
+    let isForwarded = false;
+    let fromArchive = false;
+
+    if (key) {
+      const wChat = wireChatId(ownerUid, dialogId);
+      try {
+        opened = openEnvelopeAny(env, key.aeadKey, CONTEXT_MESSAGE, wChat, senderUid);
+      } catch {
+        // Encrypted message forwarded into an unencrypted chat (e.g. Saved Messages) using CONTEXT_FORWARD
+        try {
+          const srcWireChat = wireChatId(ownerUid, key.dialogId);
+          opened = openEnvelopeAny(env, key.aeadKey, CONTEXT_FORWARD, srcWireChat, senderUid);
+          isForwarded = true;
+        } catch {
+          opened = undefined;
+        }
+      }
+    }
+
+    // A3 fallback: if key is missing/expired or decryption failed, restore from the local encrypted archive!
+    if (!opened) {
+      const archived = this.archive.getSync(ownerUid, wid);
+      if (archived && (archived.dialogId === dialogId || (archived.flags & ARCHIVE_FLAG_FORWARDED) !== 0)) {
+        opened = {
+          media: (archived.flags & ARCHIVE_FLAG_IS_MEDIA) !== 0,
+          body: archived.body,
+        };
+        isForwarded = (archived.flags & ARCHIVE_FLAG_FORWARDED) !== 0;
+        fromArchive = true;
+      }
+    }
+
+    if (!opened) {
+      if (!key && this.keyStore.isPruned(ownerUid, env.keyId)) {
         msg.content = {
           text: { text: '🔒 Сообщение зашифровано старым ключом (удалён спустя 90 дней)' },
         };
@@ -3197,19 +3468,6 @@ class SpidergramDesktopRuntime {
     this.msgToWireId.set(`${msg.chatId}:${msg.id}`, wid);
 
     const wChat = wireChatId(ownerUid, dialogId);
-    let opened;
-    try {
-      opened = openEnvelopeAny(env, key.aeadKey, CONTEXT_MESSAGE, wChat, senderUid);
-    } catch {
-      // Encrypted message forwarded into an unencrypted chat (e.g. Saved Messages) using CONTEXT_FORWARD
-      try {
-        const srcWireChat = wireChatId(ownerUid, key.dialogId);
-        opened = openEnvelopeAny(env, key.aeadKey, CONTEXT_FORWARD, srcWireChat, senderUid);
-      } catch {
-        return false;
-      }
-    }
-
     const meta: SpiderMessageMeta = {
       encrypted: true,
       relayOnly: Boolean(relayInfo?.relayOnly),
@@ -3251,6 +3509,53 @@ class SpidergramDesktopRuntime {
         text: toApiFormattedText(body.text, completedEntities),
       };
       this.applyExtras(msg, body.extras, ownerUid, dialogId, wChat, senderUid, meta);
+    }
+
+    // Persist decrypted message in the per-account encrypted archive (never archive view-once media!)
+    if (!viewOnce) {
+      if (fromArchive) {
+        if (!relayInfo && Number.isInteger(msg.id) && msg.id > 0) {
+          void this.archive.updateMsgId(ownerUid, wid, dialogId, msg.id);
+        }
+      } else {
+        let flags = 0;
+        if (relayInfo?.relayOnly) flags |= ARCHIVE_FLAG_RELAY_ONLY;
+        if (msg.isOutgoing) flags |= ARCHIVE_FLAG_OUT;
+        if (isForwarded) flags |= ARCHIVE_FLAG_FORWARDED;
+        if (opened.media) flags |= ARCHIVE_FLAG_IS_MEDIA;
+        if (isWebChannelChatId(msg.chatId)) flags |= ARCHIVE_FLAG_IS_CHANNEL;
+        const replyMsgId = msg.replyInfo?.type === 'message' ? (msg.replyInfo.replyToMsgId ?? 0) : 0;
+        const topId = msg.replyInfo?.type === 'message' && msg.replyInfo.replyToTopId
+          ? BigInt(msg.replyInfo.replyToTopId)
+          : 0n;
+        let groupedBig = 0n;
+        if (msg.groupedId) {
+          try {
+            groupedBig = BigInt(msg.groupedId);
+          } catch {
+            groupedBig = 0n;
+          }
+        }
+        const rec: SpiderArchiveRecord = {
+          wireId: widBytes,
+          dialogId,
+          topicId: topId,
+          msgId: !relayInfo && Number.isInteger(msg.id) && msg.id > 0 ? msg.id : 0,
+          senderId: senderUid,
+          date: msg.date || Math.floor(Date.now() / 1000),
+          editDate: msg.editDate || 0,
+          replyToMsgId: Number.isInteger(replyMsgId) && replyMsgId > 0 ? replyMsgId : 0,
+          groupedId: groupedBig,
+          relayObjectId: relayInfo?.objectId,
+          relayObjectSize: relayInfo?.objectSize !== undefined ? BigInt(relayInfo.objectSize) : undefined,
+          lockKind: relayInfo?.relayOnly
+            ? ARCHIVE_LOCK_RELAY_ONLY
+            : (isForwarded ? ARCHIVE_LOCK_FORWARDED : ARCHIVE_LOCK_TELEGRAM),
+          flags,
+          body: opened.body,
+        };
+        void this.archive.put(ownerUid, rec);
+      }
     }
 
     this.msgMeta.set(`${msg.chatId}:${msg.id}`, meta);
@@ -3453,6 +3758,7 @@ class SpidergramDesktopRuntime {
 
   private handleRelayDelete(ownerUid: bigint, dialogId: bigint, wireIds: string[]): void {
     const webChatId = this.resolveWebChatId(ownerUid, dialogId);
+    void this.archive.deleteByWireHexes(ownerUid, wireIds);
     const ids: number[] = [];
     for (const wid of wireIds) {
       const uiId = this.relayWireToUiId.get(`${ownerUid}:${wid}`);
@@ -3725,10 +4031,15 @@ class SpidergramDesktopRuntime {
     const key = this.keyStore.keysForChat(this.currentUserId, dialogId)[0];
     const id = this.auto.getIdentity(this.currentUserId);
     const wireBytes: Uint8Array[] = [];
+    const wireHexes: string[] = [];
     for (const lid of localIds) {
       const hex = this.msgToWireId.get(`${webChatId}:${lid}`);
+      if (hex) wireHexes.push(hex);
       const b = hex ? fromHex(hex) : undefined;
       if (b && b.length === 16) wireBytes.push(b);
+    }
+    if (this.currentUserId !== 0n && wireHexes.length > 0) {
+      void this.archive.deleteByWireHexes(this.currentUserId, wireHexes);
     }
     if (key && id && wireBytes.length > 0) {
       const flat = new Uint8Array(wireBytes.length * 16);

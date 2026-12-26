@@ -16,6 +16,7 @@ import {
 } from '../../../util/browser/windowEnvironment';
 import * as cacheApi from '../../../util/cacheApi';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
+import { spidergramRuntime } from '../../../spidergram/runtime/spidergramRuntime';
 import {
   ACCOUNT_SLOT, getAccountsInfo, getAccountSlotUrl, getFirstLoggedInAccountSlot,
 } from '../../../util/multiaccount';
@@ -235,6 +236,7 @@ addActionHandler('saveSession', async (global, actions, payload): Promise<void> 
 });
 
 addActionHandler('signOut', async (global, actions, payload): Promise<void> => {
+  await spidergramRuntime.forgetAccount().catch(() => undefined);
   if ('hangUp' in actions) actions.hangUp({ tabId: getCurrentTabId() });
   if ('leaveGroupCall' in actions) actions.leaveGroupCall({ tabId: getCurrentTabId() });
 
@@ -354,6 +356,7 @@ addActionHandler('loadNearestCountry', async (global): Promise<void> => {
 });
 
 addActionHandler('signOutAllAccounts', async (): Promise<void> => {
+  await spidergramRuntime.forgetAccount().catch(() => undefined);
   try {
     await Promise.race([unregisterPushAccount(true), pause(API_DESTROY_TIMEOUT_MS)]);
     await Promise.race([callApi('destroy'), pause(API_DESTROY_TIMEOUT_MS)]);
