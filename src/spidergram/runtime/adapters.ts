@@ -438,6 +438,7 @@ export interface SpiderEncryptedMediaMeta {
   readonly fileName: string;
   readonly part?: SpiderPart;
   readonly partLocalId?: string;
+  readonly stickerHasEffect?: boolean;
 }
 
 function buildThumbnailFromPreview(preview: Uint8Array | undefined, w: number, h: number): ApiThumbnail | undefined {
@@ -582,6 +583,7 @@ export function buildMediaContentFromDescriptor(opts: {
 
     if (stickerAttr && !desc.part) {
       mediaUrl = `sticker${syntheticId}`;
+      const hasEffect = Boolean(desc.extras?.sticker?.effect && desc.extras.sticker.effect.length > 0);
       content.sticker = {
         mediaType: 'sticker',
         id: syntheticId,
@@ -589,6 +591,7 @@ export function buildMediaContentFromDescriptor(opts: {
         emoji: stickerAttr.alt || undefined,
         isLottie: mime === 'application/x-tgsticker',
         isVideo: mime === 'video/webm',
+        hasEffect: hasEffect || undefined,
         width: w,
         height: h,
         thumbnail: thumb,
@@ -663,6 +666,7 @@ export function buildMediaContentFromDescriptor(opts: {
         fileName,
         part: desc.part,
         partLocalId,
+        stickerHasEffect: Boolean(stickerAttr && desc.extras?.sticker?.effect && desc.extras.sticker.effect.length > 0),
       } : undefined,
     };
   }

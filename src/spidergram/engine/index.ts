@@ -6,5 +6,6 @@ export * from './features';
 export * from './ghost';
 export * from './localFeatures';
 export * from './circle';
+export * from './avatars';
 export * from './music';
 export * from './themes';

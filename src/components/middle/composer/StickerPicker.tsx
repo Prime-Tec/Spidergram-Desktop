@@ -3,6 +3,7 @@ import {
 } from '../../../lib/teact/teact';
 import { setExtraStyles } from '../../../lib/teact/teact-dom';
 import { getActions, withGlobal } from '../../../global';
+import { spidergramRuntime } from '../../../spidergram/runtime/spidergramRuntime';
 
 import type {
   ApiChat, ApiEmojiGroup, ApiSticker, ApiStickerSet,
@@ -882,7 +883,7 @@ const StickerPicker = ({
 };
 
 export default memo(withGlobal<OwnProps>(
-  (global, { chatId }): Complete<StateProps> => {
+  (global, { chatId, isForEffects }): Complete<StateProps> => {
     const {
       setsById,
       added,
@@ -914,7 +915,9 @@ export default memo(withGlobal<OwnProps>(
       hiddenTrendingSetId: featured.hiddenSetId,
       canAnimate: selectShouldLoopStickers(global),
       isSavedMessages,
-      isCurrentUserPremium: selectIsCurrentUserPremium(global),
+      isCurrentUserPremium: selectIsCurrentUserPremium(global)
+        || Boolean(isForEffects && spidergramRuntime.circle.isEnabled())
+        || Boolean(chatId && spidergramRuntime.shouldBlockPlaintext(chatId)),
       chatStickerSetId,
       baseEmojiKeywords: baseEmojiKeywords?.keywords,
       emojiKeywords: emojiKeywords?.keywords,

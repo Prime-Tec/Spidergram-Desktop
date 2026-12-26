@@ -1,8 +1,10 @@
 import type { ElementRef, TeactNode } from '../../lib/teact/teact';
 import {
-  memo, useMemo, useRef, useState,
+  memo, useEffect, useMemo, useRef, useState,
 } from '../../lib/teact/teact';
-import { getActions } from '../../global';
+import { getActions, getGlobal } from '../../global';
+import { selectPerformanceSettingsValue } from '../../global/selectors';
+import { spidergramRuntime } from '../../spidergram/runtime/spidergramRuntime';
 
 import type {
   ApiPeer, ApiPhoto, ApiWebDocument,
@@ -169,21 +171,42 @@ const Avatar = ({
   let videoHash: string | undefined;
 
   const pxSize = typeof size === 'number' ? size : AVATAR_SIZES[size];
+  const [, setSpiderAvatarTick] = useState(0);
 
-  const shouldLoadVideo = withVideo && photo?.isVideo;
+  // SpiderAvatars: play animated video avatars in chat list and next to messages even without Premium
+  // (respects user's video autoplay / power-saving setting).
+  const canAutoPlayVideoAvatar = Boolean(
+    user && user.hasVideoAvatar && !isSavedMessages && !isDeleted && pxSize >= AVATAR_SIZES.small
+    && selectPerformanceSettingsValue(getGlobal(), 'autoplayVideos') !== false,
+  );
+  useEffect(() => {
+    if (!canAutoPlayVideoAvatar) return undefined;
+    return spidergramRuntime.avatars.subscribe(() => {
+      setSpiderAvatarTick((t) => t + 1);
+    });
+  }, [canAutoPlayVideoAvatar]);
+
+  const spiderVideoPhoto = canAutoPlayVideoAvatar && !photo?.isVideo
+    ? (getGlobal().users.fullInfoById[user!.id]?.profilePhoto?.isVideo
+      ? getGlobal().users.fullInfoById[user!.id]?.profilePhoto
+      : spidergramRuntime.avatars.getOrRequest(user))
+    : undefined;
+  const effectivePhoto = photo?.isVideo ? photo : (spiderVideoPhoto || photo);
+  const effectiveWithVideo = withVideo || Boolean(spiderVideoPhoto?.isVideo);
+  const shouldLoadVideo = effectiveWithVideo && effectivePhoto?.isVideo;
 
   const isBig = pxSize >= AVATAR_SIZES.jumbo;
   if (!isSavedMessages && !isDeleted) {
     if ((user && !noPersonalPhoto) || chat) {
       imageHash = getChatAvatarHash(peer as ApiPeer, isBig ? 'big' : undefined);
-    } else if (photo) {
-      imageHash = `photo${photo.id}?size=m`;
+    } else if (effectivePhoto) {
+      imageHash = `photo${effectivePhoto.id}?size=m`;
     } else if (webPhoto) {
       imageHash = getWebDocumentHash(webPhoto);
     }
 
-    if (withVideo && photo?.isVideo) {
-      videoHash = getVideoProfilePhotoMediaHash(photo);
+    if (effectiveWithVideo && effectivePhoto?.isVideo) {
+      videoHash = getVideoProfilePhotoMediaHash(effectivePhoto);
     }
   }
 
@@ -240,7 +263,7 @@ const Avatar = ({
   });
 
   const handleVideoLoadedMetadata = useLastCallback((e: React.SyntheticEvent<HTMLVideoElement>) => {
-    const startTs = photo && getVideoProfilePhotoStartTs(photo);
+    const startTs = effectivePhoto && getVideoProfilePhotoStartTs(effectivePhoto);
     if (startTs) e.currentTarget.currentTime = startTs;
   });
 

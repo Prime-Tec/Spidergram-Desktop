@@ -11,7 +11,7 @@ import { spidergramRuntime, type SpiderUpdateUiState } from '../runtime/spidergr
 
 import './spidergram.css';
 
-type TabId = 'ghost' | 'premium' | 'music' | 'themes';
+type TabId = 'ghost' | 'premium' | 'themes';
 
 const NAME_COLOR_LABELS = ['По умолчанию', 'Красный', 'Оранжевый', 'Фиолетовый', 'Зелёный', 'Голубой', 'Синий', 'Розовый'];
 
@@ -20,8 +20,6 @@ const SpiderGhostButton = () => {
   const [updateState, setUpdateState] = useState<SpiderUpdateUiState>(() => spidergramRuntime.getUpdateUiState());
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [tab, setTab] = useState<TabId>('ghost');
-  const [playlistName, setPlaylistName] = useState('');
-  const [musicOrigin, setMusicOrigin] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [, setTick] = useState(0);
 
@@ -36,12 +34,6 @@ const SpiderGhostButton = () => {
   }, []);
 
   const uid = spidergramRuntime.getCurrentUserId();
-
-  useEffect(() => {
-    if (isModalOpen && uid !== 0n) {
-      setMusicOrigin(spidergramRuntime.music.getOwnOrigin(uid));
-    }
-  }, [isModalOpen, uid]);
 
   const handleClick = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -70,27 +62,13 @@ const SpiderGhostButton = () => {
     }
   };
 
-  const handleCreatePlaylist = async () => {
-    if (!playlistName.trim() || uid === 0n) return;
-    await spidergramRuntime.music.createPlaylist(uid, playlistName.trim());
-    setPlaylistName('');
-    setStatusMsg('Плейлист создан.');
-    setTick((t) => t + 1);
-  };
-
-  const handleSaveOrigin = async () => {
-    if (uid === 0n) return;
-    const ok = await spidergramRuntime.music.setOwnOrigin(uid, musicOrigin);
-    setStatusMsg(ok ? 'Сервер музыки сохранён.' : 'Неверный URL (нужен https://домен без пути и порта).');
-  };
-
   const openChatId = spidergramRuntime.getOpenWebChatId();
   const title = state.enabled
     ? 'Режим призрака включён (клик — выкл, ПКМ — центр Spidergram)'
     : 'Режим призрака выключен (клик — вкл, ПКМ — центр Spidergram)';
 
   const ownLook = uid !== 0n ? spidergramRuntime.circle.getLook(uid) : undefined;
-  const playlists = uid !== 0n ? spidergramRuntime.music.listPlaylists(uid) : [];
+  const circleJoined = uid !== 0n ? spidergramRuntime.circle.isJoined(uid) : false;
   const themes = spidergramRuntime.themes.listThemes();
   const activeThemeId = spidergramRuntime.themes.getActiveThemeId();
 
@@ -126,62 +104,6 @@ const SpiderGhostButton = () => {
         {updateState.hasUpdate && <span className="spider-update-dot" aria-hidden="true" />}
       </button>
 
-      {updateState.hasUpdate && !updateState.dismissed && updateState.release && (
-        <div className="spider-update-banner" role="status">
-          <div className="spider-row" style="margin-bottom:0.35rem;">
-            <strong>Обновление Spidergram {updateState.release.tagName}</strong>
-            {!updateState.installing && (
-              <button
-                type="button"
-                className="spider-modal-close"
-                style="padding:0 0.35rem;font-size:1.1rem;"
-                onClick={() => spidergramRuntime.dismissUpdateBanner()}
-                aria-label="Скрыть"
-              >
-                ×
-              </button>
-            )}
-          </div>
-          <div className="spider-hint" style="margin-top:0;margin-bottom:0.5rem;">
-            {updateState.installing
-              ? formatProgress()
-              : `Доступна новая версия (у вас v${updateState.currentVersion}). Профиль и ключи сохранятся.`}
-          </div>
-          {updateState.installing && updateState.progress ? (
-            <div className="spider-progress-track">
-              <div className="spider-progress-fill" style={`width:${updateState.progress.percent}%`} />
-            </div>
-          ) : (
-            <div className="spider-row" style="margin-bottom:0;justify-content:flex-end;">
-              {updateState.canSelfUpdate ? (
-                <button
-                  type="button"
-                  className="spider-btn"
-                  onClick={() => void spidergramRuntime.installAvailableUpdate()}
-                >
-                  Обновить и перезапустить
-                </button>
-              ) : (
-                <a
-                  className="spider-btn"
-                  href={updateState.release.htmlUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  style="text-decoration:none;"
-                >
-                  Открыть релиз
-                </a>
-              )}
-            </div>
-          )}
-          {updateState.error && (
-            <div className="spider-hint" style="color:#f85149;">
-              {updateState.error}
-            </div>
-          )}
-        </div>
-      )}
-
       {isModalOpen && (
         <div className="spider-modal-backdrop" onClick={() => setIsModalOpen(false)}>
           <div className="spider-modal" onClick={(e) => e.stopPropagation()}>
@@ -194,7 +116,6 @@ const SpiderGhostButton = () => {
               {([
                 ['ghost', '👻 Призрак'],
                 ['premium', '✨ Для своих'],
-                ['music', '🎵 Музыка'],
                 ['themes', '🎨 Темы'],
               ] as const).map(([id, label]) => (
                 <button
@@ -298,16 +219,33 @@ const SpiderGhostButton = () => {
                   <div>
                     <strong>Премиум для пользователей Spidergram</strong>
                     <div className="spider-hint">
-                      Статус, цвета имени/профиля, премиум-реакции и эффекты видны всем, у кого установлен Spidergram.
+                      Статус, цвета имени/профиля, премиум-реакции, анимированные эмодзи, эффекты и обои для обоих видны всем, у кого стоит Spidergram.
+                    </div>
+                    <div className="spider-hint">
+                      Статус круга: <strong>{circleJoined ? 'подключено' : 'ожидание подключения'}</strong>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className={spidergramRuntime.circle.isEnabled() ? 'spider-btn' : 'spider-btn secondary'}
-                    onClick={() => void spidergramRuntime.circle.setEnabled(!spidergramRuntime.circle.isEnabled())}
-                  >
-                    {spidergramRuntime.circle.isEnabled() ? 'Вкл' : 'Выкл'}
-                  </button>
+                  <div style="display:flex;flex-direction:column;gap:0.3rem;align-items:flex-end;">
+                    <button
+                      type="button"
+                      className={spidergramRuntime.circle.isEnabled() ? 'spider-btn' : 'spider-btn secondary'}
+                      onClick={() => void spidergramRuntime.circle.setEnabled(!spidergramRuntime.circle.isEnabled())}
+                    >
+                      {spidergramRuntime.circle.isEnabled() ? 'Вкл' : 'Выкл'}
+                    </button>
+                    {spidergramRuntime.circle.isEnabled() && !circleJoined && uid !== 0n && (
+                      <button
+                        type="button"
+                        className="spider-btn secondary"
+                        onClick={() => void spidergramRuntime.circle.ensureJoined(uid, true).then((ok) => {
+                          setStatusMsg(ok ? 'Устройство подключено к кругу Spidergram.' : 'Не удалось подключиться — проверьте связь с Telegram и Yandex Cloud.');
+                          setTick((t) => t + 1);
+                        })}
+                      >
+                        Подключить
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="spider-section">
@@ -331,61 +269,32 @@ const SpiderGhostButton = () => {
                 </div>
 
                 <div className="spider-section">
+                  <div className="spider-section-title">Цвет профиля (SpiderLook)</div>
+                  <div className="spider-row" style="flex-wrap:wrap;justify-content:flex-start;">
+                    {NAME_COLOR_LABELS.map((label, idx) => {
+                      const val = idx - 1;
+                      const active = (ownLook?.profileColor ?? -1) === val;
+                      return (
+                        <button
+                          key={`p-${label}`}
+                          type="button"
+                          className={active ? 'spider-btn' : 'spider-btn secondary'}
+                          onClick={() => void spidergramRuntime.setOwnSpiderLook({ profileColor: val })}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="spider-section">
                   <div className="spider-section-title">Локальные возможности (без Premium)</div>
                   <div className="spider-hint">
+                    • Живые видеоаватарки в списке чатов и у сообщений<br />
                     • Метки Избранного: {uid !== 0n ? spidergramRuntime.tags.listAllTags(uid).length : 0} шт. (до 3 на сообщение)<br />
                     • Локальные папки (&gt;10): {uid !== 0n ? spidergramRuntime.folders.listLocalFolders(uid).length : 0} шт. (лимит 50)<br />
                     • Архив GIF (&gt;200): {uid !== 0n ? spidergramRuntime.gifs.count(uid) : 0} шт.
-                  </div>
-                </div>
-              </>
-            )}
-
-            {tab === 'music' && (
-              <>
-                <div className="spider-section">
-                  <div className="spider-section-title">Плейлисты ({playlists.length})</div>
-                  {playlists.length === 0 && (
-                    <div className="spider-hint">Пока нет плейлистов. Создайте первый ниже.</div>
-                  )}
-                  {playlists.map((pl) => (
-                    <div key={pl.id} className="spider-row">
-                      <span>{pl.name} <span className="spider-hint">({pl.tracks.length} треков)</span></span>
-                      <button
-                        type="button"
-                        className="spider-btn danger"
-                        onClick={() => void spidergramRuntime.music.deletePlaylist(uid, pl.id).then(() => setTick((t) => t + 1))}
-                      >
-                        Удалить
-                      </button>
-                    </div>
-                  ))}
-                  <div className="spider-row" style="margin-top:0.5rem;">
-                    <input
-                      type="text"
-                      className="spider-input"
-                      placeholder="Название плейлиста..."
-                      value={playlistName}
-                      onInput={(e) => setPlaylistName((e.target as HTMLInputElement).value)}
-                    />
-                    <button type="button" className="spider-btn" onClick={handleCreatePlaylist}>Создать</button>
-                  </div>
-                </div>
-
-                <div className="spider-section">
-                  <div className="spider-section-title">Свой сервер музыки (SpiderOwnMusic)</div>
-                  <div className="spider-row">
-                    <input
-                      type="text"
-                      className="spider-input"
-                      placeholder="https://music.example.com"
-                      value={musicOrigin}
-                      onInput={(e) => setMusicOrigin((e.target as HTMLInputElement).value)}
-                    />
-                    <button type="button" className="spider-btn secondary" onClick={handleSaveOrigin}>Сохранить</button>
-                  </div>
-                  <div className="spider-hint">
-                    Используется только по вашему явному запросу, никогда автоматически.
                   </div>
                 </div>
               </>

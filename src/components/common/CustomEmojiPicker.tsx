@@ -2,6 +2,7 @@ import {
   memo, useEffect, useLayoutEffect, useMemo, useRef,
 } from '@teact';
 import { getActions, withGlobal } from '../../global';
+import { spidergramRuntime } from '../../spidergram/runtime/spidergramRuntime';
 
 import type {
   ApiAvailableReaction,
@@ -672,7 +673,7 @@ export default memo(withGlobal<OwnProps>(
       addedCustomEmojiIds: global.customEmojis.added.setIds,
       canAnimate: selectCanPlayAnimatedEmojis(global),
       isSavedMessages,
-      isCurrentUserPremium: selectIsCurrentUserPremium(global),
+      isCurrentUserPremium: selectIsCurrentUserPremium(global) || spidergramRuntime.circle.isEnabled(),
       customEmojiFeaturedIds,
       defaultTopicIconsId: global.defaultTopicIconsId,
       defaultStatusIconsId: global.defaultStatusIconsId,

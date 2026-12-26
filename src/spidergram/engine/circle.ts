@@ -6,7 +6,8 @@
  * Keys for the circle (Ed25519 signing + X25519 opening) are separate from chat encryption keys and stored via DPAPI.
  */
 import {
-  asciiBytes, be64, BeReader, BeWriter, concatBytes, fromBase64, readBe64, toBase64, toBase64UrlNoPad, toHex,
+  asciiBytes, be64, BeReader, BeWriter, concatBytes, fromBase64, readBe32, readBe64, toBase64, toBase64UrlNoPad,
+  toHex, utf8Encode,
 } from '../core/bytes';
 import { aeadOpen, aeadSeal, hkdfSha256, KEY_BYTES, NONCE_BYTES, randomBytes, sha256, TAG_BYTES } from '../core/crypto';
 import type { SecureStoreBackend } from '../core/keys';
@@ -23,6 +24,9 @@ export const NOTE_KIND_EMOJI = 2;
 export const NOTE_KIND_EFFECT = 3;
 export const NOTE_KIND_WALLPAPER = 4;
 
+export const WALLPAPER_TAKEN_OFF = 0;
+export const WALLPAPER_FOR_BOTH = 1;
+
 const NOTE_BOX_COMMON = 1;
 const NOTE_BOX_LETTER = 2;
 const NOTE_VERSION = 1;
@@ -30,6 +34,13 @@ const NOTE_TAG_BYTES = 16;
 const NOTE_SIG_BYTES = 64;
 const NOTE_WRAPPED_BYTES = KEY_BYTES + TAG_BYTES; // 48
 const NOTE_MAX_READERS = 16;
+const EMOJI_HEAD_BYTES = 4;
+const EMOJI_ENTRY_BYTES = 2 + 1 + 2 + 8; // 13
+const MAX_EMOJI_NOTES = 230;
+const JOIN_AGAIN_SEC = 30 * 24 * 3600;
+const JOIN_LASTS_SEC = 95 * 24 * 3600;
+const MAX_NOTES_PER_TAG = 128;
+const MAX_KEPT_TAGS = 4000;
 
 const LOOK_VERSION = 1;
 const LOOK_TLV_STATUS = 1;
@@ -101,6 +112,234 @@ export function circleDeviceHex(device: bigint): string {
 export function circleJoinStartParam(me: CircleIdentity): string {
   const digest = sha256(asciiBytes('spidergram/join/1'), be64(me.device), me.signingPublic, me.openingPublic);
   return toBase64UrlNoPad(digest);
+}
+
+/** Extracts URL-decoded tgWebAppData from a Mini App URL fragment (matches Android SpiderCircle.proofIn). */
+export function extractTgWebAppDataFromUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  const hashIdx = url.indexOf('#');
+  if (hashIdx < 0) return undefined;
+  for (const part of url.slice(hashIdx + 1).split('&')) {
+    if (part.startsWith('tgWebAppData=')) {
+      try {
+        return decodeURIComponent(part.slice('tgWebAppData='.length));
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+// ---- SpiderNotes message identification & payload codecs (exact match to Android SpiderNotes.java) ----
+
+export interface MessageAbout {
+  secret: Uint8Array;
+  tag: Uint8Array;
+  nameHex: string; // first 8 bytes hex
+  tagHex: string; // full 16 bytes hex
+  key: Uint8Array;
+  self: bigint;
+  partner: bigint;
+  sender: bigint;
+  anonymous: boolean;
+  content: bigint;
+  edited: boolean;
+}
+
+export interface MessageAboutInput {
+  ownerUid: bigint;
+  dialogId: bigint;
+  msgId: number;
+  date: number;
+  editDate?: number;
+  isOutgoing: boolean;
+  senderUid: bigint;
+  chatKind: 'private' | 'group' | 'supergroup' | 'channel';
+  text?: string;
+  photoId?: string;
+  documentId?: string;
+  hasOtherMedia?: boolean;
+  fwdChannelId?: bigint;
+  fwdMsgId?: number;
+  fwdDate?: number;
+}
+
+/** Strips whitespace matching Android SpiderNotes.squeezed(). */
+export function squeezeNoteText(text: string | undefined): string {
+  if (!text) return '';
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch > 0x20 && !/\s/.test(text[i])) {
+      out += text[i];
+    }
+  }
+  return out;
+}
+
+function contentHashOf(input: MessageAboutInput): bigint {
+  let what: string;
+  let isText = false;
+  if (input.photoId) {
+    what = `p${input.photoId}`;
+  } else if (input.documentId) {
+    what = `d${input.documentId}`;
+  } else if (!input.hasOtherMedia) {
+    what = `t${squeezeNoteText(input.text)}`;
+    isText = true;
+  } else {
+    what = 'm';
+  }
+  const h = readBe64(sha256(utf8Encode(what)), 0);
+  return isText ? (h | 1n) : ((h & ~1n) | 2n);
+}
+
+/** Computes canonical MessageAbout matching Android SpiderNotes.of(account, message). */
+export function computeMessageAbout(input: MessageAboutInput): MessageAbout | undefined {
+  if (input.ownerUid <= 0n || input.msgId <= 0 || input.date <= 0 || input.dialogId === 0n) return undefined;
+  if (input.dialogId === input.ownerUid) return undefined;
+
+  const w = new BeWriter(33);
+  let partner = 0n;
+  let sender = 0n;
+  let content = 0n;
+  let anonymous = false;
+
+  if (input.fwdChannelId && input.fwdChannelId > 0n && input.fwdMsgId && input.fwdDate) {
+    w.putByte(0x63) // 'c'
+      .putInt64(input.fwdChannelId)
+      .putInt64(BigInt(input.fwdMsgId))
+      .putInt64(BigInt(input.fwdDate))
+      .putInt64(0n);
+    anonymous = true;
+  } else if (input.chatKind === 'channel' || input.chatKind === 'supergroup') {
+    const channelId = input.dialogId < 0n ? -input.dialogId : input.dialogId;
+    anonymous = input.chatKind === 'channel';
+    sender = anonymous ? 0n : input.senderUid;
+    w.putByte(0x63) // 'c'
+      .putInt64(channelId)
+      .putInt64(BigInt(input.msgId))
+      .putInt64(BigInt(input.date))
+      .putInt64(sender);
+  } else if (input.chatKind === 'group') {
+    const chatId = input.dialogId < 0n ? -input.dialogId : input.dialogId;
+    sender = input.senderUid;
+    content = contentHashOf(input);
+    w.putByte(0x67) // 'g'
+      .putInt64(chatId)
+      .putInt64(0n)
+      .putInt64(BigInt(input.date))
+      .putInt64(sender);
+  } else {
+    partner = input.dialogId;
+    sender = input.isOutgoing ? input.ownerUid : input.dialogId;
+    content = contentHashOf(input);
+    const lo = input.ownerUid < partner ? input.ownerUid : partner;
+    const hi = input.ownerUid < partner ? partner : input.ownerUid;
+    w.putByte(0x75) // 'u'
+      .putInt64(lo)
+      .putInt64(hi)
+      .putInt64(BigInt(input.date))
+      .putInt64(sender);
+  }
+
+  const secret = sha256(asciiBytes('spidergram/note/1'), w.array());
+  const tag = secret.slice(0, NOTE_TAG_BYTES);
+  const key = hkdfSha256(secret.slice(NOTE_TAG_BYTES, 32), undefined, asciiBytes('spidergram/note/1/key'), KEY_BYTES);
+  return {
+    secret,
+    tag,
+    nameHex: toHex(tag.slice(0, 8)),
+    tagHex: toHex(tag),
+    key,
+    self: partner === 0n ? 0n : input.ownerUid,
+    partner,
+    sender,
+    anonymous,
+    content,
+    edited: Boolean(input.editDate && input.editDate !== 0),
+  };
+}
+
+function emojiTextMark(text: string): number {
+  return readBe32(sha256(utf8Encode(squeezeNoteText(text))), 0);
+}
+
+function emojiSliceCheck(text: string, offset: number, length: number): number {
+  const h = sha256(utf8Encode(text.slice(offset, offset + length)));
+  return ((h[0] << 8) | h[1]) & 0xffff;
+}
+
+export interface CustomEmojiSpan {
+  offset: number;
+  length: number;
+  documentId: string;
+}
+
+/** Packs custom emoji entities for NOTE_KIND_EMOJI (matches Android SpiderNotes.packEmoji). */
+export function packEmojiNote(text: string, emojis: readonly CustomEmojiSpan[]): Uint8Array {
+  const valid = emojis.filter(
+    (e) => e.offset >= 0 && e.offset < 0x10000 && e.length > 0 && e.length < 0x100 && e.offset + e.length <= text.length,
+  ).slice(0, MAX_EMOJI_NOTES);
+  const w = new BeWriter(EMOJI_HEAD_BYTES + valid.length * EMOJI_ENTRY_BYTES);
+  w.putInt32(emojiTextMark(text));
+  for (const e of valid) {
+    let docId = 0n;
+    try {
+      docId = BigInt(e.documentId);
+    } catch {
+      continue;
+    }
+    if (docId === 0n) continue;
+    const chk = emojiSliceCheck(text, e.offset, e.length);
+    w.putByte((e.offset >>> 8) & 0xff).putByte(e.offset & 0xff)
+      .putByte(e.length & 0xff)
+      .putByte((chk >>> 8) & 0xff).putByte(chk & 0xff)
+      .putInt64(docId);
+  }
+  return w.array();
+}
+
+/** Unpacks custom emoji entities for NOTE_KIND_EMOJI (matches Android SpiderNotes.putEmoji). */
+export function unpackEmojiNote(text: string, data: Uint8Array, noteDate: number, editDate = 0): {
+  exact: boolean;
+  emojis: CustomEmojiSpan[];
+} | undefined {
+  if (data.length < EMOJI_HEAD_BYTES) return undefined;
+  const r = new BeReader(data);
+  const mark = r.getInt32();
+  const exact = mark === emojiTextMark(text) && editDate <= noteDate + 5;
+  const emojis: CustomEmojiSpan[] = [];
+  while (r.remaining >= EMOJI_ENTRY_BYTES) {
+    const offset = (r.getByte() << 8) | r.getByte();
+    const length = r.getByte();
+    const check = (r.getByte() << 8) | r.getByte();
+    const docId = r.getInt64();
+    if (length === 0 || docId === 0n || offset + length > text.length) continue;
+    if (emojiSliceCheck(text, offset, length) !== check) continue;
+    if (emojis.some((e) => e.offset < offset + length && e.offset + e.length > offset)) continue;
+    emojis.push({ offset, length, documentId: docId.toString() });
+  }
+  return { exact, emojis };
+}
+
+export function packEffectNote(effectId: bigint): Uint8Array {
+  return be64(effectId);
+}
+
+export function unpackEffectNote(data: Uint8Array): bigint | undefined {
+  if (data.length !== 8) return undefined;
+  return readBe64(data, 0);
+}
+
+export function packWallpaperNote(forBoth: boolean): Uint8Array {
+  return new Uint8Array([forBoth ? WALLPAPER_FOR_BOTH : WALLPAPER_TAKEN_OFF]);
+}
+
+export function unpackWallpaperNote(data: Uint8Array): number | undefined {
+  if (data.length < 1) return undefined;
+  return data[0];
 }
 
 function signWithMe(me: CircleIdentity, domain: string, ...parts: Uint8Array[]): Uint8Array {
@@ -327,6 +566,8 @@ export function openLetterNote(me: CircleIdentity, sealed: Uint8Array): { tag: U
 interface PersistedCircleState {
   enabled: boolean;
   cursor: number;
+  mapVersion?: number;
+  mapB64?: string;
   identities: Record<string, {
     device: string;
     signing: string;
@@ -337,22 +578,57 @@ interface PersistedCircleState {
   }>;
 }
 
+export interface CircleHttpResult {
+  status: number;
+  body: string;
+}
+
+export interface CircleTransport {
+  resolveBotAndGetInitData?(botUsername: string, startParam: string): Promise<string | undefined>;
+  onPeerLookUpdated?(uid: bigint, look: SpiderLookData | undefined): void;
+  onNotesUpdated?(tagHexes: readonly string[]): void;
+  httpPost?(url: string, bodyJson: string): Promise<CircleHttpResult>;
+}
+
 export class SpiderCircleEngine {
   private readonly backend: SecureStoreBackend;
   private enabled = true;
   private cursor = 0;
+  private mapVersion = 0;
+  private mapBytes: Uint8Array = new Uint8Array(0);
+  private readonly peopleCounts = new Map<string, number>();
+  private readonly metUids = new Set<bigint>();
   private readonly identities = new Map<string, CircleIdentity>();
   private readonly cards = new Map<string, CirclePeerCard>();
   private readonly ownLooks = new Map<string, SpiderLookData>();
   private readonly wallsByChat = new Map<string, string>();
+  /** Unopened COMMON notes indexed by first 8 bytes of tag (nameHex) -> raw sealed bytes */
+  private readonly closedCommonByName = new Map<string, Uint8Array[]>();
+  /** Opened (or locally created) verified notes indexed by full 16-byte tagHex */
+  private readonly openedByTag = new Map<string, SpiderNoteRecord[]>();
+  /** Pending unopened LETTER note bytes (from other devices, decrypted when card arrives) */
+  private readonly pendingLettersByTag = new Map<string, Array<{ tag: Uint8Array; note: SpiderNoteRecord }>>();
   private loaded = false;
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private activeOwnerUid = 0n;
+  private joinInFlight = false;
+  private lastJoinTryMs = 0;
+  private joinFailures = 0;
   private onUpdateCb?: () => void;
+  private transport: CircleTransport = {};
 
   constructor(backend: SecureStoreBackend, onUpdate?: () => void) {
     this.backend = backend;
     this.onUpdateCb = onUpdate;
+  }
+
+  setTransport(transport: CircleTransport): void {
+    this.transport = transport;
+  }
+
+  private async post(body: Record<string, unknown>): Promise<CircleHttpResult> {
+    const fn = this.transport.httpPost ?? relayHttpPost;
+    return fn(SPIDER_RELAY_URL, JSON.stringify(body));
   }
 
   async load(): Promise<void> {
@@ -363,6 +639,8 @@ export class SpiderCircleEngine {
         const parsed = JSON.parse(raw) as Partial<PersistedCircleState>;
         this.enabled = parsed.enabled !== false;
         this.cursor = typeof parsed.cursor === 'number' ? parsed.cursor : 0;
+        this.mapVersion = typeof parsed.mapVersion === 'number' ? parsed.mapVersion : 0;
+        if (parsed.mapB64) this.mapBytes = fromBase64(parsed.mapB64);
         for (const [uidStr, v] of Object.entries(parsed.identities || {})) {
           this.identities.set(uidStr, {
             uid: BigInt(uidStr),
@@ -408,6 +686,8 @@ export class SpiderCircleEngine {
     const state: PersistedCircleState = {
       enabled: this.enabled,
       cursor: this.cursor,
+      mapVersion: this.mapVersion,
+      mapB64: this.mapBytes.length > 0 ? toBase64(this.mapBytes) : undefined,
       identities: ids,
     };
     await this.backend.save(CIRCLE_SLOT, JSON.stringify(state));
@@ -481,15 +761,108 @@ export class SpiderCircleEngine {
     return this.wallsByChat.get(webChatId);
   }
 
+  isJoined(uid: bigint): boolean {
+    if (!this.enabled || uid <= 0n) return false;
+    const me = this.identities.get(uid.toString());
+    if (!me || me.joinedAt <= 0) return false;
+    const nowSec = Math.floor(Date.now() / 1000);
+    return nowSec - me.joinedAt < JOIN_LASTS_SEC;
+  }
+
+  /** Notes a Telegram user ID seen in UI/chats so askAboutPeople() checks whether they are in SpiderCircle. */
+  meetUser(uid: bigint): void {
+    if (uid > 0n && this.metUids.size < 20_000) {
+      this.metUids.add(uid);
+    }
+  }
+
+  /**
+   * Joins SpiderCircle via Telegram Mini App proof (exact port of Android SpiderCircle.join/requestProof/prove):
+   * 1. Ask server { op: "join" } for bot username.
+   * 2. Request Telegram RequestMainWebView(bot, startParam = circleJoinStartParam(me)) and extract tgWebAppData.
+   * 3. Submit { op: "join", init, dev, ed, x } -> save joinedAt in DPAPI.
+   */
+  async ensureJoined(uid: bigint, force = false): Promise<boolean> {
+    await this.load();
+    if (!this.enabled || uid <= 0n) return false;
+    const me = await this.ensureIdentity(uid);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const due = force || me.joinedAt <= 0 || nowSec - me.joinedAt > JOIN_AGAIN_SEC;
+    if (!due) return true;
+    if (this.joinInFlight || !this.transport.resolveBotAndGetInitData) return false;
+
+    const nowMs = Date.now();
+    const waitMs = this.joinFailures === 0 ? 60_000 : Math.min(24 * 3600_000, 300_000 << Math.min(this.joinFailures, 10));
+    if (!force && this.lastJoinTryMs > 0 && nowMs - this.lastJoinTryMs < waitMs) return false;
+
+    this.joinInFlight = true;
+    this.lastJoinTryMs = nowMs;
+    try {
+      const botResp = await this.post({ op: 'join' });
+      if (botResp.status !== 200) {
+        this.joinFailures += 1;
+        return false;
+      }
+      const botData = JSON.parse(botResp.body) as { bot?: string };
+      const botUsername = botData.bot?.trim();
+      if (!botUsername) {
+        this.joinFailures += 1;
+        return false;
+      }
+
+      const startParam = circleJoinStartParam(me);
+      const initData = await this.transport.resolveBotAndGetInitData(botUsername, startParam);
+      if (!initData) {
+        this.joinFailures += 1;
+        return false;
+      }
+
+      const proveResp = await this.post({
+        op: 'join',
+        init: initData,
+        dev: circleDeviceHex(me.device),
+        ed: toBase64(me.signingPublic),
+        x: toBase64(me.openingPublic),
+      });
+      if (proveResp.status !== 200) {
+        this.joinFailures += 1;
+        return false;
+      }
+      const proveData = JSON.parse(proveResp.body) as { at?: number };
+      me.joinedAt = typeof proveData.at === 'number' && proveData.at > 0 ? proveData.at : nowSec;
+      this.joinFailures = 0;
+      await this.persist();
+      this.meetUser(uid);
+
+      // Publish own look immediately if already configured
+      const ownLook = this.ownLooks.get(uid.toString());
+      if (ownLook) {
+        void this.publishLook(me, ownLook).catch(() => undefined);
+      }
+      this.onUpdateCb?.();
+      return true;
+    } catch {
+      this.joinFailures += 1;
+      return false;
+    } finally {
+      this.joinInFlight = false;
+    }
+  }
+
   /** Saves own SpiderLook (status / name color / profile color) and publishes to Yandex Cloud if joined. */
   async setOwnLook(uid: bigint, look: SpiderLookData): Promise<boolean> {
     await this.load();
     this.ownLooks.set(uid.toString(), look);
     await this.persistLooks();
+    this.transport.onPeerLookUpdated?.(uid, look);
     this.onUpdateCb?.();
 
     const me = this.identities.get(uid.toString());
-    if (!me || me.joinedAt === 0 || !this.enabled) return false;
+    if (!me || !this.enabled) return false;
+    if (me.joinedAt <= 0) {
+      await this.ensureJoined(uid);
+    }
+    if (me.joinedAt <= 0) return false;
     return this.publishLook(me, look);
   }
 
@@ -497,49 +870,81 @@ export class SpiderCircleEngine {
     const packed = packSpiderLook(look);
     const person = circlePersonOf(me.uid);
     const sig = signWithMe(me, 'spidergram/look/1', person, be64(me.device), packed);
-    const resp = await relayHttpPost(SPIDER_RELAY_URL, JSON.stringify({
+    const resp = await this.post({
       op: 'look',
       h: toHex(person),
       dev: circleDeviceHex(me.device),
       d: toBase64(packed),
       sig: toBase64(sig),
-    }));
+    });
+    if (resp.status === 404) {
+      me.joinedAt = 0;
+      await this.persist();
+    }
     return resp.status === 200;
   }
 
   async publishNote(me: CircleIdentity, sealedNoteBytes: Uint8Array): Promise<boolean> {
     const person = circlePersonOf(me.uid);
     const sig = signWithMe(me, 'spidergram/note/1', person, be64(me.device), sealedNoteBytes);
-    const resp = await relayHttpPost(SPIDER_RELAY_URL, JSON.stringify({
+    const resp = await this.post({
       op: 'note',
       h: toHex(person),
       dev: circleDeviceHex(me.device),
       d: toBase64(sealedNoteBytes),
       sig: toBase64(sig),
-    }));
+    });
+    if (resp.status === 404) {
+      me.joinedAt = 0;
+      await this.persist();
+    }
     return resp.status === 200;
   }
 
   /** Fetches Spidergram circle peer cards (devices + look) for up to 100 user IDs via op="who". */
-  async fetchWho(uids: readonly bigint[]): Promise<CirclePeerCard[]> {
+  async fetchWho(uids: readonly bigint[], counts?: Map<string, number>): Promise<CirclePeerCard[]> {
     if (!this.enabled || uids.length === 0) return [];
     const batch = uids.slice(0, 100);
     const ids = batch.map((u) => toHex(circlePersonOf(u)));
-    const resp = await relayHttpPost(SPIDER_RELAY_URL, JSON.stringify({ op: 'who', ids }));
+    const resp = await this.post({ op: 'who', ids });
     if (resp.status !== 200) return [];
     try {
       const parsed = JSON.parse(resp.body) as { who?: Array<{ d?: string; l?: string } | null> };
       const out: CirclePeerCard[] = [];
+      const changedTags = new Set<string>();
       (parsed.who || []).forEach((item, idx) => {
         const uid = batch[idx];
-        if (!item || !item.d) return;
+        const k = uid.toString();
+        if (counts?.has(k)) this.peopleCounts.set(k, counts.get(k)!);
+        if (!item || !item.d) {
+          if (this.cards.delete(k)) {
+            this.transport.onPeerLookUpdated?.(uid, undefined);
+          }
+          return;
+        }
         const devices = parseCircleDevices(fromBase64(item.d));
         if (devices.length === 0) return;
         const look = item.l ? parseSpiderLook(fromBase64(item.l)) : undefined;
         const card: CirclePeerCard = { uid, devices, look };
-        this.cards.set(uid.toString(), card);
+        this.cards.set(k, card);
+        this.transport.onPeerLookUpdated?.(uid, look);
         out.push(card);
+        // Re-verify any pending letter notes authored by this peer
+        for (const [tagHex, list] of this.pendingLettersByTag.entries()) {
+          for (let i = list.length - 1; i >= 0; i--) {
+            const pending = list[i];
+            if (pending.note.author === uid && this.verifyAuthorDevice(pending.note, pending.tag)) {
+              this.storeOpenedNote(tagHex, pending.note);
+              list.splice(i, 1);
+              changedTags.add(tagHex);
+            }
+          }
+          if (list.length === 0) this.pendingLettersByTag.delete(tagHex);
+        }
       });
+      if (changedTags.size > 0) {
+        this.transport.onNotesUpdated?.(Array.from(changedTags));
+      }
       if (out.length > 0) this.onUpdateCb?.();
       return out;
     } catch {
@@ -547,23 +952,296 @@ export class SpiderCircleEngine {
     }
   }
 
-  /** Polls the shared notes box on Yandex Cloud (respecting Android >= 20s/60s cadence). */
+  private async askAboutPeople(): Promise<void> {
+    if (!this.enabled || this.mapBytes.length === 0) return;
+    if (this.activeOwnerUid > 0n) this.metUids.add(this.activeOwnerUid);
+    const toAsk: bigint[] = [];
+    const counts = new Map<string, number>();
+
+    for (const uid of this.metUids) {
+      const bucket = circleBucketOf(circlePersonOf(uid));
+      const count = bucket < this.mapBytes.length ? this.mapBytes[bucket] : 0;
+      const k = uid.toString();
+      if (count === 0) {
+        this.peopleCounts.set(k, 0);
+        if (this.cards.delete(k)) {
+          this.transport.onPeerLookUpdated?.(uid, undefined);
+        }
+      } else if (this.peopleCounts.get(k) !== count) {
+        toAsk.push(uid);
+        counts.set(k, count);
+      }
+    }
+    this.metUids.clear();
+
+    for (let i = 0; i < toAsk.length; i += 100) {
+      await this.fetchWho(toAsk.slice(i, i + 100), counts);
+    }
+  }
+
+  private verifyAuthorDevice(note: SpiderNoteRecord, tag: Uint8Array): boolean {
+    if (note.author < 0n) return true; // anonymous channel post
+    const me = this.activeOwnerUid > 0n ? this.identities.get(this.activeOwnerUid.toString()) : undefined;
+    if (me && note.author === me.uid && note.device === me.device) {
+      return verifySpiderNoteSignature(note, tag, me.signingPublic);
+    }
+    const card = this.cards.get(note.author.toString());
+    if (!card) return false;
+    const dev = card.devices.find((d) => d.deviceId === note.device);
+    if (!dev) return false;
+    return verifySpiderNoteSignature(note, tag, dev.signingPublic);
+  }
+
+  private storeOpenedNote(tagHex: string, note: SpiderNoteRecord): void {
+    let list = this.openedByTag.get(tagHex);
+    if (!list) {
+      list = [];
+      this.openedByTag.set(tagHex, list);
+      if (this.openedByTag.size > MAX_KEPT_TAGS) {
+        const oldest = this.openedByTag.keys().next().value;
+        if (oldest !== undefined) this.openedByTag.delete(oldest);
+      }
+    }
+    const idx = list.findIndex(
+      (r) => r.author === note.author && r.kind === note.kind && r.content === note.content,
+    );
+    if (idx >= 0) {
+      if (list[idx].date >= note.date) return;
+      list[idx] = note;
+    } else if (list.length < MAX_NOTES_PER_TAG) {
+      list.push(note);
+    }
+  }
+
+  /** Processes one raw sealed note item arrived from server poll (COMMON or LETTER). */
+  ingestRawNoteBytes(raw: Uint8Array, changedTags?: Set<string>): void {
+    if (!raw || raw.length < 2) return;
+    const boxType = raw[0];
+    if (boxType === NOTE_BOX_COMMON && raw.length > 1 + NOTE_TAG_BYTES + NONCE_BYTES + TAG_BYTES) {
+      const nameHex = toHex(raw.slice(1, 9));
+      let bucket = this.closedCommonByName.get(nameHex);
+      if (!bucket) {
+        bucket = [];
+        this.closedCommonByName.set(nameHex, bucket);
+        if (this.closedCommonByName.size > MAX_KEPT_TAGS) {
+          const oldest = this.closedCommonByName.keys().next().value;
+          if (oldest !== undefined) this.closedCommonByName.delete(oldest);
+        }
+      }
+      if (bucket.length < MAX_NOTES_PER_TAG) {
+        bucket.push(raw);
+      }
+      changedTags?.add(nameHex);
+      return;
+    }
+    if (boxType === NOTE_BOX_LETTER) {
+      for (const me of this.identities.values()) {
+        const opened = openLetterNote(me, raw);
+        if (!opened) continue;
+        const note = unpackSpiderNote(opened.noteBytes);
+        if (!note) continue;
+        const tagHex = toHex(opened.tag);
+        if (this.verifyAuthorDevice(note, opened.tag)) {
+          this.storeOpenedNote(tagHex, note);
+          changedTags?.add(tagHex);
+        } else {
+          if (note.author > 0n) this.meetUser(note.author);
+          const list = this.pendingLettersByTag.get(tagHex) || [];
+          if (list.length < 32) {
+            list.push({ tag: opened.tag, note });
+            this.pendingLettersByTag.set(tagHex, list);
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  /**
+   * Opens any waiting COMMON notes matching this message and returns the winning verified notes
+   * (latest per author + kind, matching Android SpiderNotes.about()).
+   */
+  getNotesForMessage(about: MessageAbout): SpiderNoteRecord[] {
+    if (!this.enabled) return [];
+    const closed = this.closedCommonByName.get(about.nameHex);
+    if (closed && closed.length > 0) {
+      const keep: Uint8Array[] = [];
+      for (const sealed of closed) {
+        const plain = openCommonNote(about.tag, about.key, sealed);
+        if (!plain) {
+          keep.push(sealed);
+          continue;
+        }
+        const note = unpackSpiderNote(plain);
+        if (!note) continue;
+        if (note.author < 0n && !about.anonymous) continue;
+        if (this.verifyAuthorDevice(note, about.tag)) {
+          this.storeOpenedNote(about.tagHex, note);
+        } else {
+          if (note.author > 0n) this.meetUser(note.author);
+          keep.push(sealed); // retry once peer card arrives
+        }
+      }
+      if (keep.length > 0) this.closedCommonByName.set(about.nameHex, keep);
+      else this.closedCommonByName.delete(about.nameHex);
+    }
+
+    const rows = this.openedByTag.get(about.tagHex);
+    if (!rows || rows.length === 0) return [];
+
+    const out: SpiderNoteRecord[] = [];
+    for (const r of rows) {
+      const fits = about.content === 0n
+        || r.content === about.content
+        || (about.edited && (r.content & 1n) === 1n && (about.content & 1n) === 1n);
+      if (!fits) continue;
+      // In private chats, only self and partner may attach notes
+      if (about.partner !== 0n && r.author !== about.self && r.author !== about.partner) continue;
+      // Emoji/Effect/Wallpaper notes are only valid from the message sender (except wallpaper take-off)
+      if ((r.kind === NOTE_KIND_EMOJI || r.kind === NOTE_KIND_EFFECT) && about.sender !== 0n && r.author !== about.sender) {
+        continue;
+      }
+      let better = true;
+      for (let i = out.length - 1; i >= 0 && better; i--) {
+        const o = out[i];
+        if (o.author === r.author && o.kind === r.kind) {
+          better = o.content === about.content
+            ? (r.content === about.content && r.date > o.date)
+            : (r.content === about.content || r.date > o.date);
+          if (better) out.splice(i, 1);
+        }
+      }
+      if (better) out.push(r);
+    }
+    return out;
+  }
+
+  /** Creates, signs, stores locally, and publishes a SpiderNote (LETTER for DM, COMMON for group/channel). */
+  async sendNoteForMessage(
+    ownerUid: bigint,
+    about: MessageAbout,
+    kind: number,
+    data: Uint8Array,
+  ): Promise<boolean> {
+    await this.load();
+    if (!this.enabled || ownerUid <= 0n) return false;
+    const me = await this.ensureIdentity(ownerUid);
+    if (me.joinedAt <= 0) {
+      await this.ensureJoined(ownerUid);
+    }
+    if (me.joinedAt <= 0) return false;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const author = about.anonymous ? -1n : me.uid;
+    const packed = packSpiderNote({
+      author,
+      device: me.device,
+      date: nowSec,
+      content: about.content,
+      kind,
+      data,
+    }, about.tag, me);
+
+    const parsedSelf = unpackSpiderNote(packed);
+    if (parsedSelf) {
+      this.storeOpenedNote(about.tagHex, parsedSelf);
+    }
+
+    let sealed: Uint8Array;
+    if (about.partner !== 0n) {
+      // Private chat: seal as LETTER for partner's devices + own other devices
+      if (!this.cards.has(about.partner.toString())) {
+        await this.fetchWho([about.partner, ownerUid]);
+      }
+      const readerPubs: Uint8Array[] = [];
+      for (const targetUid of [about.partner, ownerUid]) {
+        const card = this.cards.get(targetUid.toString());
+        if (!card) continue;
+        for (const dev of card.devices) {
+          if (dev.deviceId !== me.device) {
+            readerPubs.push(dev.openingPublic);
+          }
+        }
+      }
+      if (readerPubs.length === 0) {
+        // Still keep locally for this device even if partner hasn't joined circle yet
+        return false;
+      }
+      sealed = sealLetterNote(readerPubs, about.tag, packed);
+    } else {
+      sealed = sealCommonNote(about.tag, about.key, packed);
+    }
+
+    return this.publishNote(me, sealed);
+  }
+
+  /**
+   * Polls the shared notes box & 2048-bucket people map on Yandex Cloud
+   * (exact format of relay-yc/index.py: "notes":{"last":n,"upto":u,"items":[{"s":seq,"d":b64}]},"map":{"v":ver,"d":b64}).
+   */
   async pollNotesOnce(): Promise<number> {
+    await this.load();
     if (!this.enabled || this.activeOwnerUid === 0n) return 0;
-    const resp = await relayHttpPost(SPIDER_RELAY_URL, JSON.stringify({
+
+    // Ensure joined before polling
+    await this.ensureJoined(this.activeOwnerUid);
+    if (!this.isJoined(this.activeOwnerUid)) return 0;
+
+    const resp = await this.post({
       op: 'poll',
       boxes: [],
       notes: this.cursor,
-    }));
+      map: this.mapVersion,
+    });
     if (resp.status !== 200) return 0;
     try {
-      const parsed = JSON.parse(resp.body) as { notes?: Array<{ id?: number; d?: string }>; cursor?: number };
-      const list = parsed.notes || [];
-      if (typeof parsed.cursor === 'number' && parsed.cursor > this.cursor) {
-        this.cursor = parsed.cursor;
-        await this.persist();
+      const parsed = JSON.parse(resp.body) as {
+        map?: { v?: number; d?: string };
+        notes?: {
+          last?: number;
+          upto?: number;
+          items?: Array<{ s?: number; d?: string }>;
+        };
+        more?: boolean;
+      };
+
+      let dirty = false;
+      if (parsed.map && typeof parsed.map.d === 'string' && typeof parsed.map.v === 'number') {
+        this.mapBytes = fromBase64(parsed.map.d);
+        this.mapVersion = parsed.map.v;
+        // Re-check known users whenever map updates
+        for (const k of this.cards.keys()) this.metUids.add(BigInt(k));
+        dirty = true;
       }
-      return list.length;
+
+      const changedTags = new Set<string>();
+      let count = 0;
+      if (parsed.notes && typeof parsed.notes === 'object') {
+        const last = typeof parsed.notes.last === 'number' ? parsed.notes.last : 0;
+        let at = this.cursor > last ? 0 : this.cursor;
+        const items = Array.isArray(parsed.notes.items) ? parsed.notes.items : [];
+        for (const it of items) {
+          if (it && typeof it.d === 'string') {
+            this.ingestRawNoteBytes(fromBase64(it.d), changedTags);
+            count += 1;
+            if (typeof it.s === 'number' && it.s > at) at = it.s;
+          }
+        }
+        if (typeof parsed.notes.upto === 'number' && parsed.notes.upto > at) {
+          at = parsed.notes.upto;
+        }
+        if (at !== this.cursor) {
+          this.cursor = at;
+          dirty = true;
+        }
+      }
+
+      if (dirty) await this.persist();
+      await this.askAboutPeople();
+      if (changedTags.size > 0) {
+        this.transport.onNotesUpdated?.(Array.from(changedTags));
+      }
+      return count;
     } catch {
       return 0;
     }

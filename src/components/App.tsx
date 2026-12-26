@@ -36,6 +36,7 @@ import { getIsInBackground } from '../hooks/window/useBackgroundMode';
 
 import Auth from './auth/Auth';
 import Notifications from './common/Notifications';
+import SpiderUpdateBanner from '../spidergram/ui/SpiderUpdateBanner';
 import UiLoader from './common/UiLoader';
 import AppInactive from './main/AppInactive';
 import LockScreen from './main/LockScreen.async';
@@ -288,6 +289,7 @@ const App = ({
       </Transition>
       {activeKey === AppScreens.auth && isTestServer && <div className="test-server-badge">{lang('TestServer')}</div>}
       <Notifications />
+      <SpiderUpdateBanner />
     </UiLoader>
   );
 };

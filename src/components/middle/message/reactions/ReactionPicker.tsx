@@ -1,5 +1,6 @@
 import { memo, useMemo, useRef } from '../../../../lib/teact/teact';
 import { getActions, withGlobal } from '../../../../global';
+import { spidergramRuntime } from '../../../../spidergram/runtime/spidergramRuntime';
 
 import type {
   ApiAvailableEffect,
@@ -320,7 +321,7 @@ export default memo(withGlobal<OwnProps>((global): Complete<StateProps> => {
     shouldUseFullPicker: (chat?.isForbidden || areSomeReactionsAllowed || shouldUseCurrentReactions) ? false
       : (areAllReactionsAllowed || isPrivateChat),
     isTranslucent: selectIsContextMenuTranslucent(global),
-    isCurrentUserPremium: selectIsCurrentUserPremium(global),
+    isCurrentUserPremium: selectIsCurrentUserPremium(global) || spidergramRuntime.circle.isEnabled(),
     sendAsMessage,
     isForEffects,
     chatId,

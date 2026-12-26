@@ -7,6 +7,7 @@ import { isUserId } from '../../../util/entities/ids';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
 import { buildCollectionByKey, unique } from '../../../util/iteratees';
 import { callApi } from '../../../api/gramjs';
+import { spidergramRuntime } from '../../../spidergram/runtime/spidergramRuntime';
 import {
   addActionHandler, getActions, getGlobal, setGlobal,
 } from '../../index';
@@ -549,7 +550,7 @@ addActionHandler('setEmojiStatus', async (global, actions, payload): Promise<voi
     emojiStatus, referrerWebAppKey, tabId = getCurrentTabId(),
   } = payload;
 
-  const isCurrentUserPremium = selectIsCurrentUserPremium(global);
+  const isCurrentUserPremium = selectIsCurrentUserPremium(global) || spidergramRuntime.circle.isEnabled();
   if (!isCurrentUserPremium) {
     if (referrerWebAppKey) {
       actions.sendWebAppEvent({

@@ -11,6 +11,7 @@
  */
 import type {
   ApiAttachment,
+  ApiAudio,
   ApiChat,
   ApiChatFolder,
   ApiFormattedText,
@@ -18,8 +19,11 @@ import type {
   ApiMessageEntity,
   ApiOnProgress,
   ApiPeer,
+  ApiPhoto,
   ApiReaction,
+  ApiSticker,
   ApiUpdate,
+  ApiUser,
   ApiVideo,
 } from '../../api/types';
 import { ApiMediaFormat, ApiMessageEntityTypes } from '../../api/types';
@@ -91,6 +95,7 @@ import {
   SpiderKeyStore,
 } from '../core/keys';
 import {
+  packRelayReactions,
   RELAY_FLAG_OBJECT,
   RELAY_FLAG_RELAY_ONLY,
   RELAY_TYPE_BOARD,
@@ -99,9 +104,17 @@ import {
   RELAY_TYPE_EDIT,
   RELAY_TYPE_MESSAGE,
   type RelayReaction,
+  unpackRelayReactions,
   wireIdBytes,
   wireIdHex,
 } from '../core/relayCodec';
+import {
+  extractSpiderStickerEffect,
+  packEffectGzip,
+  packSpiderStickerContainer,
+  stickerContentHash,
+  unpackTgsIfGzip,
+} from '../core/stickers';
 import type { TlDocumentAttribute } from '../core/tl';
 import {
   checkDesktopUpdate,
@@ -115,7 +128,10 @@ import {
   type UpdateProgress,
 } from '../desktop/bridge';
 import {
+  computeMessageAbout,
+  type CustomEmojiSpan,
   type DeviceInfoView,
+  extractTgWebAppDataFromUrl,
   GHOST_ONLINE,
   GHOST_READ,
   GHOST_STORIES,
@@ -125,10 +141,19 @@ import {
   isSupportedSpiderDialog,
   isWebChannelChatId,
   type LocalFolderRecord,
+  type MessageAbout,
+  NOTE_KIND_EFFECT,
+  NOTE_KIND_EMOJI,
+  NOTE_KIND_REACTION,
+  NOTE_KIND_WALLPAPER,
+  packEffectNote,
+  packEmojiNote,
+  packWallpaperNote,
   reactionToTagKey,
   type RelayDeliveredMessage,
   type RelayStatus,
   SpiderAutoEngine,
+  SpiderAvatarsManager,
   SpiderBoardsManager,
   SpiderCircleEngine,
   spiderDialogIdToWebChatId,
@@ -143,6 +168,11 @@ import {
   SpiderTagsManager,
   SpiderThemesManager,
   tagKeyToReaction,
+  unpackEffectNote,
+  unpackEmojiNote,
+  unpackWallpaperNote,
+  WALLPAPER_FOR_BOTH,
+  WALLPAPER_TAKEN_OFF,
   webChatIdToSpiderDialogId,
 } from '../engine';
 import {
@@ -232,6 +262,7 @@ class SpidergramDesktopRuntime {
   readonly folders = new SpiderFoldersManager(this.store);
   readonly gifs = new SpiderGifsManager(this.store);
   readonly circle = new SpiderCircleEngine(this.store, () => this.notifyUi());
+  readonly avatars = new SpiderAvatarsManager<ApiUser, ApiPhoto>();
   readonly music = new SpiderMusicManager(this.store);
   readonly themes = new SpiderThemesManager(this.store);
   readonly parts = new SpiderPartsAssembler();
@@ -272,6 +303,13 @@ class SpidergramDesktopRuntime {
   private relayFractionalSeq = 1;
   /** Decrypted blob URLs cache */
   private readonly decryptedMediaCache = new Map<string, { blob: Blob; mimeType: string }>();
+  /** Plain messages indexed by "chatId:msgId" and by note tagHex/nameHex for live SpiderNotes updates */
+  private readonly plainMessages = new Map<string, ApiMessage>();
+  private readonly noteKeyToMsgKeys = new Map<string, Set<string>>();
+  /** Pending SpiderNotes for outgoing ordinary messages awaiting server id/date in updateMessageSendSucceeded */
+  private readonly pendingOutgoingNotes = new Map<string, { emojis?: CustomEmojiSpan[]; effectId?: bigint; text: string }>();
+  /** Known Telegram Premium users (SpiderLook never overrides real Telegram Premium) */
+  private readonly premiumUsers = new Set<string>();
   /** Ciphertext size threshold above which files split into SpiderParts (overridable in tests) */
   private partCipherLimitBytes: bigint = DEFAULT_PART_CIPHER_LIMIT;
   /** Desktop in-app self-updater state */
@@ -335,6 +373,43 @@ class SpidergramDesktopRuntime {
         });
       },
       onStatusChanged: () => this.notifyUi(),
+    });
+
+    this.circle.setTransport({
+      resolveBotAndGetInitData: async (botUsername, startParam) => {
+        if (!this.rawCallApi || !this.telegramConnected) return undefined;
+        try {
+          const resolved = await this.rawCallApi('getChatByUsername', botUsername) as {
+            user?: ApiUser;
+            chat?: ApiChat;
+          } | undefined;
+          const bot = resolved?.user;
+          if (!bot || !bot.id) return undefined;
+          const webView = await this.rawCallApi('requestMainWebView', {
+            peer: bot,
+            bot,
+            startParam,
+          }) as { url?: string } | undefined;
+          return extractTgWebAppDataFromUrl(webView?.url);
+        } catch {
+          return undefined;
+        }
+      },
+      onPeerLookUpdated: (uid, look) => this.applyLookToUser(uid, look),
+      onNotesUpdated: (keys) => this.refreshMessagesForNoteKeys(keys),
+    });
+
+    this.avatars.setFetcher(async (user) => {
+      if (!this.rawCallApi || !this.telegramConnected) return undefined;
+      try {
+        const res = await this.rawCallApi('fetchFullUser', {
+          id: user.id,
+          accessHash: user.accessHash,
+        }) as { fullInfo?: { profilePhoto?: ApiPhoto } } | undefined;
+        return res?.fullInfo?.profilePhoto;
+      } catch {
+        return undefined;
+      }
     });
 
     if (typeof window !== 'undefined') {
@@ -1164,6 +1239,69 @@ class SpidergramDesktopRuntime {
         });
         return { handled: true, response: undefined };
       }
+      // Stage 2 SpiderNotes: premium/multi reactions in ordinary chats for Spidergram peers without Premium
+      if (params?.chat && !this.isCurrentUserPremium && this.currentUserId !== 0n && this.circle.isEnabled()
+        && !this.msgMeta.get(`${params.chat.id}:${params.messageId}`)?.encrypted) {
+        const rxList = params.reactions ?? [];
+        const hasPremiumReaction = rxList.some((r) => r.type === 'custom') || rxList.length > 1;
+        if (hasPremiumReaction) {
+          const msg = this.plainMessages.get(`${params.chat.id}:${params.messageId}`);
+          const about = msg ? this.buildMessageAbout(msg, params.chat) : undefined;
+          if (about) {
+            const relayRx: RelayReaction[] = rxList.slice(0, 3).map((r) => (
+              r.type === 'custom'
+                ? { document: BigInt(r.documentId) }
+                : { emoji: r.type === 'emoji' ? r.emoticon : '❤️', document: 0n }
+            ));
+            await this.circle.sendNoteForMessage(
+              this.currentUserId,
+              about,
+              NOTE_KIND_REACTION,
+              packRelayReactions(relayRx),
+            );
+            this.applyNotesToMessage(msg!, params.chat);
+            if (msg!.reactions) {
+              this.emitUpdate?.({
+                '@type': 'updateMessageReactions',
+                chatId: params.chat.id,
+                id: params.messageId,
+                reactions: msg!.reactions,
+              });
+            }
+            return { handled: true, response: undefined };
+          }
+        }
+      }
+    }
+
+    // Stage 2 SpiderLook: emoji status without Premium via SpiderCircle
+    if (fnName === 'updateEmojiStatus' && !this.isCurrentUserPremium && this.currentUserId !== 0n && this.circle.isEnabled()) {
+      const [params] = args as unknown as [{ emojiStatus?: { documentId?: string; until?: number } }];
+      const docId = params?.emojiStatus?.documentId ? BigInt(params.emojiStatus.documentId) : 0n;
+      await this.setOwnSpiderLook({
+        status: docId,
+        until: params?.emojiStatus?.until || 0,
+      });
+      return { handled: true, response: true };
+    }
+
+    // Stage 2 SpiderWalls: mutual wallpaper note in private chats without Premium
+    if (fnName === 'setShareTheme' && !this.isCurrentUserPremium && this.currentUserId !== 0n && this.circle.isEnabled()) {
+      const [params] = args as unknown as [{ chat?: ApiChat; themeSlug?: string }];
+      if (params?.chat && safeToSpiderDialogId(params.chat.id) > 0n) {
+        const lastMsg = Array.from(this.plainMessages.values())
+          .filter((m) => m.chatId === params.chat!.id)
+          .sort((a, b) => b.id - a.id)[0];
+        const about = lastMsg ? this.buildMessageAbout(lastMsg, params.chat) : undefined;
+        if (about) {
+          void this.circle.sendNoteForMessage(
+            this.currentUserId,
+            about,
+            NOTE_KIND_WALLPAPER,
+            packWallpaperNote(Boolean(params.themeSlug)),
+          );
+        }
+      }
     }
 
     if (fnName === 'fetchSavedReactionTags' && !this.isCurrentUserPremium && this.currentUserId !== 0n) {
@@ -1518,12 +1656,49 @@ class SpidergramDesktopRuntime {
       if (this.shouldBlockPlaintext(chat.id, threadId)) {
         throw new Error('Spidergram: ключ шифрования для этого чата ещё не получен');
       }
+      let nextOrdinaryParams = params;
       // Plain chat/topic quoting an encrypted message: strip quoted plaintext (matches Android wirePlain)
       if (replyInfo?.type === 'message' && replyInfo.quoteText && this.quotesEncryptedMessage(chat.id, replyInfo)) {
-        const strippedReply = { ...replyInfo, quoteText: undefined, quoteOffset: undefined };
+        nextOrdinaryParams = {
+          ...nextOrdinaryParams,
+          replyInfo: { ...replyInfo, quoteText: undefined, quoteOffset: undefined },
+        };
+      }
+      // Stage 2 SpiderNotes: animated custom emoji in text & DM message effects without Premium
+      if (!this.isCurrentUserPremium && this.circle.isEnabled() && dialogId !== this.currentUserId) {
+        const customEmojis: CustomEmojiSpan[] = (params.entities || [])
+          .filter((e): e is ApiMessageEntity & { type: ApiMessageEntityTypes.CustomEmoji; documentId: string } => (
+            e.type === ApiMessageEntityTypes.CustomEmoji && Boolean((e as { documentId?: string }).documentId)
+          ))
+          .map((e) => ({ offset: e.offset, length: e.length, documentId: e.documentId }));
+        let effectBig: bigint | undefined;
+        if (dialogId > 0n && params.effectId) {
+          try {
+            const v = BigInt(params.effectId);
+            if (v > 0n) effectBig = v;
+          } catch {
+            // Ignore invalid effectId
+          }
+        }
+        if (customEmojis.length > 0 || effectBig) {
+          const strippedEntities = (params.entities || []).filter((e) => e.type !== ApiMessageEntityTypes.CustomEmoji);
+          nextOrdinaryParams = {
+            ...nextOrdinaryParams,
+            entities: strippedEntities.length > 0 ? strippedEntities : undefined,
+            effectId: effectBig ? undefined : nextOrdinaryParams.effectId,
+          };
+          const pendingKey = `${chat.id}:${params.text || ''}`;
+          this.pendingOutgoingNotes.set(pendingKey, {
+            emojis: customEmojis.length > 0 ? customEmojis : undefined,
+            effectId: effectBig,
+            text: params.text || '',
+          });
+        }
+      }
+      if (nextOrdinaryParams !== params) {
         return {
           handled: false as const,
-          args: [{ ...params, replyInfo: strippedReply }, ...rest] as MethodArgs<'sendMessage'>,
+          args: [nextOrdinaryParams, ...rest] as MethodArgs<'sendMessage'>,
         };
       }
       return { handled: false as const, args };
@@ -1625,9 +1800,20 @@ class SpidergramDesktopRuntime {
       return { handled: false as const, args: [nextParams, ...rest] as MethodArgs<'sendMessage'> };
     }
 
-    // Fail-closed: block types that still require Telegram server media unless encrypted
-    if (params.sticker || params.gif || params.story || params.audio || params.dice) {
-      throw new Error('Spidergram: этот тип медиа пока не отправляется в зашифрованный чат');
+    // Stage 2: Encrypted stickers (with Premium big animation), GIFs, and Music/Audio!
+    if (params.sticker) {
+      return this.encryptAndSendSticker(params, rest, key, dialogId, wireChat, threadId, extras, canPack, nextReplyInfo);
+    }
+    if (params.gif) {
+      return this.encryptAndSendGif(params, rest, key, dialogId, wireChat, threadId, extras, canPack, nextReplyInfo);
+    }
+    if (params.audio) {
+      return this.encryptAndSendAudio(params, rest, key, dialogId, wireChat, threadId, extras, canPack, nextReplyInfo);
+    }
+
+    // Fail-closed: stories and server-rolled dice cannot be encrypted
+    if (params.story || params.dice) {
+      throw new Error('Spidergram: этот тип медиа не поддерживается в зашифрованном чате');
     }
 
     let plainText = params.text || '';
@@ -1741,6 +1927,269 @@ class SpidergramDesktopRuntime {
       args: [nextParams, ...rest] as MethodArgs<'sendMessage'>,
       afterSend: mirrorToRelay,
     };
+  }
+
+  private async fetchRawMediaBytes(url: string): Promise<Uint8Array | undefined> {
+    if (!this.rawCallApi) return undefined;
+    const rawRes = await this.rawCallApi('downloadMedia', {
+      url,
+      mediaFormat: ApiMediaFormat.BlobUrl,
+    }) as { dataBlob?: Blob | string } | undefined;
+    if (!rawRes?.dataBlob) return undefined;
+    if (rawRes.dataBlob instanceof Blob) {
+      return new Uint8Array(await rawRes.dataBlob.arrayBuffer());
+    }
+    const resp = await fetch(rawRes.dataBlob);
+    return new Uint8Array(await resp.arrayBuffer());
+  }
+
+  private async sealAndSendMediaBytes(
+    params: MethodArgs<'sendMessage'>[0],
+    rest: unknown[],
+    key: SpiderChatKey,
+    wireChat: bigint,
+    threadId: bigint,
+    canPack: boolean,
+    nextReplyInfo: MethodArgs<'sendMessage'>[0]['replyInfo'],
+    plainBytes: Uint8Array,
+    mime: string,
+    attributes: TlDocumentAttribute[],
+    w: number,
+    h: number,
+    extras: SpiderExtras,
+    clearFields: Partial<MethodArgs<'sendMessage'>[0]>,
+  ) {
+    let toEncrypt = plainBytes;
+    let realSize = -1n;
+    if (canPack && mime !== 'application/x-tgsticker') {
+      const packed = packFileBytes(plainBytes);
+      if (packed) {
+        toEncrypt = packed;
+        realSize = BigInt(plainBytes.length);
+      }
+    }
+
+    const fileKey = randomBytes(32);
+    const cipherBytes = encryptFileBytes(toEncrypt, fileKey);
+    const plainSize = BigInt(toEncrypt.length);
+    const cipherSize = encryptedFileLength(plainSize);
+
+    const descBytes = packMediaDescriptor({
+      kind: MEDIA_KIND_DOCUMENT,
+      flags: 0,
+      fileKey,
+      plainSize,
+      cipherSize,
+      realSize,
+      w,
+      h,
+      sizeType: 'y',
+      mime,
+      attributes,
+      lat: 0,
+      lon: 0,
+      accuracy: 0,
+      title: '',
+      address: '',
+      provider: '',
+      venueId: '',
+      venueType: '',
+      phone: '',
+      firstName: '',
+      lastName: '',
+      vcard: '',
+      userId: 0n,
+      caption: params.text || '',
+      entities: apiEntitiesToTl(params.entities),
+      extras,
+    });
+
+    const wire = sealEnvelope(key.aeadKey, key.keyId, CONTEXT_MESSAGE, wireChat, this.currentUserId, descBytes, true, canPack);
+    const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
+      ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
+      : undefined;
+
+    if (!params.scheduledAt && !this.telegramConnected) {
+      const id = this.auto.getIdentity(this.currentUserId);
+      const rawEnv = unwrapBytes(wire);
+      if (id && rawEnv) {
+        const objectId = await this.relay.uploadAttachment(cipherBytes);
+        await this.relay.sendItem(key, {
+          type: RELAY_TYPE_MESSAGE,
+          flags: RELAY_FLAG_RELAY_ONLY | RELAY_FLAG_OBJECT,
+          userId: this.currentUserId,
+          deviceId: id.bundle.deviceId,
+          date: BigInt(Math.floor(Date.now() / 1000)),
+          topicId: threadId,
+          replyTo: 0,
+          objectId,
+          objectSize: BigInt(cipherBytes.length),
+          envelope: rawEnv,
+        });
+        return { handled: true as const, response: undefined };
+      }
+    }
+
+    const cipherBlob = new Blob([cipherBytes.slice().buffer], { type: 'application/octet-stream' });
+    const encryptedAttachment: ApiAttachment = {
+      blobUrl: URL.createObjectURL(cipherBlob),
+      filename: 'spidergram',
+      mimeType: 'application/octet-stream',
+      size: cipherBytes.length,
+      shouldSendAsFile: true,
+      uniqueId: `spdr_m_${Date.now()}_${Math.floor(Math.random() * 1e6)}`,
+    };
+
+    const nextParams = {
+      ...params,
+      ...clearFields,
+      text: wire,
+      entities: wireEntities,
+      attachment: encryptedAttachment,
+      replyInfo: nextReplyInfo,
+      noWebPage: true,
+      effectId: undefined,
+    };
+
+    return {
+      handled: false as const,
+      args: [nextParams, ...rest] as MethodArgs<'sendMessage'>,
+    };
+  }
+
+  private async encryptAndSendSticker(
+    params: MethodArgs<'sendMessage'>[0],
+    rest: unknown[],
+    key: SpiderChatKey,
+    _dialogId: bigint,
+    wireChat: bigint,
+    threadId: bigint,
+    extras: SpiderExtras,
+    canPack: boolean,
+    nextReplyInfo: MethodArgs<'sendMessage'>[0]['replyInfo'],
+  ) {
+    const sticker: ApiSticker = params.sticker!;
+    const rawSticker = await this.fetchRawMediaBytes(`sticker${sticker.id}`);
+    if (!rawSticker || rawSticker.length === 0) {
+      throw new Error('Spidergram: не удалось загрузить стикер для шифрования');
+    }
+
+    const mime = sticker.isLottie
+      ? 'application/x-tgsticker'
+      : (sticker.isVideo ? 'video/webm' : 'image/webp');
+    const ext = sticker.isLottie ? 'tgs' : (sticker.isVideo ? 'webm' : 'webp');
+
+    let payloadBytes = rawSticker;
+    let stickerIdBig = 0n;
+    try {
+      stickerIdBig = BigInt(sticker.id);
+    } catch {
+      stickerIdBig = 0n;
+    }
+
+    let contentForHash = rawSticker;
+    let effectHash: Uint8Array | undefined;
+    let effectSize = 0;
+
+    if (sticker.isLottie) {
+      try {
+        contentForHash = unpackTgsIfGzip(rawSticker);
+        let packedEffect: Uint8Array | undefined;
+        if (sticker.hasEffect) {
+          const rawEffect = await this.fetchRawMediaBytes(`sticker${sticker.id}?size=f`).catch(() => undefined);
+          if (rawEffect && rawEffect.length > 0) {
+            const effectRawJson = unpackTgsIfGzip(rawEffect);
+            packedEffect = packEffectGzip(effectRawJson);
+            effectHash = stickerContentHash(effectRawJson);
+            effectSize = packedEffect.length;
+          }
+        }
+        payloadBytes = packSpiderStickerContainer(contentForHash, packedEffect);
+      } catch {
+        payloadBytes = rawSticker;
+      }
+    }
+
+    extras.sticker = {
+      hash: stickerContentHash(contentForHash),
+      effect: effectHash,
+      effectSize,
+      dc: 0,
+      id: stickerIdBig,
+    };
+
+    const w = sticker.width || 512;
+    const h = sticker.height || 512;
+    const attrs: TlDocumentAttribute[] = [
+      { type: 'filename', fileName: `sticker.${ext}` },
+      { type: 'imageSize', w, h },
+      { type: 'sticker', alt: sticker.emoji || '', stickerset: { type: 'empty' } },
+    ];
+
+    return this.sealAndSendMediaBytes(
+      params, rest, key, wireChat, threadId, canPack, nextReplyInfo,
+      payloadBytes, mime, attrs, w, h, extras,
+      { sticker: undefined },
+    );
+  }
+
+  private async encryptAndSendGif(
+    params: MethodArgs<'sendMessage'>[0],
+    rest: unknown[],
+    key: SpiderChatKey,
+    _dialogId: bigint,
+    wireChat: bigint,
+    threadId: bigint,
+    extras: SpiderExtras,
+    canPack: boolean,
+    nextReplyInfo: MethodArgs<'sendMessage'>[0]['replyInfo'],
+  ) {
+    const gif: ApiVideo = params.gif!;
+    const rawGif = await this.fetchRawMediaBytes(`document${gif.id}`);
+    if (!rawGif || rawGif.length === 0) {
+      throw new Error('Spidergram: не удалось загрузить GIF для шифрования');
+    }
+    const mime = gif.mimeType || 'video/mp4';
+    const w = gif.width || 320;
+    const h = gif.height || 240;
+    const attrs: TlDocumentAttribute[] = [
+      { type: 'filename', fileName: gif.fileName || 'animation.mp4' },
+      { type: 'animated' },
+      { type: 'video', duration: gif.duration || 0, w, h, roundMessage: false, supportsStreaming: false, nosound: true },
+    ];
+    return this.sealAndSendMediaBytes(
+      params, rest, key, wireChat, threadId, canPack, nextReplyInfo,
+      rawGif, mime, attrs, w, h, extras,
+      { gif: undefined },
+    );
+  }
+
+  private async encryptAndSendAudio(
+    params: MethodArgs<'sendMessage'>[0],
+    rest: unknown[],
+    key: SpiderChatKey,
+    _dialogId: bigint,
+    wireChat: bigint,
+    threadId: bigint,
+    extras: SpiderExtras,
+    canPack: boolean,
+    nextReplyInfo: MethodArgs<'sendMessage'>[0]['replyInfo'],
+  ) {
+    const audio: ApiAudio = params.audio!;
+    const rawAudio = await this.fetchRawMediaBytes(`document${audio.id}`);
+    if (!rawAudio || rawAudio.length === 0) {
+      throw new Error('Spidergram: не удалось загрузить аудио для шифрования');
+    }
+    const mime = audio.mimeType || 'audio/mpeg';
+    const attrs: TlDocumentAttribute[] = [
+      { type: 'filename', fileName: audio.fileName || 'audio.mp3' },
+      { type: 'audio', voice: false, duration: audio.duration || 0, title: audio.title, performer: audio.performer },
+    ];
+    return this.sealAndSendMediaBytes(
+      params, rest, key, wireChat, threadId, canPack, nextReplyInfo,
+      rawAudio, mime, attrs, 0, 0, extras,
+      { audio: undefined },
+    );
   }
 
   private async encryptAndSendAttachment(
@@ -2093,10 +2542,21 @@ class SpidergramDesktopRuntime {
 
     const meta = this.findMediaMeta(params.url);
     if (!meta) return { handled: false as const, args };
+    const isStickerEffectRequest = params.url.includes('?size=f') && Boolean(meta.stickerHasEffect);
 
     // Return cached decrypted blob if already decrypted
     const cached = this.decryptedMediaCache.get(meta.mediaUrl);
     if (cached) {
+      if (isStickerEffectRequest) {
+        const containerBytes = new Uint8Array(await cached.blob.arrayBuffer());
+        const effectBytes = extractSpiderStickerEffect(containerBytes);
+        if (!effectBytes) return { handled: true as const, response: undefined };
+        const effectBlob = new Blob([effectBytes.slice().buffer], { type: 'application/x-tgsticker' });
+        return {
+          handled: true as const,
+          response: await this.formatDecryptedMediaResponse(effectBlob, 'application/x-tgsticker', params.mediaFormat),
+        };
+      }
       return {
         handled: true as const,
         response: await this.formatDecryptedMediaResponse(cached.blob, cached.mimeType, params.mediaFormat),
@@ -2144,6 +2604,15 @@ class SpidergramDesktopRuntime {
 
     const blob = new Blob([plainBytes.slice().buffer], { type: meta.mime });
     this.decryptedMediaCache.set(meta.mediaUrl, { blob, mimeType: meta.mime });
+    if (isStickerEffectRequest) {
+      const effectBytes = extractSpiderStickerEffect(plainBytes);
+      if (!effectBytes) return { handled: true as const, response: undefined };
+      const effectBlob = new Blob([effectBytes.slice().buffer], { type: 'application/x-tgsticker' });
+      return {
+        handled: true as const,
+        response: await this.formatDecryptedMediaResponse(effectBlob, 'application/x-tgsticker', params.mediaFormat),
+      };
+    }
     return {
       handled: true as const,
       response: await this.formatDecryptedMediaResponse(blob, meta.mime, params.mediaFormat),
@@ -2153,11 +2622,18 @@ class SpidergramDesktopRuntime {
   private findMediaMeta(url: string): SpiderEncryptedMediaMeta | undefined {
     const direct = this.mediaMeta.get(url);
     if (direct) return direct;
-    // Strip size suffix (e.g. "photo<id>?size=y" -> "photo<id>")
+    // Strip size suffix (e.g. "photo<id>?size=y" -> "photo<id>", "sticker<id>?size=f" -> "sticker<id>")
     const q = url.indexOf('?');
-    if (q > 0) {
-      const base = this.mediaMeta.get(url.slice(0, q));
-      if (base) return base;
+    const baseUrl = q > 0 ? url.slice(0, q) : url;
+    const base = this.mediaMeta.get(baseUrl);
+    if (base) return base;
+    // Web A StickerView uses `document<id>` for inline/preview while Sticker.tsx uses `sticker<id>?size=f` for effect.
+    if (baseUrl.startsWith('document')) {
+      const asSticker = this.mediaMeta.get(`sticker${baseUrl.slice(8)}`);
+      if (asSticker) return asSticker;
+    } else if (baseUrl.startsWith('sticker')) {
+      const asDoc = this.mediaMeta.get(`document${baseUrl.slice(7)}`);
+      if (asDoc) return asDoc;
     }
     for (const [k, v] of this.mediaMeta.entries()) {
       if (url.includes(k)) return v;
@@ -2190,6 +2666,14 @@ class SpidergramDesktopRuntime {
       for (const c of obj.chats) {
         this.processChatObject(c as ApiChat);
       }
+    }
+    if (Array.isArray(obj.users)) {
+      for (const u of obj.users) {
+        this.processUserObject(u as ApiUser);
+      }
+    }
+    if (fnName === 'fetchFullUser' && obj.user && (obj.fullInfo as { profilePhoto?: ApiPhoto } | undefined)?.profilePhoto) {
+      this.avatars.noteUserFullPhoto((obj.user as ApiUser).id, (obj.fullInfo as { profilePhoto?: ApiPhoto }).profilePhoto);
     }
     if (obj.lastMessageByChatId && typeof obj.lastMessageByChatId === 'object') {
       for (const m of Object.values(obj.lastMessageByChatId as Record<string, unknown>)) {
@@ -2229,12 +2713,28 @@ class SpidergramDesktopRuntime {
       case 'updateConnectionState':
         this.telegramConnected = update.connectionState === 'connectionStateReady';
         this.relay.setContext({ telegramConnected: this.telegramConnected });
+        if (this.telegramConnected && this.currentUserId !== 0n && this.circle.isEnabled()) {
+          void this.circle.ensureJoined(this.currentUserId).then(() => {
+            this.circle.startPolling(this.currentUserId, Boolean(this.openWebChatId));
+          });
+        }
         this.notifyUi();
         break;
       case 'updateAuthorizationState':
         if (update.authorizationState === 'authorizationStateWaitPhoneNumber') {
           this.relay.stop();
           this.circle.stopPolling();
+          this.avatars.clear();
+        }
+        break;
+      case 'updateUser':
+        if (update.user) {
+          this.processUserObject(update.user as ApiUser);
+        }
+        break;
+      case 'updateUserFullInfo':
+        if (update.id && update.fullInfo?.profilePhoto) {
+          this.avatars.noteUserFullPhoto(update.id, update.fullInfo.profilePhoto);
         }
         break;
       case 'newMessage':
@@ -2242,7 +2742,11 @@ class SpidergramDesktopRuntime {
       case 'updateMessageSendSucceeded':
       case 'updateScheduledMessageSendSucceeded':
         if (update.message) {
-          this.decryptApiMessageInPlace(update.message as ApiMessage);
+          const m = update.message as ApiMessage;
+          this.decryptApiMessageInPlace(m);
+          if (update['@type'] === 'updateMessageSendSucceeded') {
+            this.flushPendingOutgoingNotes(m);
+          }
         }
         break;
       case 'updateMessage':
@@ -2278,10 +2782,281 @@ class SpidergramDesktopRuntime {
       const dialogId = safeToSpiderDialogId(chat.id);
       if (dialogId !== 0n) {
         this.dialogToWebChat.set(`${this.currentUserId}:${dialogId}`, chat.id);
+        if (dialogId > 0n) {
+          this.circle.meetUser(dialogId);
+        }
       }
       if (dialogId > 0n && this.noCopy.isProtected(this.currentUserId, dialogId)) {
         chat.isProtected = true;
       }
+    }
+  }
+
+  private processUserObject(user: Partial<ApiUser> | undefined): void {
+    if (!user?.id) return;
+    if (user.isPremium) {
+      this.premiumUsers.add(user.id);
+      return;
+    }
+    let uid = 0n;
+    try {
+      uid = BigInt(user.id);
+    } catch {
+      return;
+    }
+    if (uid <= 0n) return;
+    this.circle.meetUser(uid);
+    const look = this.circle.getLook(uid);
+    if (look && this.circle.isEnabled()) {
+      this.applyLookFields(user, look);
+    }
+  }
+
+  private applyLookFields(target: Partial<ApiUser>, look: SpiderLookData): void {
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (look.status !== 0n && (look.until === 0 || look.until > nowSec)) {
+      target.emojiStatus = {
+        type: 'regular',
+        documentId: look.status.toString(),
+        until: look.until || undefined,
+      };
+    }
+    if (look.nameColor >= 0) {
+      target.color = {
+        type: 'regular',
+        color: look.nameColor,
+        backgroundEmojiId: look.nameIcon !== 0n ? look.nameIcon.toString() : undefined,
+      };
+    }
+    if (look.profileColor >= 0) {
+      target.profileColor = {
+        type: 'regular',
+        color: look.profileColor,
+        backgroundEmojiId: look.profileIcon !== 0n ? look.profileIcon.toString() : undefined,
+      };
+    }
+  }
+
+  private applyLookToUser(uid: bigint, look: SpiderLookData | undefined): void {
+    const idStr = uid.toString();
+    if (!look || this.premiumUsers.has(idStr) || !this.emitUpdate) return;
+    const patch: Partial<ApiUser> = {};
+    this.applyLookFields(patch, look);
+    if (Object.keys(patch).length > 0) {
+      this.emitUpdate({
+        '@type': 'updateUser',
+        id: idStr,
+        user: patch,
+      });
+    }
+  }
+
+  private buildMessageAbout(msg: ApiMessage, chatOverride?: ApiChat): MessageAbout | undefined {
+    if (this.currentUserId === 0n || !msg.chatId || msg.id <= 0 || msg.date <= 0) return undefined;
+    const dialogId = safeToSpiderDialogId(msg.chatId);
+    if (dialogId === 0n || dialogId === this.currentUserId) return undefined;
+    const chat = chatOverride ?? (this.knownPeers.get(msg.chatId) as ApiChat | undefined);
+    let chatKind: 'private' | 'group' | 'supergroup' | 'channel';
+    if (dialogId > 0n) {
+      chatKind = 'private';
+    } else if (chat?.type === 'chatTypeChannel') {
+      chatKind = 'channel';
+    } else if (chat?.type === 'chatTypeBasicGroup' || !isWebChannelChatId(msg.chatId)) {
+      chatKind = 'group';
+    } else {
+      chatKind = 'supergroup';
+    }
+    const senderUid = resolveSenderUid(msg, this.currentUserId, dialogId);
+    const fwdChannelId = msg.forwardInfo?.isChannelPost && msg.forwardInfo.fromId
+      ? safeToSpiderDialogId(msg.forwardInfo.fromId)
+      : 0n;
+    return computeMessageAbout({
+      ownerUid: this.currentUserId,
+      dialogId,
+      msgId: msg.id,
+      date: msg.date,
+      editDate: msg.editDate,
+      isOutgoing: Boolean(msg.isOutgoing),
+      senderUid,
+      chatKind,
+      text: msg.content.text?.text,
+      photoId: msg.content.photo?.id,
+      documentId: msg.content.document?.id || msg.content.video?.id || msg.content.audio?.id || msg.content.voice?.id,
+      hasOtherMedia: Boolean(msg.content.contact || msg.content.location || msg.content.pollId || msg.content.sticker),
+      fwdChannelId: fwdChannelId < 0n ? -fwdChannelId : 0n,
+      fwdMsgId: msg.forwardInfo?.channelPostId,
+      fwdDate: msg.forwardInfo?.date,
+    });
+  }
+
+  private applyNotesToMessage(msg: ApiMessage, chatOverride?: ApiChat): boolean {
+    const about = this.buildMessageAbout(msg, chatOverride);
+    if (!about) return false;
+    const msgKey = `${msg.chatId}:${msg.id}`;
+    this.plainMessages.set(msgKey, msg);
+    if (this.plainMessages.size > 4000) {
+      const oldest = this.plainMessages.keys().next().value;
+      if (oldest !== undefined) this.plainMessages.delete(oldest);
+    }
+    for (const k of [about.tagHex, about.nameHex]) {
+      let set = this.noteKeyToMsgKeys.get(k);
+      if (!set) {
+        set = new Set();
+        this.noteKeyToMsgKeys.set(k, set);
+      }
+      set.add(msgKey);
+    }
+
+    const notes = this.circle.getNotesForMessage(about);
+    if (notes.length === 0) return false;
+
+    let changed = false;
+    const reactionNotes: Array<{ author: bigint; list: RelayReaction[] }> = [];
+
+    for (const n of notes) {
+      if (n.kind === NOTE_KIND_REACTION) {
+        const list = unpackRelayReactions(n.data);
+        if (list) reactionNotes.push({ author: n.author, list });
+      } else if (n.kind === NOTE_KIND_EMOJI && msg.content.text) {
+        const res = unpackEmojiNote(msg.content.text.text, n.data, n.date, msg.editDate || 0);
+        if (res && res.emojis.length > 0) {
+          const nonCustom = (msg.content.text.entities || []).filter((e) => e.type !== ApiMessageEntityTypes.CustomEmoji);
+          const customEntities: ApiMessageEntity[] = res.emojis.map((e) => ({
+            type: ApiMessageEntityTypes.CustomEmoji,
+            offset: e.offset,
+            length: e.length,
+            documentId: e.documentId,
+          }));
+          msg.content.text = {
+            ...msg.content.text,
+            entities: [...nonCustom, ...customEntities],
+          };
+          changed = true;
+        }
+      } else if (n.kind === NOTE_KIND_EFFECT && !msg.effectId) {
+        const eff = unpackEffectNote(n.data);
+        if (eff && eff !== 0n) {
+          msg.effectId = eff.toString();
+          changed = true;
+        }
+      } else if (n.kind === NOTE_KIND_WALLPAPER && about.partner !== 0n) {
+        const mode = unpackWallpaperNote(n.data);
+        if (mode === WALLPAPER_FOR_BOTH) {
+          this.circle.setChatWallpaper(msg.chatId, 'spidergram-mutual');
+        } else if (mode === WALLPAPER_TAKEN_OFF) {
+          this.circle.setChatWallpaper(msg.chatId, undefined);
+        }
+      }
+    }
+
+    if (reactionNotes.length > 0) {
+      const existing = msg.reactions?.results ? [...msg.reactions.results] : [];
+      let order = existing.reduce((acc, r) => Math.max(acc, r.chosenOrder ?? 0), 0);
+      for (const rn of reactionNotes) {
+        const isMine = rn.author === this.currentUserId;
+        for (const item of rn.list.slice(0, 3)) {
+          const apiRx: ApiReaction = item.emoji !== undefined
+            ? { type: 'emoji', emoticon: item.emoji }
+            : { type: 'custom', documentId: item.document.toString() };
+          const found = existing.find((r) => (
+            r.reaction.type === apiRx.type
+            && (apiRx.type === 'custom'
+              ? (r.reaction as { documentId?: string }).documentId === apiRx.documentId
+              : (r.reaction as { emoticon?: string }).emoticon === apiRx.emoticon)
+          ));
+          if (found) {
+            if (isMine && found.chosenOrder === undefined) {
+              found.chosenOrder = ++order;
+              found.count += 1;
+              changed = true;
+            }
+          } else {
+            existing.push({
+              reaction: apiRx,
+              count: 1,
+              chosenOrder: isMine ? ++order : undefined,
+            });
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        msg.reactions = {
+          ...(msg.reactions || {}),
+          results: existing,
+        };
+      }
+    }
+
+    return changed;
+  }
+
+  private refreshMessagesForNoteKeys(keys: readonly string[]): void {
+    const visited = new Set<string>();
+    for (const key of keys) {
+      const msgKeys = this.noteKeyToMsgKeys.get(key);
+      if (!msgKeys) continue;
+      for (const mk of msgKeys) {
+        if (visited.has(mk)) continue;
+        visited.add(mk);
+        const msg = this.plainMessages.get(mk);
+        if (!msg) continue;
+        if (this.applyNotesToMessage(msg) && this.emitUpdate) {
+          this.emitUpdate({
+            '@type': 'updateMessage',
+            chatId: msg.chatId,
+            id: msg.id,
+            message: {
+              content: msg.content,
+              effectId: msg.effectId,
+            },
+          });
+          if (msg.reactions) {
+            this.emitUpdate({
+              '@type': 'updateMessageReactions',
+              chatId: msg.chatId,
+              id: msg.id,
+              reactions: msg.reactions,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  private flushPendingOutgoingNotes(msg: ApiMessage): void {
+    if (this.currentUserId === 0n || !msg.content.text?.text) return;
+    const pendingKey = `${msg.chatId}:${msg.content.text.text}`;
+    const pending = this.pendingOutgoingNotes.get(pendingKey);
+    if (!pending) return;
+    this.pendingOutgoingNotes.delete(pendingKey);
+
+    const about = this.buildMessageAbout(msg);
+    if (!about) return;
+
+    if (pending.emojis && pending.emojis.length > 0) {
+      const data = packEmojiNote(pending.text, pending.emojis);
+      void this.circle.sendNoteForMessage(this.currentUserId, about, NOTE_KIND_EMOJI, data).then(() => {
+        this.applyNotesToMessage(msg);
+        this.emitUpdate?.({
+          '@type': 'updateMessage',
+          chatId: msg.chatId,
+          id: msg.id,
+          message: { content: msg.content },
+        });
+      });
+    }
+    if (pending.effectId) {
+      const data = packEffectNote(pending.effectId);
+      void this.circle.sendNoteForMessage(this.currentUserId, about, NOTE_KIND_EFFECT, data).then(() => {
+        this.applyNotesToMessage(msg);
+        this.emitUpdate?.({
+          '@type': 'updateMessage',
+          chatId: msg.chatId,
+          id: msg.id,
+          message: { effectId: msg.effectId },
+        });
+      });
     }
   }
 
@@ -2353,6 +3128,10 @@ class SpidergramDesktopRuntime {
     }
 
     if (!rawText || !looksEncrypted(rawText) || this.currentUserId === 0n || dialogId === 0n) {
+      // Unencrypted message: apply any SpiderNotes (premium reactions, animated emoji, effects, mutual wallpapers)
+      if (!relayInfo && this.currentUserId !== 0n && dialogId !== 0n && this.circle.isEnabled()) {
+        this.applyNotesToMessage(msg);
+      }
       return false;
     }
 
