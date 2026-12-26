@@ -9,6 +9,9 @@ use uuid::Uuid;
 mod deeplink;
 use deeplink::Deeplink;
 
+mod dpapi;
+mod protection;
+mod relay;
 mod tray;
 mod window;
 use crate::window::{WINDOW_STATES, WindowState};
@@ -69,12 +72,12 @@ pub static LAST_URL: LazyLock<std::sync::Mutex<String>> =
 
 pub const DEFAULT_WINDOW_TITLE: &str = match std::option_env!("APP_TITLE") {
   Some(title) => title,
-  None => "Telegram Air",
+  None => "Spidergram",
 };
 
 pub const BASE_URL: &str = match std::option_env!("BASE_URL") {
   Some(url) => url,
-  None => "http://localhost:1234",
+  None => "index.html",
 };
 
 pub const WITH_UPDATER: &str = match std::option_env!("WITH_UPDATER") {
@@ -203,7 +206,15 @@ pub fn run() {
     open_new_window_cmd,
     save_current_url,
     set_menu_translations,
-    deeplink::take_pending_deep_links
+    deeplink::take_pending_deep_links,
+    dpapi::spider_store_load,
+    dpapi::spider_store_save,
+    dpapi::spider_store_remove,
+    relay::spider_relay_post,
+    relay::spider_relay_put_bytes,
+    relay::spider_relay_get_bytes,
+    relay::spider_check_update,
+    protection::spider_set_screen_protection
   ]);
 
   app
@@ -335,13 +346,12 @@ pub(crate) fn open_new_window(
     return open_new_window_on_main_thread(app, url);
   };
 
-  let base_url = Url::parse(BASE_URL).map_err(|err| format!("Invalid base URL: {err}"))?;
-  let url = resolve_app_url(&url, &base_url).ok_or_else(|| format!("Disallowed app URL: {url}"))?;
+  let (webview_url, allowed_base) = resolve_webview_url(&url)?;
   let window_label = Uuid::new_v4().to_string();
   let new_window_builder = tauri::WebviewWindowBuilder::new(
     &app,
     window_label.clone(),
-    tauri::WebviewUrl::App(url.to_string().into()),
+    webview_url,
   )
   .additional_browser_args("--autoplay-policy=no-user-gesture-required")
   .fullscreen(false)
@@ -354,7 +364,7 @@ pub(crate) fn open_new_window(
     "window.tauri = {{ version: '{}' }};",
     env!("CARGO_PKG_VERSION")
   ))
-  .on_navigation(move |url| is_allowed_app_url(url, &base_url))
+  .on_navigation(move |nav_url| is_allowed_app_url(nav_url, allowed_base.as_ref()))
   .on_download(|window, event| {
     match event {
       #[allow(unused_variables)]
@@ -441,15 +451,62 @@ fn open_new_window_on_main_thread(
   receiver.recv().map_err(|err| err.to_string())?
 }
 
-fn resolve_app_url(url: &str, base_url: &Url) -> Option<Url> {
-  let url = base_url.join(url).ok()?;
+fn resolve_webview_url(raw: &str) -> Result<(tauri::WebviewUrl, Option<Url>), String> {
+  if let Ok(base_url) = Url::parse(BASE_URL) {
+    let target = base_url
+      .join(raw)
+      .ok()
+      .filter(|u| is_allowed_app_url(u, Some(&base_url)))
+      .ok_or_else(|| format!("Disallowed app URL: {raw}"))?;
+    return Ok((tauri::WebviewUrl::App(target.to_string().into()), Some(base_url)));
+  }
 
-  is_allowed_app_url(&url, base_url).then_some(url)
+  // Local bundled frontendDist ("../dist") served on http(s)://tauri.localhost/
+  if raw.is_empty() || raw == "index.html" || raw.starts_with("index.html") || raw.starts_with('?') || raw.starts_with('#') {
+    let path = if raw.is_empty() {
+      "index.html".to_string()
+    } else if raw.starts_with('?') || raw.starts_with('#') {
+      format!("index.html{raw}")
+    } else {
+      raw.to_string()
+    };
+    return Ok((tauri::WebviewUrl::App(path.into()), None));
+  }
+
+  if let Ok(parsed) = Url::parse(raw) {
+    if is_allowed_local_url(&parsed) {
+      let mut rel = parsed.path().trim_start_matches('/').to_string();
+      if rel.is_empty() {
+        rel = "index.html".to_string();
+      }
+      if let Some(q) = parsed.query() {
+        rel.push('?');
+        rel.push_str(q);
+      }
+      if let Some(f) = parsed.fragment() {
+        rel.push('#');
+        rel.push_str(f);
+      }
+      return Ok((tauri::WebviewUrl::App(rel.into()), None));
+    }
+  }
+
+  Ok((tauri::WebviewUrl::App("index.html".into()), None))
 }
 
-fn is_allowed_app_url(url: &Url, base_url: &Url) -> bool {
-  // Exact path, not prefix: other pages under the base path (e.g. `get/`) must not get IPC
+fn is_allowed_local_url(url: &Url) -> bool {
+  if url.scheme() == "tauri" {
+    return true;
+  }
   matches!(url.scheme(), "http" | "https")
-    && url.origin() == base_url.origin()
-    && url.path().trim_end_matches('/') == base_url.path().trim_end_matches('/')
+    && matches!(url.host_str(), Some("tauri.localhost") | Some("localhost") | Some("127.0.0.1"))
+}
+
+fn is_allowed_app_url(url: &Url, base_url: Option<&Url>) -> bool {
+  if let Some(base) = base_url {
+    return matches!(url.scheme(), "http" | "https")
+      && url.origin() == base.origin()
+      && url.path().trim_end_matches('/') == base.path().trim_end_matches('/');
+  }
+  is_allowed_local_url(url)
 }

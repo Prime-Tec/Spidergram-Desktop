@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "description": "Permissions available to Telegram app content",
+  "description": "Permissions available to Spidergram Desktop content",
   "local": true,
   "webviews": ["*"],
   "permissions": [
@@ -11,6 +11,14 @@
     "allow-save-current-url",
     "allow-set-menu-translations",
     "allow-take-pending-deep-links",
+    "allow-spider-store-load",
+    "allow-spider-store-save",
+    "allow-spider-store-remove",
+    "allow-spider-relay-post",
+    "allow-spider-relay-put-bytes",
+    "allow-spider-relay-get-bytes",
+    "allow-spider-check-update",
+    "allow-spider-set-screen-protection",
     "core:event:default",
     "core:window:allow-is-fullscreen",
     "core:window:allow-start-dragging",

@@ -8,6 +8,14 @@ fn main() {
       "save_current_url",
       "set_menu_translations",
       "take_pending_deep_links",
+      "spider_store_load",
+      "spider_store_save",
+      "spider_store_remove",
+      "spider_relay_post",
+      "spider_relay_put_bytes",
+      "spider_relay_get_bytes",
+      "spider_check_update",
+      "spider_set_screen_protection",
     ]),
   ))
   .expect("Failed to build Tauri application")

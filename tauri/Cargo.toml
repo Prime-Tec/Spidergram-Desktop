@@ -1,12 +1,11 @@
- [package]
-name = "telegram_air"
-version = "2.13.1"
-description = "Telegram Air"
-authors = ["Alexander Zinchuk"]
-license = "GPLv3"
-repository = "https://github.com/Ajaxy/telegram-tt"
-edition = "2024"
-rust-version = "1.97"
+[package]
+name = "spidergram_desktop"
+version = "0.1.0"
+description = "Spidergram Desktop"
+authors = ["Prime-Tec"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Prime-Tec/Spidergram-Desktop"
+edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -32,6 +31,16 @@ image      = "0.25.10"
 imageproc  = "0.27.0"
 ab_glyph   = "0.2.33"
 tauri-plugin-os = "2.4.0"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2"] }
+base64 = "0.22"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+  "Win32_System_Memory",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 [target."cfg(any(target_os = \"macos\", windows, target_os = \"linux\"))".dependencies]
 tauri-plugin-single-instance = { version = "2.5.5", features = ["deep-link"] }
