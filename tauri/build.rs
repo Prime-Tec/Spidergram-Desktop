@@ -14,7 +14,9 @@ fn main() {
       "spider_relay_post",
       "spider_relay_put_bytes",
       "spider_relay_get_bytes",
+      "spider_updater_info",
       "spider_check_update",
+      "spider_install_update",
       "spider_set_screen_protection",
     ]),
   ))

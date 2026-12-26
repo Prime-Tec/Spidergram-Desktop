@@ -36,6 +36,7 @@ import type {
 } from '../../types';
 import { ApiMediaFormat, MAIN_THREAD_ID, MESSAGE_DELETED } from '../../../api/types';
 import { LoadMoreDirection } from '../../../types';
+import { spidergramRuntime } from '../../../spidergram/runtime/spidergramRuntime';
 
 import {
   GIF_MIME_TYPE,
@@ -1821,6 +1822,9 @@ addActionHandler('markMessagesRead', async (global, actions, payload): Promise<v
 
 addActionHandler('loadWebPagePreview', async (global, actions, payload): Promise<void> => {
   const { chatId, threadId, text } = payload;
+  if (spidergramRuntime.shouldBlockPlaintext(chatId, threadId)) {
+    return;
+  }
   const tokenKey = `${chatId}_${threadId}`;
   const token = Symbol('webPagePreview');
   webPagePreviewTokens.set(tokenKey, token);

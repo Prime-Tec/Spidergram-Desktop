@@ -8,8 +8,6 @@ use url::Url;
 
 const RELAY_HOST: &str = "functions.yandexcloud.net";
 const RELAY_PATH: &str = "/d4e91natrhc78fg4tu0p";
-const GITHUB_RELEASES_URL: &str =
-  "https://api.github.com/repos/Prime-Tec/Spidergram-Desktop/releases/latest";
 
 static DIRECT_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
   reqwest::Client::builder()
@@ -102,17 +100,4 @@ pub async fn spider_relay_get_bytes(url: String) -> Result<String, String> {
   }
   let bytes = resp.bytes().await.map_err(|e| format!("read bytes: {e}"))?;
   Ok(BASE64.encode(&bytes))
-}
-
-#[tauri::command]
-pub async fn spider_check_update() -> Result<RelayHttpResult, String> {
-  let resp = PROXY_CLIENT
-    .get(GITHUB_RELEASES_URL)
-    .header("Accept", "application/vnd.github+json")
-    .send()
-    .await
-    .map_err(|e| format!("github update check failed: {e}"))?;
-  let status = resp.status().as_u16();
-  let body = resp.text().await.map_err(|e| format!("read body: {e}"))?;
-  Ok(RelayHttpResult { status, body })
 }

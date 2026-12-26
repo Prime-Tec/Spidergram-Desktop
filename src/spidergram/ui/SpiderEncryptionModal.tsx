@@ -1,9 +1,12 @@
 import { memo, useEffect, useState } from '../../lib/teact/teact';
 
 import type { ApiPeer } from '../../api/types';
-import type { GithubReleaseInfo } from '../desktop/bridge';
 import { DEVICE_STATE_PENDING, DEVICE_STATE_REJECTED, DEVICE_STATE_TRUSTED } from '../engine/auto';
-import { type SpiderChatUiState, spidergramRuntime } from '../runtime/spidergramRuntime';
+import {
+  type SpiderChatUiState,
+  spidergramRuntime,
+  type SpiderUpdateUiState,
+} from '../runtime/spidergramRuntime';
 
 import './spidergram.css';
 
@@ -16,16 +19,17 @@ type OwnProps = {
 
 const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) => {
   const [state, setState] = useState<SpiderChatUiState>(() => spidergramRuntime.getChatUiState(chatId, threadId));
+  const [updateState, setUpdateState] = useState<SpiderUpdateUiState>(() => spidergramRuntime.getUpdateUiState());
   const [importInput, setImportInput] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [showExport, setShowExport] = useState(false);
-  const [updateInfo, setUpdateInfo] = useState<GithubReleaseInfo | undefined>();
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   useEffect(() => {
     setState(spidergramRuntime.getChatUiState(chatId, threadId));
+    setUpdateState(spidergramRuntime.getUpdateUiState());
     return spidergramRuntime.subscribeUi(() => {
       setState(spidergramRuntime.getChatUiState(chatId, threadId));
+      setUpdateState(spidergramRuntime.getUpdateUiState());
     });
   }, [chatId, threadId]);
 
@@ -61,15 +65,34 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
   };
 
   const handleCheckUpdate = async () => {
-    setCheckingUpdate(true);
     setStatusMsg('');
-    try {
-      const rel = await spidergramRuntime.checkUpdates();
-      setUpdateInfo(rel);
-      if (!rel) setStatusMsg('Выпусков на GitHub пока нет или сервер недоступен.');
-    } finally {
-      setCheckingUpdate(false);
+    const res = await spidergramRuntime.checkUpdates(false);
+    if (res.error) {
+      setStatusMsg(res.error);
+    } else if (res.hasUpdate && res.release) {
+      setStatusMsg(`Доступна новая версия ${res.release.tagName}.`);
+    } else {
+      setStatusMsg(`Установлена актуальная версия v${res.currentVersion}.`);
     }
+  };
+
+  const handleInstallUpdate = () => {
+    setStatusMsg('');
+    void spidergramRuntime.installAvailableUpdate();
+  };
+
+  const formatUpdateProgress = () => {
+    const p = updateState.progress;
+    if (!p) return '';
+    if (p.stage === 'checksum') return 'Получение контрольной суммы SHA-256...';
+    if (p.stage === 'downloading') {
+      const dlMb = (p.downloaded / (1024 * 1024)).toFixed(1);
+      const totMb = p.total > 0 ? ` / ${(p.total / (1024 * 1024)).toFixed(1)} МБ` : ' МБ';
+      return `Загрузка: ${p.percent}% (${dlMb}${totMb})`;
+    }
+    if (p.stage === 'verifying') return 'Проверка подписи SHA-256...';
+    if (p.stage === 'installing') return 'Запуск установки...';
+    return 'Перезапуск Spidergram...';
   };
 
   const copyText = (text: string, label: string) => {
@@ -243,17 +266,44 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
           </div>
           <div className="spider-row">
             <span className="spider-hint">
-              {updateInfo ? `Доступен выпуск: ${updateInfo.tagName}` : 'Spidergram Desktop v0.1.0'}
+              {updateState.hasUpdate && updateState.release
+                ? `Доступно обновление: ${updateState.release.tagName} (сейчас v${updateState.currentVersion})`
+                : `Spidergram Desktop v${updateState.currentVersion}`}
             </span>
-            <button
-              type="button"
-              className="spider-btn secondary"
-              disabled={checkingUpdate}
-              onClick={handleCheckUpdate}
-            >
-              {checkingUpdate ? 'Проверка...' : 'Проверить обновления'}
-            </button>
+            <div style="display:flex;gap:0.35rem;">
+              {updateState.hasUpdate && updateState.canSelfUpdate && (
+                <button
+                  type="button"
+                  className="spider-btn"
+                  disabled={updateState.installing}
+                  onClick={handleInstallUpdate}
+                >
+                  {updateState.installing ? 'Обновление...' : 'Обновить'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="spider-btn secondary"
+                disabled={updateState.checking || updateState.installing}
+                onClick={handleCheckUpdate}
+              >
+                {updateState.checking ? 'Проверка...' : 'Проверить'}
+              </button>
+            </div>
           </div>
+          {updateState.installing && updateState.progress && (
+            <div>
+              <div className="spider-hint">{formatUpdateProgress()}</div>
+              <div className="spider-progress-track">
+                <div className="spider-progress-fill" style={`width:${updateState.progress.percent}%`} />
+              </div>
+            </div>
+          )}
+          {updateState.error && (
+            <div className="spider-hint" style="color:#f85149;">
+              {updateState.error}
+            </div>
+          )}
         </div>
 
         {statusMsg && (

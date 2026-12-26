@@ -13,6 +13,7 @@ mod dpapi;
 mod protection;
 mod relay;
 mod tray;
+mod updater;
 mod window;
 use crate::window::{WINDOW_STATES, WindowState};
 
@@ -213,7 +214,9 @@ pub fn run() {
     relay::spider_relay_post,
     relay::spider_relay_put_bytes,
     relay::spider_relay_get_bytes,
-    relay::spider_check_update,
+    updater::spider_updater_info,
+    updater::spider_check_update,
+    updater::spider_install_update,
     protection::spider_set_screen_protection
   ]);
 

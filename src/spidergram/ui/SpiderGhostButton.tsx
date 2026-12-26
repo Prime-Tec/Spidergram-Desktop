@@ -7,7 +7,7 @@ import {
   GHOST_TYPING,
   type GhostUiState,
 } from '../engine/ghost';
-import { spidergramRuntime } from '../runtime/spidergramRuntime';
+import { spidergramRuntime, type SpiderUpdateUiState } from '../runtime/spidergramRuntime';
 
 import './spidergram.css';
 
@@ -17,6 +17,7 @@ const NAME_COLOR_LABELS = ['По умолчанию', 'Красный', 'Ора�
 
 const SpiderGhostButton = () => {
   const [state, setState] = useState<GhostUiState>(() => spidergramRuntime.getGhostUiState());
+  const [updateState, setUpdateState] = useState<SpiderUpdateUiState>(() => spidergramRuntime.getUpdateUiState());
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [tab, setTab] = useState<TabId>('ghost');
   const [playlistName, setPlaylistName] = useState('');
@@ -26,8 +27,10 @@ const SpiderGhostButton = () => {
 
   useEffect(() => {
     setState(spidergramRuntime.getGhostUiState());
+    setUpdateState(spidergramRuntime.getUpdateUiState());
     return spidergramRuntime.subscribeUi(() => {
       setState(spidergramRuntime.getGhostUiState());
+      setUpdateState(spidergramRuntime.getUpdateUiState());
       setTick((t) => t + 1);
     });
   }, []);
@@ -91,6 +94,20 @@ const SpiderGhostButton = () => {
   const themes = spidergramRuntime.themes.listThemes();
   const activeThemeId = spidergramRuntime.themes.getActiveThemeId();
 
+  const formatProgress = () => {
+    const p = updateState.progress;
+    if (!p) return '';
+    if (p.stage === 'checksum') return 'Проверка SHA-256...';
+    if (p.stage === 'downloading') {
+      const dlMb = (p.downloaded / (1024 * 1024)).toFixed(1);
+      const totMb = p.total > 0 ? ` / ${(p.total / (1024 * 1024)).toFixed(1)} МБ` : ' МБ';
+      return `Загрузка: ${p.percent}% (${dlMb}${totMb})`;
+    }
+    if (p.stage === 'verifying') return 'Проверка целостности...';
+    if (p.stage === 'installing') return 'Установка обновления...';
+    return 'Перезапуск Spidergram...';
+  };
+
   return (
     <span className="spider-lock-wrap">
       <button
@@ -106,7 +123,64 @@ const SpiderGhostButton = () => {
           <circle cx="9.5" cy="10" r="1.1" fill={state.enabled ? '#fff' : 'currentColor'} stroke="none" />
           <circle cx="14.5" cy="10" r="1.1" fill={state.enabled ? '#fff' : 'currentColor'} stroke="none" />
         </svg>
+        {updateState.hasUpdate && <span className="spider-update-dot" aria-hidden="true" />}
       </button>
+
+      {updateState.hasUpdate && !updateState.dismissed && updateState.release && (
+        <div className="spider-update-banner" role="status">
+          <div className="spider-row" style="margin-bottom:0.35rem;">
+            <strong>Обновление Spidergram {updateState.release.tagName}</strong>
+            {!updateState.installing && (
+              <button
+                type="button"
+                className="spider-modal-close"
+                style="padding:0 0.35rem;font-size:1.1rem;"
+                onClick={() => spidergramRuntime.dismissUpdateBanner()}
+                aria-label="Скрыть"
+              >
+                ×
+              </button>
+            )}
+          </div>
+          <div className="spider-hint" style="margin-top:0;margin-bottom:0.5rem;">
+            {updateState.installing
+              ? formatProgress()
+              : `Доступна новая версия (у вас v${updateState.currentVersion}). Профиль и ключи сохранятся.`}
+          </div>
+          {updateState.installing && updateState.progress ? (
+            <div className="spider-progress-track">
+              <div className="spider-progress-fill" style={`width:${updateState.progress.percent}%`} />
+            </div>
+          ) : (
+            <div className="spider-row" style="margin-bottom:0;justify-content:flex-end;">
+              {updateState.canSelfUpdate ? (
+                <button
+                  type="button"
+                  className="spider-btn"
+                  onClick={() => void spidergramRuntime.installAvailableUpdate()}
+                >
+                  Обновить и перезапустить
+                </button>
+              ) : (
+                <a
+                  className="spider-btn"
+                  href={updateState.release.htmlUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  style="text-decoration:none;"
+                >
+                  Открыть релиз
+                </a>
+              )}
+            </div>
+          )}
+          {updateState.error && (
+            <div className="spider-hint" style="color:#f85149;">
+              {updateState.error}
+            </div>
+          )}
+        </div>
+      )}
 
       {isModalOpen && (
         <div className="spider-modal-backdrop" onClick={() => setIsModalOpen(false)}>
@@ -370,6 +444,56 @@ const SpiderGhostButton = () => {
                 </div>
               </>
             )}
+
+            <div className="spider-section">
+              <div className="spider-section-title">Обновление Spidergram Desktop</div>
+              <div className="spider-row">
+                <span className="spider-hint">
+                  {updateState.hasUpdate && updateState.release
+                    ? `Доступно: ${updateState.release.tagName} (у вас v${updateState.currentVersion})`
+                    : `Версия v${updateState.currentVersion} (${updateState.isPortable ? 'portable' : 'установленная'})`}
+                </span>
+                <div style="display:flex;gap:0.35rem;">
+                  {updateState.hasUpdate && updateState.canSelfUpdate && (
+                    <button
+                      type="button"
+                      className="spider-btn"
+                      disabled={updateState.installing}
+                      onClick={() => void spidergramRuntime.installAvailableUpdate()}
+                    >
+                      {updateState.installing ? 'Обновление...' : 'Обновить'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="spider-btn secondary"
+                    disabled={updateState.checking || updateState.installing}
+                    onClick={() => {
+                      void spidergramRuntime.checkUpdates(false).then((res) => {
+                        if (res.error) setStatusMsg(res.error);
+                        else if (res.hasUpdate && res.release) setStatusMsg(`Доступна версия ${res.release.tagName}.`);
+                        else setStatusMsg(`Установлена актуальная версия v${res.currentVersion}.`);
+                      });
+                    }}
+                  >
+                    {updateState.checking ? 'Проверка...' : 'Проверить'}
+                  </button>
+                </div>
+              </div>
+              {updateState.installing && updateState.progress && (
+                <div>
+                  <div className="spider-hint">{formatProgress()}</div>
+                  <div className="spider-progress-track">
+                    <div className="spider-progress-fill" style={`width:${updateState.progress.percent}%`} />
+                  </div>
+                </div>
+              )}
+              {updateState.error && (
+                <div className="spider-hint" style="color:#f85149;">
+                  {updateState.error}
+                </div>
+              )}
+            </div>
 
             {statusMsg && (
               <div className="spider-hint" style="margin-top:0.5rem;color:var(--color-primary);">

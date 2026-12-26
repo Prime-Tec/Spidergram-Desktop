@@ -123,7 +123,77 @@ export interface GithubReleaseInfo {
   assets: Array<{ name: string; downloadUrl: string; size: number }>;
 }
 
-export async function checkDesktopUpdate(): Promise<GithubReleaseInfo | undefined> {
+export interface DesktopUpdaterInfo {
+  version: string;
+  isPortable: boolean;
+  canSelfUpdate: boolean;
+}
+
+export type UpdateAssetName = 'Spidergram-Setup.exe' | 'Spidergram-portable.exe';
+
+export interface DesktopUpdateCheckResult {
+  currentVersion: string;
+  isPortable: boolean;
+  canSelfUpdate: boolean;
+  hasUpdate: boolean;
+  release?: GithubReleaseInfo;
+  assetName?: UpdateAssetName;
+  error?: string;
+}
+
+export interface UpdateProgress {
+  stage: 'checksum' | 'downloading' | 'verifying' | 'installing' | 'restarting';
+  downloaded: number;
+  total: number;
+  percent: number;
+}
+
+let cachedUpdaterInfo: DesktopUpdaterInfo | undefined;
+
+export async function getDesktopUpdaterInfo(): Promise<DesktopUpdaterInfo> {
+  if (cachedUpdaterInfo) return cachedUpdaterInfo;
+  if (isTauriRuntime()) {
+    try {
+      cachedUpdaterInfo = await tauriInvoke<DesktopUpdaterInfo>('spider_updater_info');
+      return cachedUpdaterInfo;
+    } catch {
+      // Fall through to default
+    }
+  }
+  return { version: '0.1.0', isPortable: true, canSelfUpdate: false };
+}
+
+function parseSemverParts(raw: string): { nums: [number, number, number]; prerelease: string } | undefined {
+  const clean = raw.trim().replace(/^v/i, '');
+  const [main, ...rest] = clean.split('-');
+  const segs = main.split('.');
+  if (segs.length < 2 || segs.length > 3) return undefined;
+  const major = Number(segs[0]);
+  const minor = Number(segs[1]);
+  const patch = segs.length === 3 ? Number(segs[2]) : 0;
+  if (!Number.isInteger(major) || !Number.isInteger(minor) || !Number.isInteger(patch)
+    || major < 0 || minor < 0 || patch < 0) {
+    return undefined;
+  }
+  return { nums: [major, minor, patch], prerelease: rest.join('-') };
+}
+
+/** Returns > 0 if remote is newer than local, 0 if equal, < 0 if older. */
+export function compareSemver(remoteTag: string, localVersion: string): number {
+  const r = parseSemverParts(remoteTag);
+  const l = parseSemverParts(localVersion);
+  if (!r || !l) return 0;
+  for (let i = 0; i < 3; i++) {
+    if (r.nums[i] !== l.nums[i]) return r.nums[i] - l.nums[i];
+  }
+  if (r.prerelease === l.prerelease) return 0;
+  if (!r.prerelease && l.prerelease) return 1;
+  if (r.prerelease && !l.prerelease) return -1;
+  return r.prerelease.localeCompare(l.prerelease);
+}
+
+export async function checkDesktopUpdate(): Promise<DesktopUpdateCheckResult> {
+  const info = await getDesktopUpdaterInfo();
   try {
     const res = isTauriRuntime()
       ? await tauriInvoke<RelayHttpResult>('spider_check_update')
@@ -133,7 +203,23 @@ export async function checkDesktopUpdate(): Promise<GithubReleaseInfo | undefine
         });
         return { status: r.status, body: await r.text() };
       })();
-    if (res.status !== 200) return undefined;
+    if (res.status === 404) {
+      return {
+        currentVersion: info.version,
+        isPortable: info.isPortable,
+        canSelfUpdate: info.canSelfUpdate,
+        hasUpdate: false,
+      };
+    }
+    if (res.status !== 200) {
+      return {
+        currentVersion: info.version,
+        isPortable: info.isPortable,
+        canSelfUpdate: info.canSelfUpdate,
+        hasUpdate: false,
+        error: `GitHub ответил HTTP ${res.status}`,
+      };
+    }
     const data = JSON.parse(res.body) as {
       tag_name?: string;
       name?: string;
@@ -141,21 +227,79 @@ export async function checkDesktopUpdate(): Promise<GithubReleaseInfo | undefine
       html_url?: string;
       assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
     };
-    if (!data.tag_name) return undefined;
-    return {
+    if (!data.tag_name) {
+      return {
+        currentVersion: info.version,
+        isPortable: info.isPortable,
+        canSelfUpdate: info.canSelfUpdate,
+        hasUpdate: false,
+      };
+    }
+    const assets = (data.assets || [])
+      .filter((a) => a.name && a.browser_download_url)
+      .map((a) => ({
+        name: a.name!,
+        downloadUrl: a.browser_download_url!,
+        size: a.size || 0,
+      }));
+    const release: GithubReleaseInfo = {
       tagName: data.tag_name,
       name: data.name || data.tag_name,
       body: data.body || '',
       htmlUrl: data.html_url || '',
-      assets: (data.assets || [])
-        .filter((a) => a.name && a.browser_download_url)
-        .map((a) => ({
-          name: a.name!,
-          downloadUrl: a.browser_download_url!,
-          size: a.size || 0,
-        })),
+      assets,
     };
-  } catch {
-    return undefined;
+    const hasUpdate = compareSemver(release.tagName, info.version) > 0;
+    const preferred: UpdateAssetName = info.isPortable ? 'Spidergram-portable.exe' : 'Spidergram-Setup.exe';
+    const fallback: UpdateAssetName = info.isPortable ? 'Spidergram-Setup.exe' : 'Spidergram-portable.exe';
+    const hasSums = assets.some((a) => a.name === 'SHA256SUMS.txt');
+    const chosenAsset = hasSums
+      ? (assets.some((a) => a.name === preferred)
+        ? preferred
+        : assets.some((a) => a.name === fallback) ? fallback : undefined)
+      : undefined;
+
+    return {
+      currentVersion: info.version,
+      isPortable: info.isPortable,
+      canSelfUpdate: info.canSelfUpdate && Boolean(chosenAsset),
+      hasUpdate,
+      release,
+      assetName: chosenAsset,
+    };
+  } catch (err) {
+    return {
+      currentVersion: info.version,
+      isPortable: info.isPortable,
+      canSelfUpdate: info.canSelfUpdate,
+      hasUpdate: false,
+      error: err instanceof Error ? err.message : 'Не удалось проверить обновления',
+    };
+  }
+}
+
+export async function installDesktopUpdate(
+  tag: string,
+  assetName: UpdateAssetName,
+  onProgress?: (progress: UpdateProgress) => void,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error('Автоустановка доступна только в настольном приложении Windows.');
+  }
+  let unlisten: (() => void) | undefined;
+  if (onProgress) {
+    try {
+      const { listen } = await import('@tauri-apps/api/event');
+      unlisten = await listen<UpdateProgress>('spider-update-progress', (ev) => {
+        if (ev.payload) onProgress(ev.payload);
+      });
+    } catch {
+      // Progress listener is best-effort
+    }
+  }
+  try {
+    await tauriInvoke<void>('spider_install_update', { tag, assetName });
+  } finally {
+    unlisten?.();
   }
 }

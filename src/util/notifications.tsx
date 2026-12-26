@@ -37,6 +37,7 @@ import {
   selectTopicFromMessage,
 } from '../global/selectors';
 import { callApi } from '../api/gramjs';
+import { spidergramRuntime } from '../spidergram/runtime/spidergramRuntime';
 import { IS_TAURI } from './browser/globalEnvironment';
 import { IS_SERVICE_WORKER_SUPPORTED, IS_TOUCH_ENV } from './browser/windowEnvironment';
 import jsxToHtml from './element/jsxToHtml';
@@ -208,6 +209,9 @@ function checkIfShouldNotify(chat: ApiChat, message: Partial<ApiMessage>) {
   const isPinMessage = message.content?.action?.type === 'pinMessage';
   const shouldSkipPinnedMessageNotification = isPinMessage && !shouldNotifyAboutPinnedMessages;
   const shouldNotifyAboutMessage = message.content?.action?.type !== 'phoneCall';
+  if (spidergramRuntime.isControlNotification(chat.id, message)) {
+    return false;
+  }
   if (shouldSkipPinnedMessageNotification || (isMuted && !shouldIgnoreMute) || !shouldNotifyAboutMessage
     || chat.isNotJoined || !chat.isListed || selectIsChatWithSelf(global, chat.id)) {
     return false;
@@ -259,6 +263,8 @@ function getNotificationContent(chat: ApiChat, message: ApiMessage, reaction?: A
       const emoji = getReactionEmoji(reaction);
       summary = lang('PushReactText', { emoji, summary });
     }
+
+    summary = spidergramRuntime.sanitizeNotificationText(summary);
 
     body = senderName ? `${senderName}: ${summary}` : summary;
   } else {

@@ -827,6 +827,17 @@ export class SpiderAutoEngine {
     return this.listDevices(ownerUid, dialogId).filter((d) => d.state === DEVICE_STATE_PENDING);
   }
 
+  /** True if encryption is enabled/announced in this chat, not opted out, and no key is stored yet. */
+  waitsForKey(ownerUid: bigint, dialogId: bigint): boolean {
+    if (ownerUid === 0n || dialogId === 0n) return false;
+    const k = chatMapKey(ownerUid, dialogId);
+    if (this.optedOut.has(k)) return false;
+    if (this.keyStore.keysForChat(ownerUid, dialogId).length > 0) return false;
+    const st = this.chats.get(k);
+    if (!st) return false;
+    return st.enabled || st.announcedAt > 0n || st.heldKeys.length > 0 || st.members.size > 0;
+  }
+
   /** Helper exposing ownerHasOtherTrusted for UI warnings. */
   hasOwnerOtherTrusted(ownerUid: bigint, dialogId: bigint, dk: string): boolean {
     const trust = this.computeChatTrust(ownerUid, dialogId);
