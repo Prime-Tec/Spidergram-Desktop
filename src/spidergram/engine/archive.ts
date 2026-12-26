@@ -1006,19 +1006,6 @@ export class SpiderArchiveStore {
     return max;
   }
 
-  listRelayOnlyForDialogSync(ownerUid: bigint, dialogId: bigint): SpiderArchiveRecord[] {
-    const m = this.memCache.get(ownerUid.toString());
-    if (!m) return [];
-    const out: SpiderArchiveRecord[] = [];
-    for (const r of m.values()) {
-      if (r.dialogId === dialogId && (r.flags & ARCHIVE_FLAG_RELAY_ONLY) !== 0) {
-        out.push(r);
-      }
-    }
-    out.sort((a, b) => a.date - b.date);
-    return out;
-  }
-
   async getBackfillState(ownerUid: bigint, dialogId: bigint): Promise<BackfillDialogState | undefined> {
     return this.backend.getBackfillState(ownerUid, dialogId);
   }
@@ -1042,18 +1029,6 @@ export class SpiderArchiveStore {
   isDialogBackfillCompleteSync(ownerUid: bigint, dialogId: bigint): boolean {
     if (ownerUid === 0n || dialogId === 0n || this.hasKeyError(ownerUid)) return false;
     return Boolean(this.completedDialogs.get(ownerUid.toString())?.has(dialogId.toString()));
-  }
-
-  async isBackfillComplete(ownerUid: bigint, dialogIds?: readonly bigint[]): Promise<boolean> {
-    if (ownerUid === 0n || this.hasKeyError(ownerUid)) return false;
-    if (dialogIds && dialogIds.length > 0) {
-      for (const did of dialogIds) {
-        const st = await this.backend.getBackfillState(ownerUid, did);
-        if (!st?.done) return false;
-      }
-      return true;
-    }
-    return (await this.backend.getMeta(ownerUid, 'backfill_complete')) === '1';
   }
 
   async setBackfillComplete(ownerUid: bigint, done: boolean): Promise<void> {

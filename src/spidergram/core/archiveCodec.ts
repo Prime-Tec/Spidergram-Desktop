@@ -314,7 +314,3 @@ export function openArchiveRecord(
     return undefined;
   }
 }
-
-export function recordWireHex(record: SpiderArchiveRecord): string {
-  return toHex(record.wireId);
-}

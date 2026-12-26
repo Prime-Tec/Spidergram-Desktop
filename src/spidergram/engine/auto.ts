@@ -191,10 +191,6 @@ export class SpiderAutoEngine {
     this.securityPrefs = securityPrefs;
   }
 
-  attachSecurityPrefs(prefs: SpiderSecurityPrefsStore): void {
-    this.securityPrefs = prefs;
-  }
-
   async load(): Promise<void> {
     if (this.loaded) return;
     await this.keyStore.load();
