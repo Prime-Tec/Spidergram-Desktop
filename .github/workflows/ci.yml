@@ -100,6 +100,7 @@ jobs:
           APP_ENV: production
           APP_TITLE: Spidergram
           APP_NAME: Spidergram
+          VITE_DISABLE_SOURCEMAP: '1'
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
         run: npx tauri build

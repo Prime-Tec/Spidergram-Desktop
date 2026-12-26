@@ -233,7 +233,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
       headers: responseHeaders,
     },
     build: {
-      sourcemap: true,
+      sourcemap: env.VITE_DISABLE_SOURCEMAP === '1' ? false : true,
       cssTarget: browserslistToEsbuild(),
       assetsInlineLimit: (filePath) => (IMAGE_ASSET_RE.test(filePath) ? false : undefined),
     },
