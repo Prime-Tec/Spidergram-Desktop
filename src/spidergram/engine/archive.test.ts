@@ -3,6 +3,7 @@ import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
 
 import {
+  ARCHIVE_FLAG_CHANNEL_KNOWN,
   ARCHIVE_FLAG_IS_CHANNEL,
   ARCHIVE_FLAG_IS_MEDIA,
   ARCHIVE_FLAG_OUT,
@@ -16,7 +17,12 @@ import {
 import { toHex } from '../core/bytes';
 import { randomBytes } from '../core/crypto';
 import { packBody } from '../core/formats';
-import { createMemorySecureStore } from '../core/keys';
+import {
+  createMemorySecureStore,
+  makeSpiderChatKey,
+  SPIDER_KEY_KEEP_SECONDS,
+  SpiderKeyStore,
+} from '../core/keys';
 import { IndexedDbArchiveBackend, MemoryWalArchiveBackend, SpiderArchiveStore } from './archive';
 
 function makeRecord(overrides: Partial<SpiderArchiveRecord> = {}): SpiderArchiveRecord {
@@ -92,16 +98,29 @@ describe('A3 SpiderArchiveCodec & SpiderArchiveStore', () => {
     await store.loadAccount(uid1);
     await store.loadAccount(uid2);
 
-    const r1 = makeRecord({ dialogId: 500n, msgId: 10, body: packBody('v1 text', []) });
-    const r2 = makeRecord({ dialogId: -900n, msgId: 10, flags: ARCHIVE_FLAG_IS_CHANNEL, body: packBody('channel msg', []) });
-    const r3 = makeRecord({ dialogId: 500n, msgId: 11, body: packBody('second dm', []) });
+    const r1 = makeRecord({ dialogId: 500n, msgId: 10, flags: ARCHIVE_FLAG_CHANNEL_KNOWN, body: packBody('v1 text', []) });
+    const r2 = makeRecord({
+      dialogId: -900n,
+      msgId: 10,
+      flags: ARCHIVE_FLAG_CHANNEL_KNOWN | ARCHIVE_FLAG_IS_CHANNEL,
+      body: packBody('channel msg', []),
+    });
+    const rUnknown = makeRecord({ dialogId: -901n, msgId: 10, flags: 0, body: packBody('unknown peer kind', []) });
+    const r3 = makeRecord({ dialogId: 500n, msgId: 11, flags: ARCHIVE_FLAG_CHANNEL_KNOWN, body: packBody('second dm', []) });
     await store.put(uid1, r1);
     await store.put(uid1, r2);
+    await store.put(uid1, rUnknown);
     await store.put(uid1, r3);
-    await store.put(uid2, makeRecord({ dialogId: 500n, msgId: 10, body: packBody('other account', []) }));
+    await store.put(uid2, makeRecord({ dialogId: 500n, msgId: 10, flags: ARCHIVE_FLAG_CHANNEL_KNOWN, body: packBody('other account', []) }));
 
     // Edit of (dialogId=500, msgId=10) with new wireId replaces r1
-    const r1Edited = makeRecord({ dialogId: 500n, msgId: 10, editDate: 1735000999, body: packBody('v2 edited', []) });
+    const r1Edited = makeRecord({
+      dialogId: 500n,
+      msgId: 10,
+      editDate: 1735000999,
+      flags: ARCHIVE_FLAG_CHANNEL_KNOWN,
+      body: packBody('v2 edited', []),
+    });
     await store.put(uid1, r1Edited);
     expect(await store.get(uid1, toHex(r1.wireId))).toBeUndefined();
     expect(await store.get(uid1, toHex(r1Edited.wireId))).toBeDefined();
@@ -112,10 +131,12 @@ describe('A3 SpiderArchiveCodec & SpiderArchiveStore', () => {
     expect(asciiDump).not.toContain('v2 edited');
     expect(asciiDump).not.toContain('channel msg');
 
-    // Non-channel delete (dialogId=undefined, like TL_updateDeleteMessages) deletes msgId=10 in DM but NOT in channel!
+    // Non-channel delete (dialogId=undefined, like TL_updateDeleteMessages) deletes msgId=10 in confirmed DM,
+    // but must NOT delete either channel record (r2) or unknown-peer-kind record (rUnknown)!
     await store.deleteByMsgIds(uid1, undefined, [10]);
     expect(await store.get(uid1, toHex(r1Edited.wireId))).toBeUndefined();
     expect(await store.get(uid1, toHex(r2.wireId))).toBeDefined();
+    expect(await store.get(uid1, toHex(rUnknown.wireId))).toBeDefined();
     expect(await store.get(uid1, toHex(r3.wireId))).toBeDefined();
 
     // Multi-account isolation: account 2 untouched
@@ -183,5 +204,95 @@ describe('A3 SpiderArchiveCodec & SpiderArchiveStore', () => {
     const addedSecond = await store.importRecordsAtomic(uid, [committed, ...batch]);
     expect(addedSecond).toBe(0);
     expect(store.countSync(uid)).toBe(3);
+  });
+
+  it('persists encrypted media files across restarts, tracks placed relays, and wipes on delete/logout', async () => {
+    const secure = createMemorySecureStore();
+    const backend = new IndexedDbArchiveBackend();
+    const store = new SpiderArchiveStore(secure, backend);
+    const uid = 44404n;
+    await store.loadAccount(uid);
+
+    const rec = makeRecord({ dialogId: 800n, msgId: 55, flags: ARCHIVE_FLAG_CHANNEL_KNOWN | ARCHIVE_FLAG_IS_MEDIA });
+    const wireHex = toHex(rec.wireId);
+    await store.put(uid, rec);
+
+    const secretPayload = new TextEncoder().encode('TOP-SECRET-PHOTO-PAYLOAD-BYTES');
+    await store.putMediaFile(uid, wireHex, 'photo.jpg', 'image/jpeg', secretPayload);
+    await store.markRelayPlaced(uid, wireHex);
+
+    // Reload fresh store against the same backend to prove persistence across app restart
+    const restarted = new SpiderArchiveStore(secure, backend);
+    await restarted.loadAccount(uid);
+    const loadedFile = await restarted.getMediaFile(uid, wireHex);
+    expect(loadedFile).toBeDefined();
+    expect(loadedFile!.name).toBe('photo.jpg');
+    expect(loadedFile!.mimeType).toBe('image/jpeg');
+    expect(loadedFile!.data).toEqual(secretPayload);
+    expect(await restarted.isRelayPlaced(uid, wireHex)).toBe(true);
+
+    // Logout must wipe encrypted media files and placed markers too
+    await restarted.forgetAccount(uid);
+    const afterLogout = new SpiderArchiveStore(secure, backend);
+    await afterLogout.loadAccount(uid);
+    expect(await afterLogout.getMediaFile(uid, wireHex)).toBeUndefined();
+    expect(await afterLogout.isRelayPlaced(uid, wireHex)).toBe(false);
+  });
+
+  it('guards old key pruning per chat until archive backfill is complete and blocks when archive key fails', async () => {
+    const secure = createMemorySecureStore();
+    const backend = new MemoryWalArchiveBackend();
+    const archive = new SpiderArchiveStore(secure, backend);
+    const uid = 55505n;
+    await archive.loadAccount(uid);
+
+    let nowSec = 1_800_000_000n;
+    const keyStore = new SpiderKeyStore(secure, () => nowSec);
+    keyStore.setPruneGuard((u, d) => archive.isDialogBackfillCompleteSync(u, d));
+
+    const chatA = 7001n;
+    const chatB = 7002n;
+    const oldTime = nowSec - SPIDER_KEY_KEEP_SECONDS - 1000n;
+    const oldA = makeSpiderChatKey(uid, chatA, randomBytes(32), oldTime);
+    const newA = makeSpiderChatKey(uid, chatA, randomBytes(32), nowSec);
+    const oldB = makeSpiderChatKey(uid, chatB, randomBytes(32), oldTime);
+    const newB = makeSpiderChatKey(uid, chatB, randomBytes(32), nowSec);
+    await keyStore.addKey(oldA, true);
+    await keyStore.addKey(newA, true);
+    await keyStore.addKey(oldB, true);
+    await keyStore.addKey(newB, true);
+
+    // Neither chat has completed backfill -> prune must keep both old keys
+    expect(await keyStore.pruneExpired()).toBe(false);
+    expect(keyStore.keysForChat(uid, chatA)).toHaveLength(2);
+    expect(keyStore.keysForChat(uid, chatB)).toHaveLength(2);
+
+    // Partial backfill (done: false) for chatA -> still must not prune
+    await archive.setBackfillState(uid, { dialogId: chatA.toString(), minMid: 50, done: false, updatedAt: 100 });
+    expect(await keyStore.pruneExpired()).toBe(false);
+    expect(keyStore.keysForChat(uid, chatA)).toHaveLength(2);
+
+    // Mark chatA done while chatB stays incomplete -> ONLY chatA old key is pruned
+    await archive.setBackfillState(uid, { dialogId: chatA.toString(), minMid: 1, done: true, updatedAt: 200 });
+    expect(await keyStore.pruneExpired()).toBe(true);
+    expect(keyStore.keysForChat(uid, chatA)).toHaveLength(1);
+    expect(keyStore.keysForChat(uid, chatB)).toHaveLength(2);
+
+    // Simulate broken archive keystore: error is recorded, import throws, and pruning is blocked even if chatB marked done
+    const brokenSecure = {
+      load: async () => { throw new Error('DPAPI locked'); },
+      save: async () => { throw new Error('DPAPI locked'); },
+      remove: async () => {},
+    };
+    const brokenArchive = new SpiderArchiveStore(brokenSecure, backend);
+    await brokenArchive.loadAccount(uid);
+    expect(brokenArchive.hasKeyError(uid)).toBe(true);
+    expect(brokenArchive.keyErrorMessage(uid)).toBeTruthy();
+    expect(brokenArchive.isDialogBackfillCompleteSync(uid, chatA)).toBe(false);
+    await expect(brokenArchive.importRecordsAtomic(uid, [makeRecord()])).rejects.toThrow();
+
+    keyStore.setPruneGuard((u, d) => brokenArchive.isDialogBackfillCompleteSync(u, d));
+    expect(await keyStore.pruneExpired()).toBe(false);
+    expect(keyStore.keysForChat(uid, chatB)).toHaveLength(2);
   });
 });

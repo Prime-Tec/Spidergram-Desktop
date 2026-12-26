@@ -97,7 +97,11 @@ const SpiderSecurityModal = ({ onClose }: OwnProps) => {
         {/* 1. Status card */}
         <div className="spider-device-card" style="text-align:center;margin-bottom:0.75rem;">
           <div style="font-size:1.05rem;font-weight:700;margin-bottom:0.35rem;">{summary.headline}</div>
-          {summary.pendingTotal > 0 ? (
+          {summary.archiveError ? (
+            <div className="spider-hint" style="color:#c62828;">
+              Локальный архив временно недоступен ({summary.archiveError}). Старые ключи сохранены до восстановления хранилища.
+            </div>
+          ) : summary.pendingTotal > 0 ? (
             <button
               type="button"
               className="spider-btn"

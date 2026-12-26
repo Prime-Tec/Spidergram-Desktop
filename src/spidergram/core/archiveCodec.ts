@@ -22,6 +22,8 @@ export const ARCHIVE_FLAG_OUT = 1 << 1;
 export const ARCHIVE_FLAG_FORWARDED = 1 << 2;
 export const ARCHIVE_FLAG_IS_MEDIA = 1 << 3;
 export const ARCHIVE_FLAG_IS_CHANNEL = 1 << 4;
+/** Set when channel vs DM/basic-group classification was known for certain at write time. */
+export const ARCHIVE_FLAG_CHANNEL_KNOWN = 1 << 5;
 
 export const ARCHIVE_LOCK_TELEGRAM = 1;
 export const ARCHIVE_LOCK_RELAY_ONLY = 2;
@@ -37,6 +39,83 @@ export const ARCHIVE_MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const ARCHIVE_MAX_V2_AUTH_BYTES = 1024;
 
 const AAD_PREFIX = asciiBytes('spidergram/archive/1');
+const MEDIA_AAD_PREFIX = asciiBytes('spidergram/archive-media/1');
+
+/**
+ * Tri-state channel classification matching Android SpiderArchiveCodec.Record.channelState():
+ *  1 = channel/supergroup,
+ *  0 = confirmed non-channel (DM or basic group),
+ * -1 = unknown (never affected by dialogId == undefined DM deletion updates).
+ */
+export function recordChannelState(r: Pick<SpiderArchiveRecord, 'dialogId' | 'flags'>): 1 | 0 | -1 {
+  if ((r.flags & ARCHIVE_FLAG_CHANNEL_KNOWN) !== 0) {
+    return (r.flags & ARCHIVE_FLAG_IS_CHANNEL) !== 0 ? 1 : 0;
+  }
+  if ((r.flags & ARCHIVE_FLAG_IS_CHANNEL) !== 0) {
+    return 1;
+  }
+  return r.dialogId > 0n ? 0 : -1;
+}
+
+export interface DecryptedArchiveMedia {
+  name: string;
+  mimeType: string;
+  data: Uint8Array;
+}
+
+/** Seals a decrypted media attachment under the per-account archive key (AES-256-GCM) for persistent storage. */
+export function sealArchiveMediaBlob(
+  archiveKey: Uint8Array,
+  ownerUid: bigint,
+  wireHex: string,
+  name: string,
+  mimeType: string,
+  data: Uint8Array,
+): Uint8Array {
+  const nameBytes = new TextEncoder().encode(name || 'file');
+  const mimeBytes = new TextEncoder().encode(mimeType || 'application/octet-stream');
+  const plain = new BeWriter(2 + nameBytes.length + 2 + mimeBytes.length + 4 + data.length)
+    .putByte((nameBytes.length >>> 8) & 0xff)
+    .putByte(nameBytes.length & 0xff)
+    .putBytes(nameBytes)
+    .putByte((mimeBytes.length >>> 8) & 0xff)
+    .putByte(mimeBytes.length & 0xff)
+    .putBytes(mimeBytes)
+    .putInt32(data.length)
+    .putBytes(data)
+    .array();
+  const nonce = randomBytes(ARCHIVE_NONCE_BYTES);
+  const aad = concatBytes(MEDIA_AAD_PREFIX, be64(ownerUid), asciiBytes(wireHex));
+  const ct = gcm(archiveKey, nonce, aad).encrypt(plain);
+  return concatBytes(nonce, ct);
+}
+
+/** Opens an encrypted persisted media attachment bound to (ownerUid, wireHex). */
+export function openArchiveMediaBlob(
+  archiveKey: Uint8Array,
+  ownerUid: bigint,
+  wireHex: string,
+  sealed: Uint8Array,
+): DecryptedArchiveMedia | undefined {
+  if (sealed.length < ARCHIVE_NONCE_BYTES + ARCHIVE_TAG_BYTES + 8) return undefined;
+  try {
+    const nonce = sealed.subarray(0, ARCHIVE_NONCE_BYTES);
+    const ct = sealed.subarray(ARCHIVE_NONCE_BYTES);
+    const aad = concatBytes(MEDIA_AAD_PREFIX, be64(ownerUid), asciiBytes(wireHex));
+    const plain = gcm(archiveKey, nonce, aad).decrypt(ct);
+    const rd = new BeReader(plain);
+    const nameLen = (rd.getByte() << 8) | rd.getByte();
+    const name = new TextDecoder().decode(rd.take(nameLen));
+    const mimeLen = (rd.getByte() << 8) | rd.getByte();
+    const mimeType = new TextDecoder().decode(rd.take(mimeLen));
+    const dataLen = rd.getInt32() >>> 0;
+    const data = rd.take(dataLen);
+    if (rd.remaining !== 0) return undefined;
+    return { name, mimeType, data };
+  } catch {
+    return undefined;
+  }
+}
 
 export interface SpiderArchiveRecord {
   wireId: Uint8Array;

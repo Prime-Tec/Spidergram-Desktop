@@ -133,10 +133,16 @@ export class SpiderKeyStore {
   private readonly accounts = new Map<bigint, AccountRecord>();
   private loaded = false;
   private nowFn: () => bigint;
+  private pruneGuard?: (ownerUid: bigint, dialogId: bigint) => boolean;
 
   constructor(backend: SecureStoreBackend, nowFn: () => bigint = () => BigInt(Math.floor(Date.now() / 1000))) {
     this.backend = backend;
     this.nowFn = nowFn;
+  }
+
+  /** Optional guard: returns true only when old keys for (ownerUid, dialogId) are safe to prune. */
+  setPruneGuard(guard: ((ownerUid: bigint, dialogId: bigint) => boolean) | undefined): void {
+    this.pruneGuard = guard;
   }
 
   now(): bigint {
@@ -401,9 +407,10 @@ export class SpiderKeyStore {
   async pruneExpired(): Promise<boolean> {
     const cutoff = this.now() - SPIDER_KEY_KEEP_SECONDS;
     let changed = false;
-    for (const rec of this.accounts.values()) {
-      for (const chat of rec.chats.values()) {
+    for (const [ownerUid, rec] of this.accounts.entries()) {
+      for (const [dialogId, chat] of rec.chats.entries()) {
         if (chat.keys.length <= 1) continue;
+        if (this.pruneGuard && !this.pruneGuard(ownerUid, dialogId)) continue;
         // Always keep newest key (index 0) AND the newest sendable (non-readOnly) key
         const kept: SpiderChatKey[] = [];
         let keptSendable = false;

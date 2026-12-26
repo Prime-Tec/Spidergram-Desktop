@@ -30,6 +30,7 @@ import { ApiMediaFormat, ApiMessageEntityTypes } from '../../api/types';
 import type { MethodArgs, Methods } from '../../api/gramjs/methods/types';
 
 import {
+  ARCHIVE_FLAG_CHANNEL_KNOWN,
   ARCHIVE_FLAG_FORWARDED,
   ARCHIVE_FLAG_IS_CHANNEL,
   ARCHIVE_FLAG_IS_MEDIA,
@@ -372,14 +373,19 @@ class SpidergramDesktopRuntime {
   }
 
   constructor() {
+    this.keyStore.setPruneGuard(
+      (ownerUid, dialogId) => this.archive.isDialogBackfillCompleteSync(ownerUid, dialogId),
+    );
+
     this.auto = new SpiderAutoEngine(this.store, this.keyStore, this.capsStore, {
       sendControlMessage: async (ownerUid, dialogId, wire) => {
         await this.sendControlWire(ownerUid, dialogId, wire);
       },
       getGroupAdmins: async (_ownerUid, dialogId) => this.fetchGroupAdmins(dialogId),
       onStateChanged: () => this.notifyUi(),
-      onNewKeyReceived: (_ownerUid, _dialogId, key) => {
+      onNewKeyReceived: (ownerUid, _dialogId, key) => {
         void this.relay.sendHelloIfNeeded(key);
+        this.scheduleArchiveBackfill(ownerUid);
         this.notifyUi();
       },
     }, undefined, this.securityPrefs);
@@ -797,18 +803,24 @@ class SpidergramDesktopRuntime {
   private async runArchiveBackfillLoop(ownerUid: bigint): Promise<void> {
     const uidStr = ownerUid.toString();
     try {
-      if (await this.archive.isBackfillComplete(ownerUid)) return;
+      if (this.archive.hasKeyError(ownerUid)) return;
       const cutoff = Math.floor(Date.now() / 1000) - 90 * 24 * 3600;
       const dialogIds = this.keyStore.listChats(ownerUid);
+      let skippedUnloaded = false;
       for (const dialogId of dialogIds) {
         if (this.currentUserId !== ownerUid || !this.telegramConnected || !this.rawCallApi) {
           return;
         }
+        if (this.archive.hasKeyError(ownerUid)) return;
         const st = await this.archive.getBackfillState(ownerUid, dialogId);
         if (st?.done) continue;
         const webChatId = this.dialogToWebChat.get(`${ownerUid}:${dialogId}`);
         const peer = webChatId ? (this.knownPeers.get(webChatId) as ApiChat | undefined) : undefined;
-        if (!peer) continue;
+        if (!peer) {
+          // Peer not loaded yet — never mark done; retry when chat list finishes loading
+          skippedUnloaded = true;
+          continue;
+        }
 
         let offsetId = st?.minMid ?? 0;
         let done = false;
@@ -821,12 +833,22 @@ class SpidergramDesktopRuntime {
             } as MethodArgs<'fetchMessages'>[0]) as { messages?: ApiMessage[] } | undefined;
             const msgs = res?.messages ?? [];
             let nextMin = offsetId;
+            let reachedCutoff = false;
+            const pendingWrites: Promise<void>[] = [];
             for (const m of msgs) {
-              this.decryptApiMessageInPlace(m);
+              this.decryptApiMessageInPlace(m, undefined, pendingWrites);
               if (m.id > 0 && (nextMin === 0 || m.id < nextMin)) nextMin = m.id;
-              if (m.date > 0 && m.date < cutoff) done = true;
+              if (m.date > 0 && m.date < cutoff) reachedCutoff = true;
             }
-            if (msgs.length < 50 || nextMin === offsetId) done = true;
+            // Wait until every decrypted message from this page has been flushed to IndexedDB
+            if (pendingWrites.length > 0) {
+              await Promise.all(pendingWrites);
+            }
+            if (this.archive.hasKeyError(ownerUid)) return;
+            // Only mark done on empty page, 90-day cutoff, or stalled cursor — never on partial page < 50
+            if (msgs.length === 0 || reachedCutoff || nextMin === offsetId) {
+              done = true;
+            }
             offsetId = nextMin;
             await this.archive.setBackfillState(ownerUid, {
               dialogId: dialogId.toString(),
@@ -842,17 +864,19 @@ class SpidergramDesktopRuntime {
           }
         }
       }
-      // Check if every chat with keys is done
-      let allDone = true;
-      for (const dialogId of dialogIds) {
-        const st = await this.archive.getBackfillState(ownerUid, dialogId);
-        if (!st?.done) {
-          allDone = false;
-          break;
+      // Check if every known chat with keys is truly done (and no unloaded peers or key errors)
+      let allDone = !skippedUnloaded && !this.archive.hasKeyError(ownerUid);
+      if (allDone) {
+        for (const dialogId of dialogIds) {
+          const st = await this.archive.getBackfillState(ownerUid, dialogId);
+          if (!st?.done) {
+            allDone = false;
+            break;
+          }
         }
       }
-      if (allDone && dialogIds.length > 0) {
-        await this.archive.setBackfillComplete(ownerUid, true);
+      if (dialogIds.length > 0) {
+        await this.archive.setBackfillComplete(ownerUid, allDone);
       }
     } finally {
       this.backfillRunning.delete(uidStr);
@@ -1110,6 +1134,7 @@ class SpidergramDesktopRuntime {
     hasRecoveryCode: boolean;
     lastBackupAt: number;
     lastBackupError: string;
+    archiveError: string;
     myFullCode: string;
   } {
     const uid = this.currentUserId;
@@ -1121,11 +1146,15 @@ class SpidergramDesktopRuntime {
     const hasCode = Boolean(uid !== 0n && this.backup.hasRecoveryCode(uid) && bSet?.recoveryCodeConfirmed);
     const lastBackupAt = bSet?.lastBackupAt ?? 0;
     const lastBackupError = bSet?.lastError ?? '';
+    const archiveError = uid !== 0n ? (this.archive.keyErrorMessage(uid) ?? '') : '';
     const hasBackup = lastBackupAt > 0;
 
     let headline = 'Всё в порядке';
     let needsAttention = false;
-    if (pendingTotal > 0) {
+    if (archiveError) {
+      headline = 'Ошибка хранилища архива';
+      needsAttention = true;
+    } else if (pendingTotal > 0) {
       headline = `Ждут подтверждения: ${pendingTotal}`;
       needsAttention = true;
     } else if (!hasCode || !hasBackup) {
@@ -1146,6 +1175,7 @@ class SpidergramDesktopRuntime {
       hasRecoveryCode: hasCode,
       lastBackupAt,
       lastBackupError,
+      archiveError,
       myFullCode,
     };
   }
@@ -2454,7 +2484,7 @@ class SpidergramDesktopRuntime {
 
     // Pre-archive outgoing text message so clearing cache / key expiry never loses our own message
     if (!isScheduled) {
-      let outFlags = ARCHIVE_FLAG_OUT;
+      let outFlags = ARCHIVE_FLAG_OUT | ARCHIVE_FLAG_CHANNEL_KNOWN;
       if (!this.telegramConnected || isRelayUiMessageId(replyToId)) outFlags |= ARCHIVE_FLAG_RELAY_ONLY;
       if (isWebChannelChatId(chat.id)) outFlags |= ARCHIVE_FLAG_IS_CHANNEL;
       void this.archive.put(this.currentUserId, {
@@ -3121,7 +3151,7 @@ class SpidergramDesktopRuntime {
     // Archive edited text immediately so the old version is replaced in the local archive
     if (!isScheduled) {
       const nowEdit = Math.floor(Date.now() / 1000);
-      let eFlags = ARCHIVE_FLAG_OUT;
+      let eFlags = ARCHIVE_FLAG_OUT | ARCHIVE_FLAG_CHANNEL_KNOWN;
       if (isRelayUiMessageId(params.message.id) || !this.telegramConnected) eFlags |= ARCHIVE_FLAG_RELAY_ONLY;
       if (isWebChannelChatId(chat.id)) eFlags |= ARCHIVE_FLAG_IS_CHANNEL;
       void this.archive.put(this.currentUserId, {
@@ -3794,6 +3824,7 @@ class SpidergramDesktopRuntime {
   decryptApiMessageInPlace(
     msg: ApiMessage,
     relayInfo?: { relayOnly: boolean; objectId?: Uint8Array; objectSize?: number },
+    pendingArchiveWrites?: Promise<void>[],
   ): boolean {
     const rawText = msg.content?.text?.text;
     const dialogId = safeToSpiderDialogId(msg.chatId);
@@ -3972,10 +4003,12 @@ class SpidergramDesktopRuntime {
     if (!viewOnce) {
       if (fromArchive) {
         if (!relayInfo && Number.isInteger(msg.id) && msg.id > 0) {
-          void this.archive.updateMsgId(ownerUid, wid, dialogId, msg.id);
+          const upd = this.archive.updateMsgId(ownerUid, wid, dialogId, msg.id);
+          if (pendingArchiveWrites) pendingArchiveWrites.push(upd);
+          else void upd;
         }
       } else {
-        let flags = 0;
+        let flags = msg.chatId ? ARCHIVE_FLAG_CHANNEL_KNOWN : 0;
         if (relayInfo?.relayOnly) flags |= ARCHIVE_FLAG_RELAY_ONLY;
         if (msg.isOutgoing) flags |= ARCHIVE_FLAG_OUT;
         if (isForwarded) flags |= ARCHIVE_FLAG_FORWARDED;
@@ -4011,7 +4044,9 @@ class SpidergramDesktopRuntime {
           flags,
           body: opened.body,
         };
-        void this.archive.put(ownerUid, rec);
+        const putP = this.archive.put(ownerUid, rec);
+        if (pendingArchiveWrites) pendingArchiveWrites.push(putP);
+        else void putP;
       }
     }
 
