@@ -401,7 +401,7 @@ export class SpiderBackupManager {
   ): Promise<BackupRestoreResult> {
     let payload: BackupPayload;
     try {
-      payload = openBackupMultiPart(partFiles, recoveryCode, ownerUid);
+      payload = await openBackupMultiPart(partFiles, recoveryCode, ownerUid);
     } catch (err) {
       const code: BackupErrorCode = err instanceof SpiderBackupError ? err.code : 'CORRUPTED';
       return {
