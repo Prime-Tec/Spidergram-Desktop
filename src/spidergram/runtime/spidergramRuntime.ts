@@ -12,12 +12,15 @@
 import type {
   ApiAttachment,
   ApiChat,
+  ApiChatFolder,
   ApiFormattedText,
   ApiMessage,
   ApiMessageEntity,
   ApiOnProgress,
   ApiPeer,
+  ApiReaction,
   ApiUpdate,
+  ApiVideo,
 } from '../../api/types';
 import { ApiMediaFormat, ApiMessageEntityTypes } from '../../api/types';
 import type { MethodArgs, Methods } from '../../api/gramjs/methods/types';
@@ -57,22 +60,29 @@ import {
   decryptFileBytes,
   encryptFileBytes,
   encryptedFileLength,
+  largestFileForCipherLimit,
   packFileBytes,
 } from '../core/file';
 import {
   LETTER_ADD_OPTION,
+  LETTER_APPEND,
   LETTER_CLOSE,
+  LETTER_EDITION,
   LETTER_MARKS,
   LETTER_VOTE,
+  MEDIA_KIND_CONTACT,
   MEDIA_KIND_DOCUMENT,
   MEDIA_KIND_PHOTO,
+  PARTS_MAX_COUNT,
   packBoardLetter,
   packBody,
   packMediaDescriptor,
   type SpiderExtras,
+  type SpiderPart,
   unpackBody,
   unpackMediaDescriptor,
 } from '../core/formats';
+import { encodeRichMessageSafe, richMessageToPlainFallback } from '../core/rich';
 import {
   exportSpiderKey,
   type SpiderChatKey,
@@ -100,16 +110,29 @@ import {
 } from '../desktop/bridge';
 import {
   type DeviceInfoView,
+  GHOST_ONLINE,
+  GHOST_READ,
+  GHOST_STORIES,
+  GHOST_TYPING,
+  type GhostUiState,
+  isSpiderLocalFolderId,
   isSupportedSpiderDialog,
   isWebChannelChatId,
+  type LocalFolderRecord,
+  reactionToTagKey,
   type RelayDeliveredMessage,
   type RelayStatus,
   SpiderAutoEngine,
   SpiderBoardsManager,
   spiderDialogIdToWebChatId,
+  SpiderFoldersManager,
+  SpiderGhostEngine,
+  SpiderGifsManager,
   SpiderNoCopyManager,
   SpiderPartsAssembler,
   SpiderRelayEngine,
+  SpiderTagsManager,
+  tagKeyToReaction,
   webChatIdToSpiderDialogId,
 } from '../engine';
 import {
@@ -119,6 +142,8 @@ import {
   buildApiTodoFromSpider,
   buildForwardInfoFromSpider,
   buildMediaContentFromDescriptor,
+  buildSpiderPollFromNewPoll,
+  buildSpiderTasksFromNewTodo,
   decodeRichMessageSafe,
   deserializeOptionBytes,
   type SpiderEncryptedMediaMeta,
@@ -137,12 +162,14 @@ export interface SpiderMessageMeta {
 
 export interface SpiderChatUiState {
   supported: boolean;
+  isPrivateChat: boolean;
   hasKey: boolean;
   isSendingEncrypted: boolean;
   isTopicPlain: boolean;
   isNoCopyProtected: boolean;
   noCopyByMe: boolean;
   noCopyByThem: boolean;
+  peerSupportsNoCopy: boolean;
   myCode: string;
   myFullCode: string;
   keyFingerprint?: string;
@@ -165,6 +192,9 @@ const CONTROL_LABELS: Record<number, string> = {
 };
 
 const QUOTE_MIN_CHARS = 46;
+const NO_COPY_ON_TEXT = '🚫 Spidergram: копировать и пересылать сообщения этого чата теперь нельзя';
+const NO_COPY_OFF_TEXT = '✅ Spidergram: копировать и пересылать сообщения этого чата снова можно';
+const DEFAULT_PART_CIPHER_LIMIT = 2000n * 1024n * 1024n;
 
 class SpidergramDesktopRuntime {
   readonly store = createDpapiSecureStore();
@@ -172,6 +202,10 @@ class SpidergramDesktopRuntime {
   readonly capsStore = new SpiderCapsStore(this.store);
   readonly boards = new SpiderBoardsManager();
   readonly noCopy = new SpiderNoCopyManager(this.store);
+  readonly ghost = new SpiderGhostEngine(this.store);
+  readonly tags = new SpiderTagsManager(this.store);
+  readonly folders = new SpiderFoldersManager(this.store);
+  readonly gifs = new SpiderGifsManager(this.store);
   readonly parts = new SpiderPartsAssembler();
   readonly auto: SpiderAutoEngine;
   readonly relay: SpiderRelayEngine;
@@ -181,6 +215,8 @@ class SpidergramDesktopRuntime {
   private readonly uiListeners = new Set<UiListener>();
 
   private currentUserId = 0n;
+  private isCurrentUserPremium = false;
+  private serverFolderCount = 0;
   private openWebChatId = '';
   private openThreadId = 0n;
   private telegramConnected = false;
@@ -208,6 +244,12 @@ class SpidergramDesktopRuntime {
   private relayFractionalSeq = 1;
   /** Decrypted blob URLs cache */
   private readonly decryptedMediaCache = new Map<string, { blob: Blob; mimeType: string }>();
+  /** Ciphertext size threshold above which files split into SpiderParts (overridable in tests) */
+  private partCipherLimitBytes: bigint = DEFAULT_PART_CIPHER_LIMIT;
+
+  setPartCipherLimitForTests(bytes: bigint): void {
+    this.partCipherLimitBytes = bytes > 0n ? bytes : DEFAULT_PART_CIPHER_LIMIT;
+  }
 
   constructor() {
     this.auto = new SpiderAutoEngine(this.store, this.keyStore, this.capsStore, {
@@ -300,6 +342,10 @@ class SpidergramDesktopRuntime {
           this.auto.load(),
           this.relay.load(),
           this.noCopy.load(),
+          this.ghost.load(),
+          this.tags.load(),
+          this.folders.load(),
+          this.gifs.load(),
         ]);
         this.initialized = true;
         this.notifyUi();
@@ -372,6 +418,7 @@ class SpidergramDesktopRuntime {
 
     return {
       supported,
+      isPrivateChat: dialogId > 0n,
       hasKey: keys.length > 0,
       isSendingEncrypted: Boolean(sendingKey),
       isTopicPlain: topicId !== 0n && uid !== 0n && dialogId !== 0n
@@ -380,6 +427,9 @@ class SpidergramDesktopRuntime {
       isNoCopyProtected: uid !== 0n && dialogId > 0n && this.noCopy.isProtected(uid, dialogId),
       noCopyByMe: uid !== 0n && dialogId > 0n && this.noCopy.byMe(uid, dialogId),
       noCopyByThem: uid !== 0n && dialogId > 0n && this.noCopy.byThem(uid, dialogId),
+      peerSupportsNoCopy: uid !== 0n && dialogId > 0n
+        ? this.auto.everybodyHasCap(uid, dialogId, CAPS_NO_COPY)
+        : false,
       myCode: id ? bundleCode(id.bundle) : '—',
       myFullCode: id ? bundleFullCode(id.bundle) : '—',
       keyFingerprint: keys[0] ? spiderKeyFingerprint(keys[0]) : undefined,
@@ -454,8 +504,127 @@ class SpidergramDesktopRuntime {
     return Boolean(res);
   }
 
+  /** Toggles our own SpiderNoCopy switch in a private encrypted chat (matches Android SpiderNoCopy.toggle). */
+  async toggleNoCopy(webChatId: string, peer?: ApiPeer): Promise<{ ok: boolean; message: string }> {
+    await this.ensureLoaded();
+    if (peer) this.knownPeers.set(webChatId, peer);
+    const uid = this.currentUserId;
+    const dialogId = safeToSpiderDialogId(webChatId);
+    if (uid === 0n || dialogId <= 0n) {
+      return { ok: false, message: 'Запрет копирования доступен только в личных чатах.' };
+    }
+    const currentlyByMe = this.noCopy.byMe(uid, dialogId);
+    const nextOn = !currentlyByMe;
+    const sendingKey = this.keyStore.currentForSending(uid, dialogId);
+    if (nextOn && !sendingKey) {
+      return { ok: false, message: 'Сначала включите шифрование Spidergram в этом чате.' };
+    }
+
+    await this.noCopy.setMyRule(uid, dialogId, nextOn);
+    const isProt = this.noCopy.isProtected(uid, dialogId);
+    this.emitUpdate?.({
+      '@type': 'updateChat',
+      id: webChatId,
+      chat: { isProtected: isProt },
+    });
+    if (this.openWebChatId === webChatId) {
+      void setWindowScreenProtection(isProt);
+    }
+    this.notifyUi();
+
+    // Send encrypted notice message (our rule is automatically attached via extras.noCopy)
+    if (sendingKey) {
+      const chatObj = (peer || this.knownPeers.get(webChatId) || { id: webChatId }) as ApiChat;
+      const noticeText = nextOn ? NO_COPY_ON_TEXT : NO_COPY_OFF_TEXT;
+      const pre = await this.interceptSendMessage([{ chat: chatObj, text: noticeText }]);
+      if (!pre.handled && this.rawCallApi) {
+        try {
+          await this.rawCallApi('sendMessage', ...pre.args);
+          pre.afterSend?.();
+        } catch {
+          // Rule is already persisted locally and will ride on the next message
+        }
+      }
+    }
+
+    if (!nextOn && this.noCopy.byThem(uid, dialogId)) {
+      return { ok: true, message: 'Ваш запрет снят, но у собеседника запрет всё ещё включён.' };
+    }
+    return {
+      ok: true,
+      message: nextOn
+        ? 'Запрет копирования, пересылки и снимков экрана включён.'
+        : 'Запрет копирования и пересылки снят.',
+    };
+  }
+
   async checkUpdates(): Promise<GithubReleaseInfo | undefined> {
     return checkDesktopUpdate();
+  }
+
+  getGhostUiState(): GhostUiState {
+    const openDialogId = this.openWebChatId ? safeToSpiderDialogId(this.openWebChatId) : 0n;
+    return this.ghost.getUiState(this.currentUserId, openDialogId);
+  }
+
+  getOpenWebChatId(): string {
+    return this.openWebChatId;
+  }
+
+  async toggleGhostMode(): Promise<boolean> {
+    await this.ensureLoaded();
+    const enabled = await this.ghost.toggle();
+    if (enabled && this.ghost.shouldHideGlobal(GHOST_ONLINE) && this.rawCallApi && this.telegramConnected) {
+      void this.rawCallApi('updateIsOnline', false).catch(() => undefined);
+    }
+    this.notifyUi();
+    return enabled;
+  }
+
+  async setGhostPart(flag: number, on: boolean): Promise<void> {
+    await this.ensureLoaded();
+    await this.ghost.setPart(flag, on);
+    if (on && flag === GHOST_ONLINE && this.ghost.isEnabled() && this.rawCallApi && this.telegramConnected) {
+      void this.rawCallApi('updateIsOnline', false).catch(() => undefined);
+    }
+    this.notifyUi();
+  }
+
+  async setGhostTellOnAnswer(next: boolean): Promise<void> {
+    await this.ensureLoaded();
+    await this.ghost.setTellOnAnswer(next);
+    this.notifyUi();
+  }
+
+  async toggleCurrentChatGhostBypass(): Promise<void> {
+    await this.ensureLoaded();
+    if (!this.openWebChatId || this.currentUserId === 0n) return;
+    const dialogId = safeToSpiderDialogId(this.openWebChatId);
+    if (dialogId === 0n) return;
+    const currentlyOpen = this.ghost.isChatOpen(this.currentUserId, dialogId);
+    await this.ghost.setChatOpen(this.currentUserId, dialogId, !currentlyOpen);
+    if (!currentlyOpen) {
+      await this.flushHeldReadForChat(this.openWebChatId, this.openThreadId);
+    }
+    this.notifyUi();
+  }
+
+  async flushHeldReadForChat(webChatId: string, threadId = 0n): Promise<void> {
+    if (this.currentUserId === 0n || !this.rawCallApi) return;
+    const dialogId = safeToSpiderDialogId(webChatId);
+    const heldMaxId = await this.ghost.consumeHeldRead(this.currentUserId, dialogId, threadId);
+    if (!heldMaxId) return;
+    const peer = this.knownPeers.get(webChatId) as ApiChat | undefined;
+    if (!peer) return;
+    try {
+      await this.rawCallApi('markMessageListRead', {
+        chat: peer,
+        threadId: threadId > 0n ? Number(threadId) : -1,
+        maxId: heldMaxId,
+      } as MethodArgs<'markMessageListRead'>[0]);
+    } catch {
+      // Ignore network errors when flushing read
+    }
   }
 
   async pingRelay(): Promise<boolean> {
@@ -473,7 +642,69 @@ class SpidergramDesktopRuntime {
   ): Promise<{ handled: true; response: unknown } | { handled: false; args: MethodArgs<T>; afterSend?: (res: unknown) => void }> {
     await this.ensureLoaded();
 
+    // ---- v2.2 Ghost Mode gate (SpiderGhost) ----
+    if (fnName === 'updateIsOnline') {
+      const [isOnline] = args as unknown as [boolean];
+      if (isOnline && this.ghost.shouldHideGlobal(GHOST_ONLINE)) {
+        return { handled: true, response: undefined };
+      }
+    }
+
+    if (fnName === 'viewStory' || fnName === 'markStoryRead') {
+      if (this.ghost.shouldHideGlobal(GHOST_STORIES)) {
+        return { handled: true, response: undefined };
+      }
+    }
+
+    if (fnName === 'markMessageListRead') {
+      const [params] = args as unknown as [{ chat?: ApiChat; threadId?: number | string; maxId?: number }];
+      if (params?.chat) {
+        const dialogId = safeToSpiderDialogId(params.chat.id);
+        const isChannel = params.chat.type === 'chatTypeChannel';
+        const isSelf = dialogId === this.currentUserId;
+        if (this.ghost.shouldHideForChat(this.currentUserId, dialogId, GHOST_READ, { isChannel, isSelf })) {
+          const tid = params.threadId && Number(params.threadId) > 0 ? BigInt(Number(params.threadId)) : 0n;
+          if (params.maxId && params.maxId > 0) {
+            await this.ghost.holdRead(this.currentUserId, dialogId, params.maxId, tid);
+          }
+          this.emitUpdate?.({
+            '@type': 'updateThreadReadState',
+            chatId: params.chat.id,
+            threadId: params.threadId ?? -1,
+            readState: {
+              unreadCount: 0,
+              lastReadInboxMessageId: params.maxId,
+            },
+          });
+          return { handled: true, response: undefined };
+        }
+      }
+    }
+
+    if (fnName === 'markMessagesRead') {
+      const [params] = args as unknown as [{ chat?: ApiChat; messageIds?: number[] }];
+      if (params?.chat) {
+        const dialogId = safeToSpiderDialogId(params.chat.id);
+        const isChannel = params.chat.type === 'chatTypeChannel';
+        const isSelf = dialogId === this.currentUserId;
+        if (this.ghost.shouldHideForChat(this.currentUserId, dialogId, GHOST_READ, { isChannel, isSelf })) {
+          const maxId = params.messageIds?.length ? Math.max(...params.messageIds) : 0;
+          if (maxId > 0) {
+            await this.ghost.holdRead(this.currentUserId, dialogId, maxId);
+          }
+          return { handled: true, response: undefined };
+        }
+      }
+    }
+
     if (fnName === 'sendMessage') {
+      const [params] = args as unknown as [{ chat?: ApiChat; replyInfo?: { type: string; replyToTopId?: number } }];
+      if (params?.chat && this.ghost.isEnabled() && this.ghost.getTellOnAnswer()) {
+        const tid = params.replyInfo?.type === 'message' && params.replyInfo.replyToTopId
+          ? BigInt(params.replyInfo.replyToTopId)
+          : 0n;
+        void this.flushHeldReadForChat(params.chat.id, tid);
+      }
       return this.interceptSendMessage(args as MethodArgs<'sendMessage'>) as Promise<
         { handled: true; response: unknown } | { handled: false; args: MethodArgs<T>; afterSend?: (res: unknown) => void }
       >;
@@ -535,6 +766,24 @@ class SpidergramDesktopRuntime {
       }
     }
 
+    if (fnName === 'appendTodoList') {
+      const [params] = args as unknown as [{ chat: ApiChat; message: ApiMessage; items: Array<{ id: number; title: ApiFormattedText }> }];
+      const meta = params?.chat && params?.message ? this.msgMeta.get(`${params.chat.id}:${params.message.id}`) : undefined;
+      if (meta?.boardId && meta.boardKind === 'todo') {
+        await this.sendEncryptedTodoAppend(params.chat.id, meta.boardId, params.items);
+        return { handled: true, response: undefined };
+      }
+    }
+
+    if (fnName === 'editTodo') {
+      const [params] = args as unknown as [{ chat: ApiChat; message: ApiMessage; todo: { todo: { title: ApiFormattedText; items: Array<{ id: number; title: ApiFormattedText }>; othersCanAppend?: boolean; othersCanComplete?: boolean } } }];
+      const meta = params?.chat && params?.message ? this.msgMeta.get(`${params.chat.id}:${params.message.id}`) : undefined;
+      if (meta?.boardId && meta.boardKind === 'todo') {
+        await this.sendEncryptedTodoEdit(params.chat.id, meta.boardId, params.todo);
+        return { handled: true, response: undefined };
+      }
+    }
+
     if (fnName === 'deleteMessages') {
       const [params] = args as unknown as [{ chat: ApiChat; messageIds: number[] }];
       if (params?.chat && params.messageIds?.some((id) => isRelayUiMessageId(id))) {
@@ -549,10 +798,104 @@ class SpidergramDesktopRuntime {
     }
 
     if (fnName === 'sendReaction') {
-      const [params] = args as unknown as [{ chat: ApiChat; messageId: number; reactions?: Array<{ type: string; emoticon?: string; documentId?: string }> }];
+      const [params] = args as unknown as [{ chat: ApiChat; messageId: number; reactions?: ApiReaction[] }];
       if (params?.chat && isRelayUiMessageId(params.messageId)) {
         await this.sendRelayReactionsForMessage(params.chat.id, params.messageId, params.reactions ?? []);
         return { handled: true, response: undefined };
+      }
+      // v2.4 SpiderTags: local Saved Messages reaction tags without Premium
+      if (params?.chat && !this.isCurrentUserPremium && this.currentUserId !== 0n && params.chat.id === this.currentUserId.toString()) {
+        const keys = (params.reactions ?? [])
+          .map((r) => reactionToTagKey(r as { type: string; emoticon?: string; documentId?: string }))
+          .filter((k): k is string => Boolean(k));
+        const stored = await this.tags.setMessageTags(this.currentUserId, params.messageId, keys);
+        this.emitUpdate?.({
+          '@type': 'updateMessageReactions',
+          chatId: params.chat.id,
+          id: params.messageId,
+          reactions: {
+            areTags: true,
+            results: stored.map((k) => {
+              const rx = tagKeyToReaction(k)!;
+              return { reaction: rx, count: 1, chosenOrder: 0 };
+            }),
+          },
+        });
+        return { handled: true, response: undefined };
+      }
+    }
+
+    if (fnName === 'fetchSavedReactionTags' && !this.isCurrentUserPremium && this.currentUserId !== 0n) {
+      const list = this.tags.listAllTags(this.currentUserId);
+      return {
+        handled: true,
+        response: {
+          hash: '0',
+          tags: list.map((item) => ({
+            reaction: tagKeyToReaction(item.key)!,
+            count: item.count,
+            title: item.title,
+          })),
+        },
+      };
+    }
+
+    if (fnName === 'updateSavedReactionTag' && !this.isCurrentUserPremium && this.currentUserId !== 0n) {
+      const [params] = args as unknown as [{ reaction: ApiReaction; title?: string }];
+      const key = params?.reaction ? reactionToTagKey(params.reaction as { type: string; emoticon?: string; documentId?: string }) : undefined;
+      if (key) {
+        await this.tags.setTagTitle(this.currentUserId, key, params.title || '');
+        return { handled: true, response: true };
+      }
+    }
+
+    // v2.4 SpiderFolders: >10 chat folders stored locally (IDs >= 1000)
+    if (fnName === 'editChatFolder' && this.currentUserId !== 0n) {
+      const [params] = args as unknown as [{ id: number; folderUpdate: ApiChatFolder }];
+      const isLocal = params && (isSpiderLocalFolderId(params.id) || (!this.isCurrentUserPremium && this.serverFolderCount >= 10 && params.id > 10));
+      if (isLocal && params.folderUpdate) {
+        const saved = await this.folders.saveLocalFolder(this.currentUserId, params.folderUpdate as unknown as LocalFolderRecord);
+        this.emitUpdate?.({
+          '@type': 'updateChatFolder',
+          id: saved.id,
+          folder: saved as unknown as ApiChatFolder,
+        });
+        return { handled: true, response: undefined };
+      }
+    }
+
+    if (fnName === 'deleteChatFolder' && this.currentUserId !== 0n) {
+      const [id] = args as unknown as [number];
+      if (isSpiderLocalFolderId(id)) {
+        await this.folders.deleteLocalFolder(this.currentUserId, id);
+        this.emitUpdate?.({
+          '@type': 'updateChatFolder',
+          id,
+          folder: undefined,
+        });
+        return { handled: true, response: undefined };
+      }
+    }
+
+    if (fnName === 'sortChatFolders' && this.currentUserId !== 0n) {
+      const [ids] = args as unknown as [number[]];
+      if (Array.isArray(ids) && ids.some((id) => isSpiderLocalFolderId(id))) {
+        await this.folders.setFolderOrder(this.currentUserId, ids);
+        const serverOnly = ids.filter((id) => !isSpiderLocalFolderId(id));
+        if (serverOnly.length === 0) return { handled: true, response: undefined };
+        return { handled: false, args: [serverOnly] as unknown as MethodArgs<T> };
+      }
+    }
+
+    // v2.4 SpiderGifs: archive every saved GIF locally beyond Telegram's 200 cap
+    if (fnName === 'saveGif' && this.currentUserId !== 0n) {
+      const [params] = args as unknown as [{ gif?: ApiVideo; shouldUnsave?: boolean }];
+      if (params?.gif) {
+        if (params.shouldUnsave) {
+          void this.gifs.removeGif(this.currentUserId, params.gif.id);
+        } else {
+          void this.gifs.saveGif(this.currentUserId, params.gif as unknown as Record<string, unknown>);
+        }
       }
     }
 
@@ -560,6 +903,9 @@ class SpidergramDesktopRuntime {
       const [params] = args as unknown as [{ peer: ApiPeer; threadId?: number | string; action: { type: string } }];
       if (params?.peer) {
         const dialogId = safeToSpiderDialogId(params.peer.id);
+        if (this.ghost.shouldHideForChat(this.currentUserId, dialogId, GHOST_TYPING)) {
+          return { handled: true, response: undefined };
+        }
         const key = this.keyStore.currentForSending(this.currentUserId, dialogId);
         if (key && !this.telegramConnected) {
           const topicId = params.threadId && Number(params.threadId) > 0 ? BigInt(Number(params.threadId)) : 0n;
@@ -647,21 +993,96 @@ class SpidergramDesktopRuntime {
       }
     }
 
-    // Encrypt attachment if present (fail-closed!)
+    // Encrypt attachment if present (fail-closed, with SpiderParts >2GB splitting!)
     if (params.attachment) {
       return this.encryptAndSendAttachment(params, rest, key, dialogId, wireChat, threadId, extras, canPack, nextReplyInfo);
     }
 
-    // Fail-closed: block unencrypted poll/sticker/gif/contact/todo/richMessage/story/audio/dice until v2 encrypts them
-    if (
-      params.sticker || params.gif || params.poll || params.contact
-      || params.todo || params.richMessage || params.story || params.audio || params.dice
-    ) {
-      throw new Error('Spidergram: этот тип сообщения пока не отправляется в зашифрованный чат (будет в v2)');
+    // Encrypted contact (no file upload needed)
+    if (params.contact) {
+      const c = params.contact;
+      let contactUid = 0n;
+      try {
+        contactUid = c.userId ? BigInt(c.userId) : 0n;
+      } catch {
+        contactUid = 0n;
+      }
+      const descBytes = packMediaDescriptor({
+        kind: MEDIA_KIND_CONTACT,
+        flags: 0,
+        plainSize: 0n,
+        cipherSize: 0n,
+        realSize: -1n,
+        w: 0,
+        h: 0,
+        sizeType: '',
+        mime: '',
+        attributes: [],
+        lat: 0,
+        lon: 0,
+        accuracy: 0,
+        title: '',
+        address: '',
+        provider: '',
+        venueId: '',
+        venueType: '',
+        phone: c.phoneNumber || '',
+        firstName: c.firstName || '',
+        lastName: c.lastName || '',
+        vcard: '',
+        userId: contactUid,
+        caption: params.text || '',
+        entities: apiEntitiesToTl(params.entities),
+        extras,
+      });
+      const wire = sealEnvelope(key.aeadKey, key.keyId, CONTEXT_MESSAGE, wireChat, this.currentUserId, descBytes, true, canPack);
+      const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
+        ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
+        : undefined;
+      const nextParams = {
+        ...params,
+        contact: undefined,
+        text: wire,
+        entities: wireEntities,
+        replyInfo: nextReplyInfo,
+        noWebPage: true,
+        effectId: undefined,
+      };
+      return { handled: false as const, args: [nextParams, ...rest] as MethodArgs<'sendMessage'> };
     }
 
-    const plainText = params.text || '';
-    const tlEntities = apiEntitiesToTl(params.entities);
+    // Fail-closed: block types that still require Telegram server media unless encrypted
+    if (params.sticker || params.gif || params.story || params.audio || params.dice) {
+      throw new Error('Spidergram: этот тип медиа пока не отправляется в зашифрованный чат');
+    }
+
+    let plainText = params.text || '';
+    let tlEntities = apiEntitiesToTl(params.entities);
+
+    // v2.1: Encrypted polls (SpiderBoard)
+    if (params.poll) {
+      const { poll, fallbackText } = buildSpiderPollFromNewPoll(params.poll);
+      extras.poll = poll;
+      plainText = fallbackText;
+      tlEntities = [];
+    } else if (params.todo) {
+      // v2.1: Encrypted checklists (SpiderBoard)
+      const { tasks, fallbackText } = buildSpiderTasksFromNewTodo(params.todo);
+      extras.todo = tasks;
+      plainText = fallbackText;
+      tlEntities = [];
+    } else if (params.richMessage) {
+      // v2.1: Encrypted formatted messages (SpiderRich)
+      const richRaw = encodeRichMessageSafe(params.richMessage);
+      if (!richRaw) {
+        throw new Error('Spidergram: форматированное сообщение содержит внешние медиа или запрещённые кнопки');
+      }
+      extras.richRaw = richRaw;
+      if (!plainText) {
+        plainText = richMessageToPlainFallback(params.richMessage.blocks);
+      }
+    }
+
     const body = packBody(plainText, tlEntities, undefined, extras);
     const wire = sealEnvelope(key.aeadKey, key.keyId, CONTEXT_MESSAGE, wireChat, this.currentUserId, body, false, canPack);
     const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
@@ -690,7 +1111,22 @@ class SpidergramDesktopRuntime {
         });
         const wid = wireIdHex(wire);
         const uiId = this.allocateChronologicalRelayId(this.currentUserId, chat.id, wid, Number(nowSec));
-        this.emitSyntheticTextMessage(chat.id, uiId, Number(nowSec), plainText, params.entities, true, wid, true, replyToId);
+        const synthMsg: ApiMessage = {
+          id: uiId,
+          chatId: chat.id,
+          date: Number(nowSec),
+          isOutgoing: true,
+          senderId: this.currentUserId.toString(),
+          content: { text: { text: wire } },
+          replyInfo: replyToId ? { type: 'message', replyToMsgId: replyToId } : undefined,
+        };
+        this.decryptApiMessageInPlace(synthMsg, { relayOnly: true });
+        this.emitUpdate?.({
+          '@type': 'newMessage',
+          chatId: chat.id,
+          id: uiId,
+          message: synthMsg,
+        });
         return { handled: true as const, response: undefined };
       }
     }
@@ -714,6 +1150,9 @@ class SpidergramDesktopRuntime {
 
     const nextParams = {
       ...params,
+      poll: undefined,
+      todo: undefined,
+      richMessage: undefined,
       text: wire,
       entities: wireEntities,
       replyInfo: nextReplyInfo,
@@ -742,6 +1181,13 @@ class SpidergramDesktopRuntime {
     const att: ApiAttachment = params.attachment!;
     const blobResp = await fetch(att.blobUrl);
     const plainBytes = new Uint8Array(await blobResp.arrayBuffer());
+
+    // v2.1: Split oversized files (>2 GB, or partCipherLimitBytes in tests) into up to 10 SpiderParts
+    if (encryptedFileLength(BigInt(plainBytes.length)) > this.partCipherLimitBytes) {
+      return this.encryptAndSendMultipartAttachment(
+        params, rest, att, plainBytes, key, wireChat, threadId, extras, canPack, nextReplyInfo,
+      );
+    }
 
     let toEncrypt: Uint8Array = plainBytes;
     let realSize = -1n;
@@ -869,6 +1315,132 @@ class SpidergramDesktopRuntime {
       handled: false as const,
       args: [nextParams, ...rest] as MethodArgs<'sendMessage'>,
     };
+  }
+
+  /** Splits an oversized encrypted file into 2..10 SpiderParts album pieces (matches Android SpiderParts.java). */
+  private async encryptAndSendMultipartAttachment(
+    params: MethodArgs<'sendMessage'>[0],
+    rest: unknown[],
+    att: ApiAttachment,
+    plainBytes: Uint8Array,
+    key: SpiderChatKey,
+    wireChat: bigint,
+    threadId: bigint,
+    extras: SpiderExtras,
+    canPack: boolean,
+    nextReplyInfo: MethodArgs<'sendMessage'>[0]['replyInfo'],
+  ) {
+    const pieceMaxPlain = Number(largestFileForCipherLimit(this.partCipherLimitBytes));
+    const total = plainBytes.length;
+    const count = Math.ceil(total / pieceMaxPlain);
+    if (count > PARTS_MAX_COUNT) {
+      throw new Error(`Spidergram: файл слишком велик (максимум ${PARTS_MAX_COUNT} частей SpiderParts)`);
+    }
+
+    const partId = randomBytes(16);
+    const groupedId = String(Date.now());
+    const baseName = att.filename || 'file';
+    const mime = att.mimeType || 'application/octet-stream';
+
+    for (let i = 0; i < count; i++) {
+      const offset = i * pieceMaxPlain;
+      const slice = plainBytes.subarray(offset, Math.min(total, offset + pieceMaxPlain));
+      const pieceKey = randomBytes(32);
+      const cipherBytes = encryptFileBytes(slice, pieceKey);
+      const plainSize = BigInt(slice.length);
+      const cipherSize = encryptedFileLength(plainSize);
+      const part: SpiderPart = {
+        id: partId,
+        index: i,
+        count,
+        offset: BigInt(offset),
+        total: BigInt(total),
+      };
+      const pieceFileName = `${baseName}.${String(i + 1).padStart(3, '0')}`;
+      const descBytes = packMediaDescriptor({
+        kind: MEDIA_KIND_DOCUMENT,
+        flags: att.shouldSendAsSpoiler ? 1 : 0,
+        fileKey: pieceKey,
+        plainSize,
+        cipherSize,
+        realSize: -1n,
+        w: 0,
+        h: 0,
+        sizeType: '',
+        mime,
+        attributes: [{ type: 'filename', fileName: pieceFileName }],
+        lat: 0,
+        lon: 0,
+        accuracy: 0,
+        title: '',
+        address: '',
+        provider: '',
+        venueId: '',
+        venueType: '',
+        phone: '',
+        firstName: '',
+        lastName: '',
+        vcard: '',
+        userId: 0n,
+        caption: i === 0 ? (params.text || '') : '',
+        entities: i === 0 ? apiEntitiesToTl(params.entities) : [],
+        part,
+        extras: i === 0 ? extras : {},
+      });
+
+      const wire = sealEnvelope(key.aeadKey, key.keyId, CONTEXT_MESSAGE, wireChat, this.currentUserId, descBytes, true, canPack);
+      const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
+        ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
+        : undefined;
+
+      if (!this.telegramConnected) {
+        const id = this.auto.getIdentity(this.currentUserId);
+        const rawEnv = unwrapBytes(wire);
+        if (id && rawEnv) {
+          const objectId = await this.relay.uploadAttachment(cipherBytes);
+          await this.relay.sendItem(key, {
+            type: RELAY_TYPE_MESSAGE,
+            flags: RELAY_FLAG_RELAY_ONLY | RELAY_FLAG_OBJECT,
+            userId: this.currentUserId,
+            deviceId: id.bundle.deviceId,
+            date: BigInt(Math.floor(Date.now() / 1000)),
+            topicId: threadId,
+            replyTo: 0,
+            objectId,
+            objectSize: BigInt(cipherBytes.length),
+            envelope: rawEnv,
+          });
+        }
+        continue;
+      }
+
+      if (this.rawCallApi) {
+        const cipherBlob = new Blob([cipherBytes.slice().buffer], { type: 'application/octet-stream' });
+        const cipherBlobUrl = URL.createObjectURL(cipherBlob);
+        const pieceAttachment: ApiAttachment = {
+          blobUrl: cipherBlobUrl,
+          filename: 'spidergram',
+          mimeType: 'application/octet-stream',
+          size: cipherBytes.length,
+          shouldSendAsFile: true,
+          uniqueId: `${att.uniqueId || groupedId}_p${i}`,
+        };
+        const pieceParams = {
+          ...params,
+          text: wire,
+          entities: wireEntities,
+          attachment: pieceAttachment,
+          groupedId,
+          shouldGroupMessages: true,
+          replyInfo: i === 0 ? nextReplyInfo : undefined,
+          noWebPage: true,
+          effectId: undefined,
+        };
+        await this.rawCallApi('sendMessage', ...([pieceParams, ...rest] as MethodArgs<'sendMessage'>));
+      }
+    }
+
+    return { handled: true as const, response: undefined };
   }
 
   private async interceptEditMessage(args: MethodArgs<'editMessage'>) {
@@ -1045,6 +1617,21 @@ class SpidergramDesktopRuntime {
         if (isApiMessage(m)) this.decryptApiMessageInPlace(m);
       }
     }
+    // v2.4 SpiderFolders: merge local folders (id >= 1000) into fetchChatFolders response
+    if (fnName === 'fetchChatFolders' && this.currentUserId !== 0n && obj.byId && typeof obj.byId === 'object') {
+      const byId = obj.byId as Record<number, ApiChatFolder>;
+      const orderedIds = Array.isArray(obj.orderedIds) ? (obj.orderedIds as number[]) : [];
+      this.serverFolderCount = Object.keys(byId).length;
+      for (const lf of this.folders.listLocalFolders(this.currentUserId)) {
+        byId[lf.id] = lf as unknown as ApiChatFolder;
+        if (!orderedIds.includes(lf.id)) orderedIds.push(lf.id);
+      }
+    }
+    // v2.4 SpiderGifs: merge archived local GIFs directly into fetchSavedGifs response
+    if (fnName === 'fetchSavedGifs' && this.currentUserId !== 0n && Array.isArray(obj.gifs)) {
+      const serverGifs = obj.gifs as Array<Record<string, unknown>>;
+      obj.gifs = this.gifs.mergeFromServerSync(this.currentUserId, serverGifs);
+    }
   }
 
   // ---- Hook 3: onWorkerUpdate ----
@@ -1052,6 +1639,7 @@ class SpidergramDesktopRuntime {
   onWorkerUpdate(update: ApiUpdate): void {
     switch (update['@type']) {
       case 'updateCurrentUser':
+        this.isCurrentUserPremium = Boolean(update.currentUser?.isPremium);
         this.setCurrentUser(update.currentUser?.id);
         break;
       case 'updateConnectionState':
@@ -1162,6 +1750,17 @@ class SpidergramDesktopRuntime {
     // Enforce SpiderNoCopy on all messages of a protected private chat
     if (this.currentUserId !== 0n && dialogId > 0n && this.noCopy.isProtected(this.currentUserId, dialogId)) {
       msg.isProtected = true;
+    }
+
+    // Apply local Saved Messages tags (v2.4 SpiderTags) when user does not have Telegram Premium
+    if (!this.isCurrentUserPremium && this.currentUserId !== 0n && msg.chatId === this.currentUserId.toString()) {
+      const localTags = this.tags.getTagsForMessage(this.currentUserId, msg.id);
+      if (localTags.length > 0 && (!msg.reactions || msg.reactions.results.length === 0)) {
+        msg.reactions = {
+          areTags: true,
+          results: localTags.map((k) => ({ reaction: tagKeyToReaction(k)!, count: 1, chosenOrder: 0 })),
+        };
+      }
     }
 
     if (!rawText || !looksEncrypted(rawText) || this.currentUserId === 0n || dialogId === 0n) {
@@ -1658,6 +2257,80 @@ class SpidergramDesktopRuntime {
       undone: incompletedIds,
       items: [],
       removed: [],
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+    await this.relay.sendItem(key, {
+      type: RELAY_TYPE_BOARD,
+      flags: 0,
+      userId: this.currentUserId,
+      deviceId: id.bundle.deviceId,
+      date: BigInt(nowSec),
+      topicId: 0n,
+      replyTo: 0,
+      envelope: letter,
+    });
+    this.handleRelayBoard(this.currentUserId, dialogId, this.currentUserId, nowSec, letter);
+  }
+
+  private async sendEncryptedTodoAppend(
+    webChatId: string,
+    boardId: bigint,
+    items: Array<{ id: number; title: ApiFormattedText }>,
+  ): Promise<void> {
+    const dialogId = safeToSpiderDialogId(webChatId);
+    const key = this.keyStore.keysForChat(this.currentUserId, dialogId)[0];
+    const id = this.auto.getIdentity(this.currentUserId);
+    if (!key || !id || items.length === 0) return;
+    const letter = packBoardLetter({
+      op: LETTER_APPEND,
+      board: boardId,
+      options: [],
+      done: [],
+      undone: [],
+      items: items.map((it) => ({
+        id: it.id,
+        title: { text: it.title.text, entities: apiEntitiesToTl(it.title.entities) },
+      })),
+      removed: [],
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+    await this.relay.sendItem(key, {
+      type: RELAY_TYPE_BOARD,
+      flags: 0,
+      userId: this.currentUserId,
+      deviceId: id.bundle.deviceId,
+      date: BigInt(nowSec),
+      topicId: 0n,
+      replyTo: 0,
+      envelope: letter,
+    });
+    this.handleRelayBoard(this.currentUserId, dialogId, this.currentUserId, nowSec, letter);
+  }
+
+  private async sendEncryptedTodoEdit(
+    webChatId: string,
+    boardId: bigint,
+    newTodo: { todo: { title: ApiFormattedText; items: Array<{ id: number; title: ApiFormattedText }>; othersCanAppend?: boolean; othersCanComplete?: boolean } },
+  ): Promise<void> {
+    const dialogId = safeToSpiderDialogId(webChatId);
+    const key = this.keyStore.keysForChat(this.currentUserId, dialogId)[0];
+    const id = this.auto.getIdentity(this.currentUserId);
+    if (!key || !id) return;
+    const prevView = this.boards.getTasksView(this.currentUserId, boardId);
+    const { tasks } = buildSpiderTasksFromNewTodo(newTodo);
+    const nextIds = new Set(tasks.items.map((it) => it.id));
+    const removed = prevView
+      ? prevView.items.map((it) => it.id).filter((oldId) => !nextIds.has(oldId))
+      : [];
+    const letter = packBoardLetter({
+      op: LETTER_EDITION,
+      board: boardId,
+      options: [],
+      done: [],
+      undone: [],
+      items: [],
+      tasks,
+      removed,
     });
     const nowSec = Math.floor(Date.now() / 1000);
     await this.relay.sendItem(key, {

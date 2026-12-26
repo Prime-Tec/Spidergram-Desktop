@@ -33,6 +33,11 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
     await spidergramRuntime.toggleChatEncryption(chatId, threadId, peer);
   };
 
+  const handleToggleNoCopy = async () => {
+    const res = await spidergramRuntime.toggleNoCopy(chatId, peer);
+    setStatusMsg(res.message);
+  };
+
   const handleImport = async () => {
     if (!importInput.trim()) return;
     const ok = await spidergramRuntime.importManualKey(chatId, importInput.trim());
@@ -93,10 +98,30 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
           </button>
         </div>
 
-        {state.isNoCopyProtected && (
-          <div className="spider-hint" style="color:#e53935;font-weight:500;">
-            🛡 Включён запрет копирования, пересылки и снимков экрана
-            {state.noCopyByMe && state.noCopyByThem ? ' (обоими)' : state.noCopyByMe ? ' (вами)' : ' (собеседником)'}.
+        {state.isPrivateChat && (
+          <div className="spider-section">
+            <div className="spider-row">
+              <div>
+                <strong>🛡 Запрет копирования и пересылки</strong>
+                <div className="spider-hint">
+                  {state.isNoCopyProtected
+                    ? `Включён${state.noCopyByMe && state.noCopyByThem ? ' обоими' : state.noCopyByMe ? ' вами' : ' собеседником'} (защита окна Windows активна).`
+                    : 'Без Premium и без уведомления Telegram: запрещает копирование, пересылку и снимки экрана.'}
+                </div>
+                {state.noCopyByMe && !state.peerSupportsNoCopy && state.devices.length > 1 && (
+                  <div className="spider-hint" style="color:#e65100;">
+                    Собеседнику нужно обновить Spidergram: в старой версии запрет у него не сработает.
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                className={state.noCopyByMe ? 'spider-btn danger' : 'spider-btn secondary'}
+                onClick={handleToggleNoCopy}
+              >
+                {state.noCopyByMe ? 'Снять мой запрет' : 'Запретить'}
+              </button>
+            </div>
           </div>
         )}
 

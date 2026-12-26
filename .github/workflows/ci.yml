@@ -77,19 +77,21 @@ jobs:
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
           git config --global url."https://github.com/".insteadOf "git@github.com:"
 
-      - name: Cache npm
+      - name: Rust check (always verifies DPAPI, Relay HTTPS, Protection)
+        working-directory: tauri
+        run: cargo check --all-targets
+
+      - name: Cache npm (only for full production .exe build)
+        if: env.HAS_API_CREDS == 'true'
         uses: actions/cache@v4
         with:
           path: ~/AppData/Local/npm-cache
           key: ${{ runner.os }}-npm-${{ hashFiles('package-lock.json') }}
           restore-keys: ${{ runner.os }}-npm-
 
-      - name: Install dependencies
+      - name: Install dependencies (only for full production .exe build)
+        if: env.HAS_API_CREDS == 'true'
         run: npm ci --no-audit --no-fund
-
-      - name: Rust check (always verifies DPAPI, Relay HTTPS, Protection)
-        working-directory: tauri
-        run: cargo check --all-targets
 
       - name: Build Windows Installer & Portable EXE
         if: env.HAS_API_CREDS == 'true'

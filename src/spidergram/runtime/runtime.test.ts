@@ -144,12 +144,10 @@ describe('SpidergramDesktopRuntime v1 integration', () => {
       expect(opened.media).toBe(false);
     }
 
-    // 2. Fail-closed on unsupported v1 send types
+    // 2. Fail-closed on unsupported media types (sticker/dice), while v2.1 encrypts poll/todo/rich/contact
     await expect(spidergramRuntime.beforeCallApi('sendMessage', [{
       chat,
-      poll: {
-        summary: { question: { text: 'Q' }, answers: [{ option: '0', text: { text: 'A' } }] },
-      },
+      dice: '🎲',
     } as never])).rejects.toThrow(/Spidergram/);
 
     // 3. Incoming SpiderRich + SpiderNoCopy + quote + forward + effect
@@ -466,5 +464,345 @@ describe('SpidergramDesktopRuntime v1 integration', () => {
     }
 
     sendItemSpy.mockRestore();
+  });
+
+  it('v2.1 sends encrypted polls, checklists (with append/edit), rich messages, contacts, noCopy toggle, and SpiderParts split', async () => {
+    const updates: ApiUpdate[] = [];
+    const sentCalls: Array<{ fn: string; params: Record<string, unknown> }> = [];
+    spidergramRuntime.registerUpdateEmitter((u) => updates.push(u));
+    spidergramRuntime.registerRawApiCaller(async (fn, ...callArgs) => {
+      sentCalls.push({ fn, params: (callArgs[0] ?? {}) as Record<string, unknown> });
+      return undefined;
+    });
+
+    const ownerUid = 800001n;
+    const peerUid = 800002n;
+    const peerChatId = peerUid.toString();
+    const chat = makeDummyChat(peerChatId);
+
+    spidergramRuntime.setCurrentUser(ownerUid.toString());
+    await spidergramRuntime.ensureLoaded();
+    await spidergramRuntime.auto.ensureIdentity(ownerUid);
+    await spidergramRuntime.keyStore.generate(ownerUid, peerUid);
+    spidergramRuntime.onWorkerUpdate({
+      '@type': 'updateConnectionState',
+      connectionState: 'connectionStateReady',
+    });
+
+    const sendItemSpy = vi.spyOn(spidergramRuntime.relay, 'sendItem').mockResolvedValue(true);
+
+    // 1. Send encrypted poll -> decrypt it as receiver
+    const pollSend = await spidergramRuntime.beforeCallApi('sendMessage', [{
+      chat,
+      poll: {
+        summary: {
+          id: '0',
+          hash: '0',
+          isPublic: true,
+          question: { text: 'Какой язык?' },
+          answers: [
+            { option: serializeOptionBytes(new Uint8Array([1])), text: { text: 'Rust' } },
+            { option: serializeOptionBytes(new Uint8Array([2])), text: { text: 'TypeScript' } },
+          ],
+        },
+      },
+    }]);
+    expect(pollSend.handled).toBe(false);
+    if (!pollSend.handled) {
+      expect(pollSend.args[0].poll).toBeUndefined();
+      expect(looksEncrypted(pollSend.args[0].text!)).toBe(true);
+      const recvPoll: ApiMessage = {
+        id: 201,
+        chatId: peerChatId,
+        date: 1700000200,
+        isOutgoing: true,
+        senderId: ownerUid.toString(),
+        content: { text: { text: pollSend.args[0].text! } },
+      };
+      expect(spidergramRuntime.decryptApiMessageInPlace(recvPoll)).toBe(true);
+      expect(recvPoll.content.pollId).toMatch(/^spider:/);
+    }
+
+    // 2. Send encrypted checklist -> decrypt -> appendTodoList -> editTodo
+    const todoSend = await spidergramRuntime.beforeCallApi('sendMessage', [{
+      chat,
+      todo: {
+        todo: {
+          title: { text: 'План v2' },
+          items: [{ id: 1, title: { text: 'Опросы' } }],
+          othersCanAppend: true,
+          othersCanComplete: true,
+        },
+      },
+    }]);
+    expect(todoSend.handled).toBe(false);
+    if (!todoSend.handled) {
+      expect(todoSend.args[0].todo).toBeUndefined();
+      const recvTodo: ApiMessage = {
+        id: 202,
+        chatId: peerChatId,
+        date: 1700000201,
+        isOutgoing: true,
+        senderId: ownerUid.toString(),
+        content: { text: { text: todoSend.args[0].text! } },
+      };
+      expect(spidergramRuntime.decryptApiMessageInPlace(recvTodo)).toBe(true);
+      expect(recvTodo.content.todo?.todo.title.text).toBe('План v2');
+
+      const appRes = await spidergramRuntime.beforeCallApi('appendTodoList', [{
+        chat,
+        message: recvTodo,
+        items: [{ id: 2, title: { text: 'Чек-листы' } }],
+      }]);
+      expect(appRes.handled).toBe(true);
+
+      const editRes = await spidergramRuntime.beforeCallApi('editTodo', [{
+        chat,
+        message: recvTodo,
+        todo: {
+          todo: {
+            title: { text: 'План v2 обновлён' },
+            items: [{ id: 1, title: { text: 'Опросы готовы' } }],
+            othersCanAppend: true,
+            othersCanComplete: true,
+          },
+        },
+      }]);
+      expect(editRes.handled).toBe(true);
+    }
+
+    // 3. Send encrypted RichMessage -> decrypt
+    const richSend = await spidergramRuntime.beforeCallApi('sendMessage', [{
+      chat,
+      richMessage: {
+        blocks: [
+          { type: 'heading2', text: { type: 'plain', text: 'Секретный отчёт' } },
+          { type: 'paragraph', text: { type: 'plain', text: 'Всё работает без Premium' } },
+        ],
+      },
+    }]);
+    expect(richSend.handled).toBe(false);
+    if (!richSend.handled) {
+      expect(richSend.args[0].richMessage).toBeUndefined();
+      const recvRich: ApiMessage = {
+        id: 203,
+        chatId: peerChatId,
+        date: 1700000202,
+        isOutgoing: true,
+        senderId: ownerUid.toString(),
+        content: { text: { text: richSend.args[0].text! } },
+      };
+      expect(spidergramRuntime.decryptApiMessageInPlace(recvRich)).toBe(true);
+      expect(recvRich.content.richMessage?.blocks).toHaveLength(2);
+    }
+
+    // 4. Send encrypted contact -> decrypt
+    const contactSend = await spidergramRuntime.beforeCallApi('sendMessage', [{
+      chat,
+      contact: {
+        mediaType: 'contact',
+        phoneNumber: '+79990001122',
+        firstName: 'Иван',
+        lastName: 'Тест',
+        userId: '123456',
+      },
+    }]);
+    expect(contactSend.handled).toBe(false);
+    if (!contactSend.handled) {
+      expect(contactSend.args[0].contact).toBeUndefined();
+      const recvContact: ApiMessage = {
+        id: 204,
+        chatId: peerChatId,
+        date: 1700000203,
+        isOutgoing: true,
+        senderId: ownerUid.toString(),
+        content: { text: { text: contactSend.args[0].text! } },
+      };
+      expect(spidergramRuntime.decryptApiMessageInPlace(recvContact)).toBe(true);
+      expect(recvContact.content.contact?.phoneNumber).toBe('+79990001122');
+    }
+
+    // 5. Toggle SpiderNoCopy on & off
+    sentCalls.length = 0;
+    const ncOn = await spidergramRuntime.toggleNoCopy(peerChatId, chat);
+    expect(ncOn.ok).toBe(true);
+    expect(spidergramRuntime.isChatNoCopyProtected(peerChatId)).toBe(true);
+    expect(sentCalls.some((c) => c.fn === 'sendMessage' && looksEncrypted(String(c.params.text || '')))).toBe(true);
+
+    const ncOff = await spidergramRuntime.toggleNoCopy(peerChatId, chat);
+    expect(ncOff.ok).toBe(true);
+    expect(spidergramRuntime.isChatNoCopyProtected(peerChatId)).toBe(false);
+
+    // 6. SpiderParts multi-part file split (override limit to 4096 bytes for test)
+    const bigPlain = new Uint8Array(9500);
+    for (let i = 0; i < bigPlain.length; i++) bigPlain[i] = (i * 31) & 0xff;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(bigPlain)) as typeof fetch;
+    spidergramRuntime.setPartCipherLimitForTests(4096n);
+    sentCalls.length = 0;
+    try {
+      const splitRes = await spidergramRuntime.beforeCallApi('sendMessage', [{
+        chat,
+        text: 'Большой архив',
+        attachment: {
+          blobUrl: 'blob:mock-big-file',
+          filename: 'backup.tar',
+          mimeType: 'application/x-tar',
+          size: bigPlain.length,
+          shouldSendAsFile: true,
+        },
+      }]);
+      expect(splitRes.handled).toBe(true);
+      const pieceCalls = sentCalls.filter((c) => c.fn === 'sendMessage');
+      expect(pieceCalls.length).toBeGreaterThanOrEqual(3);
+      expect(pieceCalls.every((c) => looksEncrypted(String(c.params.text || '')))).toBe(true);
+
+      // Verify all pieces decrypt & reassemble back to exact bigPlain
+      const pieceMsgs: ApiMessage[] = pieceCalls.map((c, idx) => ({
+        id: 300 + idx,
+        chatId: peerChatId,
+        date: 1700000300 + idx,
+        isOutgoing: true,
+        senderId: ownerUid.toString(),
+        content: {
+          text: { text: String(c.params.text) },
+          document: { mediaType: 'document', id: `split_${idx}`, fileName: 'spidergram', size: 1000, mimeType: 'application/octet-stream' },
+        },
+      }));
+      for (const pm of pieceMsgs) {
+        expect(spidergramRuntime.decryptApiMessageInPlace(pm)).toBe(true);
+      }
+      expect(pieceMsgs[0].content.document?.fileName).toContain('часть 1/');
+    } finally {
+      globalThis.fetch = origFetch;
+      spidergramRuntime.setPartCipherLimitForTests(0n);
+      sendItemSpy.mockRestore();
+    }
+  });
+
+  it('v2.2 Ghost Mode suppresses online, typing, reads, and stories with per-chat exceptions and flush-on-reply', async () => {
+    const rawCalls: Array<{ fn: string; args: unknown[] }> = [];
+    spidergramRuntime.registerRawApiCaller(async (fn, ...args) => {
+      rawCalls.push({ fn, args });
+      return undefined;
+    });
+    const uid = 900001n;
+    const peerId = '900002';
+    const chat = makeDummyChat(peerId);
+    spidergramRuntime.setCurrentUser(uid.toString());
+    await spidergramRuntime.ensureLoaded();
+    spidergramRuntime.setOpenChat(peerId);
+    spidergramRuntime.onWorkerUpdate({ '@type': 'updateChat', id: peerId, chat });
+
+    // Enable Ghost Mode
+    await spidergramRuntime.ghost.setEnabled(true);
+
+    // Online suppressed
+    const onlineRes = await spidergramRuntime.beforeCallApi('updateIsOnline', [true]);
+    expect(onlineRes.handled).toBe(true);
+    const offlineRes = await spidergramRuntime.beforeCallApi('updateIsOnline', [false]);
+    expect(offlineRes.handled).toBe(false);
+
+    // Stories suppressed
+    const storyRes = await spidergramRuntime.beforeCallApi('viewStory', [{ peer: chat, storyId: 10 }]);
+    expect(storyRes.handled).toBe(true);
+    const storyReadRes = await spidergramRuntime.beforeCallApi('markStoryRead', [{ peer: chat, storyId: 10 }]);
+    expect(storyReadRes.handled).toBe(true);
+
+    // Typing suppressed
+    const typingRes = await spidergramRuntime.beforeCallApi('sendMessageAction', [{ peer: chat, action: { type: 'typing' } }]);
+    expect(typingRes.handled).toBe(true);
+
+    // Read receipt withheld & stored locally
+    const readRes = await spidergramRuntime.beforeCallApi('markMessageListRead', [{ chat, threadId: -1, maxId: 555 }]);
+    expect(readRes.handled).toBe(true);
+    expect(spidergramRuntime.ghost.getHeldRead(uid, 900002n)).toBe(555);
+
+    // Replying flushes held read receipt when tellOnAnswer is true
+    rawCalls.length = 0;
+    await spidergramRuntime.beforeCallApi('sendMessage', [{ chat, text: 'Привет' }]);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(rawCalls.some((c) => c.fn === 'markMessageListRead')).toBe(true);
+
+    // Per-chat bypass allows typing and reads in that chat
+    await spidergramRuntime.toggleCurrentChatGhostBypass();
+    const typingAllowed = await spidergramRuntime.beforeCallApi('sendMessageAction', [{ peer: chat, action: { type: 'typing' } }]);
+    expect(typingAllowed.handled).toBe(false);
+
+    await spidergramRuntime.ghost.setEnabled(false);
+  });
+
+  it('v2.4 local power features: Saved Messages tags, >10 local folders, and unlimited GIF archive', async () => {
+    const updates: ApiUpdate[] = [];
+    spidergramRuntime.registerUpdateEmitter((u) => updates.push(u));
+    const uid = 950001n;
+    const selfChat = makeDummyChat(uid.toString());
+    spidergramRuntime.onWorkerUpdate({
+      '@type': 'updateCurrentUser',
+      currentUser: { id: uid.toString(), isPremium: false } as never,
+    });
+    await spidergramRuntime.ensureLoaded();
+
+    // 1. SpiderTags: tag Saved Messages without Premium + rename tag + fetchSavedReactionTags
+    const tagSend = await spidergramRuntime.beforeCallApi('sendReaction', [{
+      chat: selfChat,
+      messageId: 777,
+      reactions: [{ type: 'emoji', emoticon: '⭐' }, { type: 'emoji', emoticon: '🔥' }],
+    }]);
+    expect(tagSend.handled).toBe(true);
+    const renameRes = await spidergramRuntime.beforeCallApi('updateSavedReactionTag', [{
+      reaction: { type: 'emoji', emoticon: '⭐' },
+      title: 'Важное',
+    }]);
+    expect(renameRes.handled).toBe(true);
+    const fetchedTags = await spidergramRuntime.beforeCallApi('fetchSavedReactionTags', [{}]);
+    expect(fetchedTags.handled).toBe(true);
+    if (fetchedTags.handled) {
+      const resp = fetchedTags.response as { tags: Array<{ title?: string; count: number }> };
+      expect(resp.tags.some((t) => t.title === 'Важное' && t.count === 1)).toBe(true);
+    }
+    const savedMsg: ApiMessage = {
+      id: 777,
+      chatId: selfChat.id,
+      date: 1700000500,
+      isOutgoing: true,
+      content: { text: { text: 'Заметка' } },
+    };
+    spidergramRuntime.decryptApiMessageInPlace(savedMsg);
+    expect(savedMsg.reactions?.results).toHaveLength(2);
+
+    // 2. SpiderFolders: create local folder ID >= 1000, merge in fetchChatFolders, delete locally
+    const createFolderRes = await spidergramRuntime.beforeCallApi('editChatFolder', [{
+      id: 1000,
+      folderUpdate: {
+        id: 1000,
+        title: { text: 'Работа #11' },
+        includedChatIds: ['123'],
+        excludedChatIds: [],
+      },
+    }]);
+    expect(createFolderRes.handled).toBe(true);
+    const serverResp: { byId: Record<number, unknown>; orderedIds: number[] } = {
+      byId: { 2: { id: 2, title: { text: 'Личное' } } },
+      orderedIds: [0, 2],
+    };
+    spidergramRuntime.afterCallApi('fetchChatFolders', [], serverResp);
+    expect(serverResp.byId[1000]).toBeDefined();
+    expect(serverResp.orderedIds).toContain(1000);
+
+    const delRes = await spidergramRuntime.beforeCallApi('deleteChatFolder', [1000]);
+    expect(delRes.handled).toBe(true);
+
+    // 3. SpiderGifs: local archive preserves GIFs that fall off Telegram's 200-GIF list
+    await spidergramRuntime.beforeCallApi('saveGif', [{
+      gif: { id: 'old_gif_1', mediaType: 'video', fileName: 'cat.mp4', size: 100, mimeType: 'video/mp4', duration: 2 } as never,
+    }]);
+    await new Promise((r) => setTimeout(r, 10));
+    const gifsResp = {
+      hash: '1',
+      gifs: [{ id: 'new_gif_2', mediaType: 'video', fileName: 'dog.mp4', size: 200, mimeType: 'video/mp4', duration: 3 }],
+    };
+    spidergramRuntime.afterCallApi('fetchSavedGifs', [{}], gifsResp);
+    expect(gifsResp.gifs.map((g) => g.id)).toEqual(['new_gif_2', 'old_gif_1']);
   });
 });

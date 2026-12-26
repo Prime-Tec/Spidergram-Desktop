@@ -38,6 +38,7 @@ import SearchInput from '../../ui/SearchInput';
 import ShowTransition from '../../ui/ShowTransition';
 import ConnectionStatusOverlay from '../ConnectionStatusOverlay';
 import StatusButton from './StatusButton';
+import SpiderGhostButton from '../../../spidergram/ui/SpiderGhostButton';
 
 import './LeftMainHeader.scss';
 
@@ -284,6 +285,7 @@ const LeftMainHeader = ({
             canShow={withStoryToggler}
           />
         </SearchInput>
+        <SpiderGhostButton />
         {isCurrentUserPremium && <StatusButton />}
         {hasPasscode && (
           <Button

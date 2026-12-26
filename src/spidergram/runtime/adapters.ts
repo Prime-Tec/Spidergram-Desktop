@@ -8,6 +8,8 @@ import type {
   ApiMessageForwardInfo,
   ApiMessagePoll,
   ApiMediaTodo,
+  ApiNewMediaTodo,
+  ApiNewPoll,
   ApiPollAnswer,
   ApiPollResult,
   ApiReplyInfo,
@@ -17,7 +19,8 @@ import type {
 import { ApiMessageEntityTypes } from '../../api/types';
 import { pathBytesToSvg } from '../../api/gramjs/apiBuilders/pathBytesToSvg';
 
-import { concatBytes, fromHex, toBase64, toHex } from '../core/bytes';
+import { concatBytes, fromHex, readBe64, toBase64, toHex } from '../core/bytes';
+import { randomBytes } from '../core/crypto';
 import { decodeRichMessageSafe } from '../core/rich';
 export { decodeRichMessageSafe };
 
@@ -67,7 +70,9 @@ import {
   type SpiderForward,
   type SpiderMediaDescriptor,
   type SpiderPart,
+  type SpiderPoll,
   type SpiderQuote,
+  type SpiderTasks,
   TASKS_FLAG_APPEND,
   TASKS_FLAG_COMPLETE,
 } from '../core/formats';
@@ -312,6 +317,85 @@ export function buildApiPollFromSpider(view: BoardPollView, isCreator: boolean):
       solutionEntities: poll.solutionEntities.length > 0 ? tlEntitiesToApi(poll.solutionEntities) : undefined,
     },
   };
+}
+
+export function buildSpiderPollFromNewPoll(newPoll: ApiNewPoll): { poll: SpiderPoll; fallbackText: string } {
+  const { summary } = newPoll;
+  let flags = 0;
+  if (summary.isPublic) flags |= POLL_FLAG_PUBLIC;
+  if (summary.isMultipleChoice) flags |= POLL_FLAG_MULTIPLE;
+  if (summary.isQuiz) flags |= POLL_FLAG_QUIZ;
+  if (summary.canAddAnswers) flags |= POLL_FLAG_OPEN;
+  if (summary.isRevoteDisabled) flags |= POLL_FLAG_ONCE;
+  if (summary.shouldShuffleAnswers) flags |= POLL_FLAG_SHUFFLE;
+  if (summary.shouldHideResultsUntilClose) flags |= POLL_FLAG_HIDE;
+
+  const options = summary.answers.map((a, idx) => {
+    const rawOpt = a.option ? deserializeOptionBytes(a.option) : new Uint8Array([idx + 1]);
+    return {
+      option: rawOpt.length > 0 ? rawOpt : new Uint8Array([idx + 1]),
+      text: {
+        text: a.text.text,
+        entities: apiEntitiesToTl(a.text.entities),
+      },
+    };
+  });
+
+  const correct: Uint8Array[] = (newPoll.correctAnswers || [])
+    .map((idx) => options[idx]?.option)
+    .filter((o): o is Uint8Array => Boolean(o));
+
+  const nonce = BigInt.asIntN(64, readBe64(randomBytes(8), 0));
+  const poll: SpiderPoll = {
+    nonce: nonce === 0n ? 1n : nonce,
+    flags,
+    question: {
+      text: summary.question.text,
+      entities: apiEntitiesToTl(summary.question.entities),
+    },
+    options,
+    correct,
+    solution: newPoll.solution || '',
+    solutionEntities: apiEntitiesToTl(newPoll.solutionEntities),
+    closePeriod: summary.closePeriod || 0,
+    closeDate: summary.closeDate || 0,
+    total: 0,
+    caption: '',
+    captionEntities: [],
+  };
+
+  const lines = [`📊 ${summary.question.text}`];
+  summary.answers.forEach((a, i) => lines.push(`${i + 1}. ${a.text.text}`));
+  return { poll, fallbackText: lines.join('\n') };
+}
+
+export function buildSpiderTasksFromNewTodo(newTodo: ApiNewMediaTodo): { tasks: SpiderTasks; fallbackText: string } {
+  const { todo } = newTodo;
+  let flags = 0;
+  if (todo.othersCanAppend) flags |= TASKS_FLAG_APPEND;
+  if (todo.othersCanComplete) flags |= TASKS_FLAG_COMPLETE;
+
+  const nonce = BigInt.asIntN(64, readBe64(randomBytes(8), 0));
+  const tasks: SpiderTasks = {
+    nonce: nonce === 0n ? 1n : nonce,
+    flags,
+    title: {
+      text: todo.title.text,
+      entities: apiEntitiesToTl(todo.title.entities),
+    },
+    items: todo.items.map((it, idx) => ({
+      id: it.id || idx + 1,
+      title: {
+        text: it.title.text,
+        entities: apiEntitiesToTl(it.title.entities),
+      },
+    })),
+    done: [],
+  };
+
+  const lines = [`☑️ ${todo.title.text}`];
+  todo.items.forEach((it) => lines.push(`• ${it.title.text}`));
+  return { tasks, fallbackText: lines.join('\n') };
 }
 
 export function buildApiTodoFromSpider(view: BoardTasksView): ApiMediaTodo {
