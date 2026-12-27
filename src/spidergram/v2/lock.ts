@@ -50,7 +50,7 @@ function defaultWebLockProvider(): AccountLockProvider['acquireWebLock'] {
       ).catch(() => {
         if (!resolved) {
           resolved = true;
-          resolve(() => undefined);
+          resolve(undefined);
         }
       });
     });
@@ -238,8 +238,8 @@ export class AccountCoreLock {
     this.unloadHandler = () => {
       void this.release();
     };
-    window.addEventListener('beforeunload', this.unloadHandler);
     window.addEventListener('pagehide', this.unloadHandler);
+    window.addEventListener('unload', this.unloadHandler);
   }
 
   async release(): Promise<void> {
@@ -247,8 +247,8 @@ export class AccountCoreLock {
     this.closed = true;
     this.clearStandbyTimer();
     if (typeof window !== 'undefined' && this.unloadHandler) {
-      window.removeEventListener('beforeunload', this.unloadHandler);
       window.removeEventListener('pagehide', this.unloadHandler);
+      window.removeEventListener('unload', this.unloadHandler);
       this.unloadHandler = undefined;
     }
     const wasLeader = this.held;

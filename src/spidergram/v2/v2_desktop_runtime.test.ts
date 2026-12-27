@@ -178,6 +178,9 @@ describe('Step 3.2: Desktop v2 crash safety at EVERY write point (before & after
           }
           return { id: 999 };
         }
+        if (method === 'fetchMessages') {
+          return { messages: [] };
+        }
         return undefined;
       });
       fresh.setCurrentUser(aliceUid.toString());

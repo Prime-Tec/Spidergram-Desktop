@@ -141,6 +141,7 @@ export async function fetchChats({
   archived,
   withPinned,
   lastLocalServiceMessageId,
+  throwOnError,
 }: {
   limit: number;
   offsetDate?: number;
@@ -149,8 +150,10 @@ export async function fetchChats({
   archived?: boolean;
   withPinned?: boolean;
   lastLocalServiceMessageId?: number;
+  throwOnError?: boolean;
 }): Promise<ChatListData | undefined> {
   const peer = (offsetPeer && buildInputPeer(offsetPeer.id, offsetPeer.accessHash)) || new GramJs.InputPeerEmpty();
+  const reqParams = throwOnError ? { shouldThrow: true } : undefined;
   const [result, resultPinned] = await Promise.all([
     invokeRequest(new GramJs.messages.GetDialogs({
       hash: DEFAULT_PRIMITIVES.BIGINT,
@@ -160,10 +163,10 @@ export async function fetchChats({
       offsetDate: offsetDate ?? DEFAULT_PRIMITIVES.INT,
       folderId: archived ? ARCHIVED_FOLDER_ID : undefined,
       excludePinned: withPinned || undefined,
-    })),
+    }), reqParams),
     withPinned ? invokeRequest(new GramJs.messages.GetPinnedDialogs({
       folderId: archived ? ARCHIVED_FOLDER_ID : ALL_FOLDER_ID,
-    })) : undefined,
+    }), reqParams) : undefined,
   ]);
 
   if (!result || result instanceof GramJs.messages.DialogsNotModified) {

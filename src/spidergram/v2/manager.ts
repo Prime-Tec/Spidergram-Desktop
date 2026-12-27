@@ -89,6 +89,7 @@ const META_CATCHUP_CURSOR_PREFIX = 'catchup_cur:';
 const META_SENDABLE_SEQ_PREFIX = 'v2_sendable_seq:';
 
 export type EpochSendReady = 'SENDABLE' | 'KEYS_PENDING' | 'NO_KEY';
+export type V2PeerResolveResult = 'OK' | 'TRANSIENT' | 'PERMANENT';
 
 export interface V2RelayBox {
   readonly epochHex: string;
@@ -158,8 +159,8 @@ export interface V2ManagerTransport {
   pollDialogRelayForKeys(ownerUid: bigint, dialogId: bigint): Promise<void>;
   /** Wakes relay polling for fresh syncGeneration pass. */
   wakeRelay(): void;
-  /** Ensures Telegram peer/access_hash is loaded before history pagination. Returns false if permanently unknown. */
-  ensureDialogPeerResolved?(ownerUid: bigint, dialogId: bigint): Promise<boolean>;
+  /** Ensures Telegram peer/access_hash is loaded before history pagination, distinguishing transient errors from permanent missing dialogs. */
+  ensureDialogPeerResolved?(ownerUid: bigint, dialogId: bigint): Promise<V2PeerResolveResult>;
   /** Fetches one page of Telegram chat history for catch-up / UNKNOWN_EPOCH key search. */
   fetchDialogHistoryPage?(
     ownerUid: bigint,
@@ -178,6 +179,8 @@ export interface V2ManagerTransport {
   onPendingMessagesDecrypted?(ownerUid: bigint, dialogId: bigint, items: V2DecryptedPendingItem[]): void;
   /** Called when leadership changes across windows/processes for this account. */
   onLeadershipChanged?(ownerUid: bigint, isLeader: boolean): void;
+  /** Optional callback fired when SpiderV2Manager shuts down (e.g. closing cross-window channels). */
+  onShutdown?(): void;
 }
 
 interface PendingOutboxDispatch {
@@ -189,30 +192,71 @@ interface PendingOutboxDispatch {
 
 interface CatchupCursor {
   targetSinceUnix: number;
-  offsetId: number;
+  downOffsetId: number;
+  highWaterId: number;
+  topOffsetId: number;
+  topMaxId: number;
   startedAtSec: number;
   totalPages: number;
 }
 
 function serializeCatchupCursor(c: CatchupCursor): string {
-  return `${c.targetSinceUnix}:${c.offsetId}:${c.startedAtSec}:${c.totalPages}`;
+  return `${c.targetSinceUnix}:${c.downOffsetId}:${c.highWaterId}:${c.topOffsetId}:${c.topMaxId}:${c.startedAtSec}:${c.totalPages}`;
 }
 
 function parseCatchupCursor(raw: string | undefined): CatchupCursor | undefined {
   if (!raw) return undefined;
   const parts = raw.split(':');
-  if (parts.length !== 4) return undefined;
-  const targetSinceUnix = Number(parts[0]);
-  const offsetId = Number(parts[1]);
-  const startedAtSec = Number(parts[2]);
-  const totalPages = Number(parts[3]);
-  if (!Number.isFinite(targetSinceUnix) || targetSinceUnix < 0
-    || !Number.isInteger(offsetId) || offsetId <= 0
-    || !Number.isFinite(startedAtSec) || startedAtSec <= 0
-    || !Number.isInteger(totalPages) || totalPages < 0) {
-    return undefined;
+  if (parts.length === 7) {
+    const targetSinceUnix = Number(parts[0]);
+    const downOffsetId = Number(parts[1]);
+    const highWaterId = Number(parts[2]);
+    const topOffsetId = Number(parts[3]);
+    const topMaxId = Number(parts[4]);
+    const startedAtSec = Number(parts[5]);
+    const totalPages = Number(parts[6]);
+    if (!Number.isFinite(targetSinceUnix) || targetSinceUnix < 0
+      || !Number.isInteger(downOffsetId) || downOffsetId <= 0
+      || !Number.isInteger(highWaterId) || highWaterId < 0
+      || !Number.isInteger(topOffsetId) || topOffsetId < 0
+      || !Number.isInteger(topMaxId) || topMaxId < 0
+      || !Number.isFinite(startedAtSec) || startedAtSec <= 0
+      || !Number.isInteger(totalPages) || totalPages < 0) {
+      return undefined;
+    }
+    return {
+      targetSinceUnix,
+      downOffsetId,
+      highWaterId: highWaterId > 0 ? highWaterId : downOffsetId,
+      topOffsetId,
+      topMaxId,
+      startedAtSec,
+      totalPages,
+    };
   }
-  return { targetSinceUnix, offsetId, startedAtSec, totalPages };
+  // Backward-compatible upgrade from legacy 4-field cursor `targetSince:offsetId:startedAt:totalPages`
+  if (parts.length === 4) {
+    const targetSinceUnix = Number(parts[0]);
+    const downOffsetId = Number(parts[1]);
+    const startedAtSec = Number(parts[2]);
+    const totalPages = Number(parts[3]);
+    if (!Number.isFinite(targetSinceUnix) || targetSinceUnix < 0
+      || !Number.isInteger(downOffsetId) || downOffsetId <= 0
+      || !Number.isFinite(startedAtSec) || startedAtSec <= 0
+      || !Number.isInteger(totalPages) || totalPages < 0) {
+      return undefined;
+    }
+    return {
+      targetSinceUnix,
+      downOffsetId,
+      highWaterId: downOffsetId,
+      topOffsetId: 0,
+      topMaxId: 0,
+      startedAtSec,
+      totalPages,
+    };
+  }
+  return undefined;
 }
 
 class AccountRuntime {
@@ -229,6 +273,8 @@ class AccountRuntime {
   readonly pendingKeysAwaitingMembers = new Map<string, string[]>();
   readonly scheduledEpochRefresh = new Map<string, ReturnType<typeof setTimeout>>();
   readonly lastAutoEpochRefreshFailMs = new Map<string, number>();
+  /** Tracks per-dialog syncGeneration for which Phase 1 top sweep has already completed. */
+  readonly catchupTopSweptGen = new Map<string, number>();
 
   syncGeneration = 1;
   syncEpochStartedAtSec = 0;
@@ -237,6 +283,7 @@ class AccountRuntime {
   telegramSyncedAtSec = 0;
   telegramSyncedMonoSec = 0;
   telegramCatchupRunning = false;
+  telegramCatchupPromise?: Promise<void>;
   relaySynced = false;
   relaySyncedGen = 0;
   relaySyncedAtSec = 0;
@@ -448,6 +495,27 @@ export class SpiderV2Manager {
     return Boolean(rt && !rt.forgotten && rt.lock.isLeader());
   }
 
+  /** Synchronous check whether the v2 runtime for this account has completed initial loading. */
+  isAccountLoadedSync(ownerUid: bigint): boolean {
+    if (ownerUid === 0n) return false;
+    const rt = this.runtimes.get(ownerUid);
+    return Boolean(rt && !rt.forgotten && rt.initialized);
+  }
+
+  /** Refreshes a standby window's read-only v2 snapshot from disk without acquiring leadership. */
+  async reloadReadOnlySnapshot(ownerUid: bigint): Promise<void> {
+    if (ownerUid === 0n) return;
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized || rt.lock.isLeader()) return;
+    await rt.enqueue(async () => {
+      if (rt.forgotten || rt.lock.isLeader()) return;
+      await rt.store.reloadFromDisk();
+      rt.engine = new SpiderV2Engine(ownerUid, rt.store, () => BigInt(this.serverNowSeconds()));
+      rt.hasCodeNotice = rt.store.getMeta('code_notice') === '1';
+      this.indexEpochsReadOnly(rt);
+    });
+  }
+
   // ---- Runtime initialization & seamless v0.1.0 migration (Step 1.2 & 1.4) --------------------
 
   async ensureAccountLoaded(ownerUid: bigint): Promise<AccountRuntime | undefined> {
@@ -473,6 +541,10 @@ export class SpiderV2Manager {
       if (rt && !rt.forgotten && becameLeader && rt.initialized) {
         void rt.enqueue(async () => {
           if (rt.forgotten || !rt.lock.isLeader()) return;
+          // Reload ALL shared persistent stores (auto, keys, securityPrefs, archive, v2) before taking over!
+          await this.autoEngine.reload();
+          await this.securityPrefs.reload();
+          await this.archive.reloadAccount(ownerUid);
           await rt.store.reloadFromDisk();
           rt.engine = new SpiderV2Engine(ownerUid, rt.store, () => BigInt(this.serverNowSeconds()));
           await this.postLoadSyncRuntimeLocked(rt);
@@ -543,6 +615,9 @@ export class SpiderV2Manager {
       await this.flushOrReload(rt);
       rt.hasCodeNotice = rt.store.getMeta('code_notice') === '1';
     }
+
+    // Sweep any unreferenced DPAPI pre-key files left behind by a prior crash or locked unlink
+    await rt.store.sweepOrphanPreKeys(new Set(rt.engine.deviceState().preKeys.keys()));
 
     if (rt.store.getMeta('v1_migrated') !== '1') {
       await this.migrateExistingV1ChatsLocked(rt);
@@ -764,11 +839,15 @@ export class SpiderV2Manager {
     return Math.max(cs.maxEpochSeq, Number.isFinite(stored) ? stored : 0);
   }
 
-  /** Step 0 fix #2: true if plainOk consent is invalidated by a current or past v2 epoch. */
+  /**
+   * Step 0 fix #2 + fail-closed startup & standby rule:
+   * Returns true if temporary plainOk consent is invalidated by a current/past v2 epoch,
+   * OR before v2 finishes loading, OR in a standby window ("unknown" -> never allow plain consent).
+   */
   isPlainConsentInvalidatedSync(ownerUid: bigint, dialogId: bigint, plainOkV2Seq: number): boolean {
     if (ownerUid === 0n || dialogId === 0n) return false;
     const rt = this.runtimes.get(ownerUid);
-    if (!rt || rt.forgotten || !rt.initialized) return false;
+    if (!rt || rt.forgotten || !rt.initialized || !rt.lock.isLeader()) return true;
     const wCid = wireChatId(ownerUid, dialogId);
     const cs = rt.engine.chat(wCid);
     const active = rt.engine.activeSendEpoch(wCid);
@@ -1043,10 +1122,12 @@ export class SpiderV2Manager {
     rt.telegramSyncedAtSec = 0;
     rt.telegramSyncedMonoSec = 0;
     rt.telegramCatchupRunning = false;
+    rt.telegramCatchupPromise = undefined;
     rt.relaySynced = false;
     rt.relaySyncedGen = 0;
     rt.relaySyncedAtSec = 0;
     rt.relaySyncedMonoSec = 0;
+    rt.catchupTopSweptGen.clear();
   }
 
   async onTelegramConnected(ownerUid: bigint, serverTimeSec?: number): Promise<void> {
@@ -1135,7 +1216,11 @@ export class SpiderV2Manager {
   }
 
   private async runTelegramControlCatchup(rt: AccountRuntime, sinceUnix: number, gen: number): Promise<void> {
-    if (rt.forgotten || !rt.lock.isLeader() || rt.telegramCatchupRunning || rt.syncGeneration !== gen) return;
+    if (rt.forgotten || !rt.lock.isLeader() || rt.syncGeneration !== gen) return;
+    if (rt.telegramCatchupRunning) {
+      if (rt.telegramCatchupPromise) await rt.telegramCatchupPromise;
+      return;
+    }
     if (!this.transport.fetchDialogHistoryPage) {
       // No history transport bound (e.g. unit test without TG history) -> do not fabricate catch-up unless no dialogs exist
       const anyDialogs = this.autoEngine.listEnabledDialogs(rt.ownerUid).length > 0
@@ -1150,6 +1235,8 @@ export class SpiderV2Manager {
       return;
     }
     rt.telegramCatchupRunning = true;
+    let resolveCatchup!: () => void;
+    rt.telegramCatchupPromise = new Promise<void>((r) => { resolveCatchup = r; });
 
     try {
       const dialogSet = new Set<bigint>();
@@ -1170,43 +1257,74 @@ export class SpiderV2Manager {
 
       for (const dialogId of dialogs) {
         if (rt.forgotten || !rt.lock.isLeader() || rt.syncGeneration !== gen) return;
-        const cursorKey = `${META_CATCHUP_CURSOR_PREFIX}${dialogId.toString()}`;
+        const dKey = dialogId.toString();
+        const cursorKey = `${META_CATCHUP_CURSOR_PREFIX}${dKey}`;
         const saved = parseCatchupCursor(rt.store.getMeta(cursorKey));
         const curTargetSince = saved ? saved.targetSinceUnix : targetSinceDefault;
-        let offsetId = saved ? saved.offsetId : 0;
+        let downOffsetId = saved ? saved.downOffsetId : 0;
+        let highWaterId = saved ? saved.highWaterId : 0;
+        let topOffsetId = saved ? saved.topOffsetId : 0;
+        let topMaxId = saved ? saved.topMaxId : 0;
         const startedAtSec = saved ? saved.startedAtSec : this.serverNowSeconds();
         let totalPages = saved ? saved.totalPages : 0;
 
-        if (isCatchupHoldDeadlineExceeded(this.serverNowSeconds(), startedAtSec, totalPages)) {
-          await rt.store.deleteMeta(cursorKey);
-          continue;
-        }
-
+        // Resolve peer before paging: PERMANENT skips & clears cursor, TRANSIENT retries and preserves cursor/pre-keys.
         if (this.transport.ensureDialogPeerResolved) {
-          const resolved = await this.transport.ensureDialogPeerResolved(rt.ownerUid, dialogId);
-          if (!resolved) {
+          let peerStatus: V2PeerResolveResult = 'TRANSIENT';
+          for (let peerTry = 0; peerTry <= MAX_CATCHUP_TRANSIENT_RETRIES; peerTry++) {
+            if (rt.forgotten || !rt.lock.isLeader() || rt.syncGeneration !== gen) return;
+            peerStatus = await this.transport.ensureDialogPeerResolved(rt.ownerUid, dialogId);
+            if (peerStatus !== 'TRANSIENT') break;
+            if (this.transport.isTelegramConnected && !this.transport.isTelegramConnected()) break;
+            if (peerTry < MAX_CATCHUP_TRANSIENT_RETRIES) {
+              await sleepMs(transientRetryDelayMs(undefined, peerTry + 1));
+            }
+          }
+          if (peerStatus === 'PERMANENT') {
             await rt.store.deleteMeta(cursorKey);
+            rt.catchupTopSweptGen.delete(dKey);
             continue;
+          }
+          if (peerStatus === 'TRANSIENT') {
+            transientAborted = true;
+            break;
           }
         }
 
+        // Two-phase catch-up (v2-design.md §5.5):
+        // When resuming a saved cursor after shutdown/reconnect (or mid-top-sweep), ALWAYS sweep
+        // new messages above highWaterId (Phase 1: TOP) first, then continue downward from
+        // downOffsetId (Phase 2: DOWN). Never drop on the 7-day hold deadline before making
+        // a real post-wake attempt (top sweep + at least one downward continuation pass).
+        let phase: 'TOP' | 'DOWN' = (saved && downOffsetId > 0 && (topOffsetId > 0 || rt.catchupTopSweptGen.get(dKey) !== gen))
+          ? 'TOP'
+          : 'DOWN';
+        if (!saved) {
+          rt.catchupTopSweptGen.set(dKey, gen);
+        }
+
         let pagesThisPass = 0;
+        let topPagesThisPass = 0;
+        let downPagesThisPass = 0;
         let retries = 0;
         let dialogDone = false;
 
         while (!dialogDone) {
           if (rt.forgotten || !rt.lock.isLeader() || rt.syncGeneration !== gen) return;
+          const reqOffsetId = phase === 'TOP' ? topOffsetId : downOffsetId;
           const res = await this.transport.fetchDialogHistoryPage(rt.ownerUid, dialogId, {
-            offsetId,
+            offsetId: reqOffsetId,
             limit: CATCHUP_PAGE_SIZE,
           });
           if (!res.ok) {
             if (classifyCatchupError(res.errorCode, res.errorText) === 'PERMANENT') {
               await rt.store.deleteMeta(cursorKey);
+              rt.catchupTopSweptGen.delete(dKey);
               dialogDone = true;
               break;
             }
-            if (retries < MAX_CATCHUP_TRANSIENT_RETRIES) {
+            if (retries < MAX_CATCHUP_TRANSIENT_RETRIES
+              && (!this.transport.isTelegramConnected || this.transport.isTelegramConnected())) {
               retries++;
               const delayMs = transientRetryDelayMs(res.errorText, retries);
               await sleepMs(delayMs);
@@ -1224,39 +1342,120 @@ export class SpiderV2Manager {
           pagesThisPass++;
           totalPages++;
 
-          if (msgs.length === 0) {
-            await rt.store.deleteMeta(cursorKey);
-            dialogDone = true;
-            break;
-          }
-
           let minId = Number.MAX_SAFE_INTEGER;
+          let maxId = 0;
           let minDate = Number.MAX_SAFE_INTEGER;
           for (const m of msgs) {
             if (m.id > 0 && m.id < minId) minId = m.id;
+            if (m.id > maxId) maxId = m.id;
             if (m.date > 0 && m.date < minDate) minDate = m.date;
           }
-          const noProgress = minId === Number.MAX_SAFE_INTEGER || (offsetId > 0 && minId >= offsetId);
-          const reachedSince = curTargetSince > 0 && minDate !== Number.MAX_SAFE_INTEGER && minDate <= curTargetSince;
-          if (noProgress || reachedSince || isCatchupHoldDeadlineExceeded(this.serverNowSeconds(), startedAtSec, totalPages)) {
+
+          if (phase === 'TOP') {
+            topPagesThisPass++;
+            if (maxId > topMaxId) topMaxId = maxId;
+            const topNoProgress = msgs.length === 0
+              || minId === Number.MAX_SAFE_INTEGER
+              || (topOffsetId > 0 && minId >= topOffsetId);
+            const reachedHighWater = highWaterId > 0 && minId !== Number.MAX_SAFE_INTEGER && minId <= highWaterId;
+            const hitTopCap = topPagesThisPass >= MAX_CATCHUP_TOTAL_PAGES_PER_DIALOG
+              || totalPages >= MAX_CATCHUP_TOTAL_PAGES_PER_DIALOG * 2;
+            if (topNoProgress || reachedHighWater || hitTopCap) {
+              if (topMaxId > highWaterId) highWaterId = topMaxId;
+              topOffsetId = 0;
+              topMaxId = 0;
+              rt.catchupTopSweptGen.set(dKey, gen);
+              phase = 'DOWN';
+              await rt.store.putMeta(cursorKey, serializeCatchupCursor({
+                targetSinceUnix: curTargetSince,
+                downOffsetId,
+                highWaterId,
+                topOffsetId: 0,
+                topMaxId: 0,
+                startedAtSec,
+                totalPages,
+              }));
+              if (pagesThisPass >= CATCHUP_PAGES_PER_PASS) {
+                anyIncomplete = true;
+                dialogDone = true;
+                break;
+              }
+              continue;
+            }
+            topOffsetId = minId;
+            if (pagesThisPass === 1 || pagesThisPass % 10 === 0 || pagesThisPass >= CATCHUP_PAGES_PER_PASS) {
+              await rt.store.putMeta(cursorKey, serializeCatchupCursor({
+                targetSinceUnix: curTargetSince,
+                downOffsetId,
+                highWaterId,
+                topOffsetId,
+                topMaxId,
+                startedAtSec,
+                totalPages,
+              }));
+            }
+            if (pagesThisPass >= CATCHUP_PAGES_PER_PASS) {
+              anyIncomplete = true;
+              dialogDone = true;
+              break;
+            }
+            continue;
+          }
+
+          // Phase 2: DOWN (continuation from downOffsetId toward curTargetSince)
+          downPagesThisPass++;
+          if (highWaterId === 0 && maxId > 0) {
+            highWaterId = maxId;
+          }
+          if (msgs.length === 0) {
             await rt.store.deleteMeta(cursorKey);
+            rt.catchupTopSweptGen.delete(dKey);
             dialogDone = true;
             break;
           }
 
-          offsetId = minId;
-          if (pagesThisPass === 1 || pagesThisPass % 10 === 0 || pagesThisPass >= CATCHUP_PAGES_PER_PASS) {
+          const noProgress = minId === Number.MAX_SAFE_INTEGER || (downOffsetId > 0 && minId >= downOffsetId);
+          const reachedSince = curTargetSince > 0 && minDate !== Number.MAX_SAFE_INTEGER && minDate <= curTargetSince;
+          if (noProgress || reachedSince) {
+            await rt.store.deleteMeta(cursorKey);
+            rt.catchupTopSweptGen.delete(dKey);
+            dialogDone = true;
+            break;
+          }
+
+          downOffsetId = minId;
+          if (pagesThisPass >= CATCHUP_PAGES_PER_PASS) {
+            // Only apply 7-day / 2000-page hold deadline AFTER Phase 1 finished AND a real downward pass ran!
+            if (downPagesThisPass > 0 && isCatchupHoldDeadlineExceeded(this.serverNowSeconds(), startedAtSec, totalPages)) {
+              await rt.store.deleteMeta(cursorKey);
+              rt.catchupTopSweptGen.delete(dKey);
+              dialogDone = true;
+              break;
+            }
             await rt.store.putMeta(cursorKey, serializeCatchupCursor({
               targetSinceUnix: curTargetSince,
-              offsetId,
+              downOffsetId,
+              highWaterId,
+              topOffsetId: 0,
+              topMaxId: 0,
               startedAtSec,
               totalPages,
             }));
-          }
-          if (pagesThisPass >= CATCHUP_PAGES_PER_PASS) {
             anyIncomplete = true;
             dialogDone = true;
             break;
+          }
+
+          if (pagesThisPass === 1 || pagesThisPass % 10 === 0) {
+            await rt.store.putMeta(cursorKey, serializeCatchupCursor({
+              targetSinceUnix: curTargetSince,
+              downOffsetId,
+              highWaterId,
+              topOffsetId: 0,
+              topMaxId: 0,
+              startedAtSec,
+              totalPages,
+            }));
           }
         }
 
@@ -1290,7 +1489,9 @@ export class SpiderV2Manager {
     } finally {
       if (rt.syncGeneration === gen) {
         rt.telegramCatchupRunning = false;
+        rt.telegramCatchupPromise = undefined;
       }
+      resolveCatchup();
     }
   }
 
@@ -2385,10 +2586,10 @@ export class SpiderV2Manager {
 
     // 2. Paginate Telegram history anchored near msgDate
     if (this.transport.fetchDialogHistoryPage) {
-      const peerOk = this.transport.ensureDialogPeerResolved
+      const peerRes: V2PeerResolveResult = this.transport.ensureDialogPeerResolved
         ? await this.transport.ensureDialogPeerResolved(rt.ownerUid, dialogId)
-        : true;
-      if (peerOk) {
+        : 'OK';
+      if (peerRes === 'OK') {
         let offsetId = 0;
         for (let page = 0; page < SEARCH_EPOCH_MAX_PAGES; page++) {
           if (hasEp() || rt.forgotten || !rt.lock.isLeader()) return;
@@ -2712,6 +2913,7 @@ export class SpiderV2Manager {
     rt.inFlightKeyPackets.clear();
     rt.pendingKeysAwaitingMembers.clear();
     rt.lastAutoEpochRefreshFailMs.clear();
+    rt.catchupTopSweptGen.clear();
 
     await rt.store.wipePreKeysAndMemory();
     await rt.lock.release();
@@ -2727,6 +2929,7 @@ export class SpiderV2Manager {
       await rt.lock.release();
     }
     this.runtimes.clear();
+    this.transport.onShutdown?.();
   }
 }
 

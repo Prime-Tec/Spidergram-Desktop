@@ -187,6 +187,7 @@ export class SpiderAutoEngine {
   private readonly optedOut = new Set<string>();
   private readonly cachedAdmins = new Map<string, Set<bigint>>();
   private v2ChatGuard?: (ownerUid: bigint, dialogId: bigint) => boolean;
+  private onMutated?: () => void;
   private loaded = false;
 
   constructor(
@@ -207,6 +208,10 @@ export class SpiderAutoEngine {
 
   setV2ChatGuard(guard?: (ownerUid: bigint, dialogId: bigint) => boolean): void {
     this.v2ChatGuard = guard;
+  }
+
+  setOnMutated(cb?: () => void): void {
+    this.onMutated = cb;
   }
 
   private isV2Chat(ownerUid: bigint, dialogId: bigint): boolean {
@@ -287,6 +292,18 @@ export class SpiderAutoEngine {
     this.loaded = true;
   }
 
+  /** Reloads auto-encryption state, plain consent, and device bundles from SecureStoreBackend. */
+  async reload(): Promise<void> {
+    this.identities.clear();
+    this.devices.clear();
+    this.chats.clear();
+    this.optedOut.clear();
+    this.loaded = false;
+    await this.keyStore.reload();
+    await this.capsStore.reload();
+    await this.load();
+  }
+
   private async persist(): Promise<void> {
     const out: SerializedAutoStore = {
       ids: {},
@@ -336,6 +353,7 @@ export class SpiderAutoEngine {
       };
     }
     await this.backend.save(AUTO_SLOT, JSON.stringify(out));
+    this.onMutated?.();
   }
 
   async ensureIdentity(ownerUid: bigint): Promise<DeviceIdentity> {

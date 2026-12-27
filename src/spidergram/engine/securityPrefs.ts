@@ -76,12 +76,17 @@ function resolveBool(globalVal: boolean, overrideVal: number): boolean {
 export class SpiderSecurityPrefsStore {
   private readonly globals = new Map<string, SecurityGlobalConfig>();
   private readonly overrides = new Map<string, SecurityChatOverride>();
+  private onMutated?: () => void;
   private loaded = false;
 
   constructor(
     private readonly backend: SecureStoreBackend,
     private readonly nowFn: () => number = () => Math.floor(Date.now() / 1000),
   ) {}
+
+  setOnMutated(cb?: () => void): void {
+    this.onMutated = cb;
+  }
 
   async load(): Promise<void> {
     if (this.loaded) return;
@@ -109,12 +114,21 @@ export class SpiderSecurityPrefsStore {
     this.loaded = true;
   }
 
+  /** Reloads global & per-chat security overrides from SecureStoreBackend. */
+  async reload(): Promise<void> {
+    this.globals.clear();
+    this.overrides.clear();
+    this.loaded = false;
+    await this.load();
+  }
+
   private async persist(): Promise<void> {
     const g: Record<string, SecurityGlobalConfig> = {};
     for (const [k, v] of this.globals.entries()) g[k] = v;
     const c: Record<string, SecurityChatOverride> = {};
     for (const [k, v] of this.overrides.entries()) c[k] = v;
     await this.backend.save(PREFS_SLOT, JSON.stringify({ g, c }));
+    this.onMutated?.();
   }
 
   private ck(ownerUid: bigint, dialogId: bigint): string {

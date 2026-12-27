@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, WebviewWindow};
 
 const ENTROPY: &[u8] = b"spidergram-desktop/dpapi/v1";
 
 struct AccountLockEntry {
   instance_id: String,
+  window_label: String,
   #[allow(dead_code)]
   file: File,
 }
@@ -227,11 +228,9 @@ fn open_exclusive_lock_file(path: &PathBuf) -> Result<File, String> {
     .map_err(|e| format!("lock open failed: {e}"))
 }
 
-/// Acquires an exclusive process + window lock for one Telegram account so two windows or
-/// two app instances never run duplicate SpiderV2Engine instances over the same IndexedDB.
-#[tauri::command]
-pub fn spider_account_lock_acquire(
-  app: AppHandle,
+fn acquire_account_lock_in_dir(
+  dir: &Path,
+  window_label: &str,
   owner_uid: String,
   instance_id: String,
 ) -> Result<bool, String> {
@@ -239,23 +238,56 @@ pub fn spider_account_lock_acquire(
     return Err("invalid lock args".to_string());
   }
   let mut map = ACCOUNT_LOCKS.lock().map_err(|_| "lock poisoned".to_string())?;
-  if let Some(existing) = map.get(&owner_uid) {
-    return Ok(existing.instance_id == instance_id);
+  // In-process mutual exclusion across WebViews is enforced by the Web Lock acquired
+  // before calling acquireProcessLock. When a WebView reloads or terminates without
+  // reaching release, the new Web Lock holder reclaims this process's lock entry while
+  // preserving the exclusive OS file handle against sibling OS processes.
+  if let Some(existing) = map.get_mut(&owner_uid) {
+    existing.instance_id = instance_id;
+    existing.window_label = window_label.to_string();
+    return Ok(true);
   }
+  fs::create_dir_all(dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+  let lock_path = dir.join(format!("account_{owner_uid}.lock"));
+  match open_exclusive_lock_file(&lock_path) {
+    Ok(file) => {
+      map.insert(
+        owner_uid,
+        AccountLockEntry {
+          instance_id,
+          window_label: window_label.to_string(),
+          file,
+        },
+      );
+      Ok(true)
+    }
+    Err(_) => Ok(false),
+  }
+}
+
+/// Releases all in-process account lock entries still owned by `window_label` when a
+/// window is destroyed. Entries already reclaimed by another window are preserved.
+pub fn release_account_locks_for_window(window_label: &str) {
+  if let Ok(mut map) = ACCOUNT_LOCKS.lock() {
+    map.retain(|_, entry| entry.window_label != window_label);
+  }
+}
+
+/// Acquires an exclusive OS-process lock for one Telegram account so sibling app
+/// processes never run duplicate SpiderV2Engine instances over the same IndexedDB.
+#[tauri::command]
+pub fn spider_account_lock_acquire(
+  app: AppHandle,
+  window: WebviewWindow,
+  owner_uid: String,
+  instance_id: String,
+) -> Result<bool, String> {
   let dir = app
     .path()
     .app_local_data_dir()
     .map_err(|e| format!("app_local_data_dir failed: {e}"))?
     .join("spider_dpapi");
-  fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
-  let lock_path = dir.join(format!("account_{owner_uid}.lock"));
-  match open_exclusive_lock_file(&lock_path) {
-    Ok(file) => {
-      map.insert(owner_uid, AccountLockEntry { instance_id, file });
-      Ok(true)
-    }
-    Err(_) => Ok(false),
-  }
+  acquire_account_lock_in_dir(&dir, window.label(), owner_uid, instance_id)
 }
 
 #[tauri::command]
@@ -269,4 +301,50 @@ pub fn spider_account_lock_release(owner_uid: String, instance_id: String) -> Re
     map.remove(&owner_uid);
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn account_lock_reclaims_after_webview_reload_and_releases_on_window_destroy() {
+    let tmp_dir = std::env::temp_dir().join(format!("spider_dpapi_lock_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let uid = "99001122".to_string();
+
+    // Window 1 acquires lock
+    assert_eq!(
+      acquire_account_lock_in_dir(&tmp_dir, "win_a", uid.clone(), "inst_1".to_string()).unwrap(),
+      true
+    );
+    // Sibling OS process trying to open the same lock file exclusively is blocked on Windows
+    #[cfg(target_os = "windows")]
+    {
+      let lock_path = tmp_dir.join(format!("account_{uid}.lock"));
+      assert!(open_exclusive_lock_file(&lock_path).is_err());
+    }
+    // WebView reloads / crashes without release -> new instance in same process reclaims entry
+    assert_eq!(
+      acquire_account_lock_in_dir(&tmp_dir, "win_b", uid.clone(), "inst_2".to_string()).unwrap(),
+      true
+    );
+    // Destroying old win_a must NOT release win_b's reclaimed entry
+    release_account_locks_for_window("win_a");
+    {
+      let map = ACCOUNT_LOCKS.lock().unwrap();
+      let entry = map.get(&uid).expect("win_b entry must remain");
+      assert_eq!(entry.instance_id, "inst_2");
+      assert_eq!(entry.window_label, "win_b");
+    }
+    // Destroying win_b releases the entry and closes the OS file handle cleanly
+    release_account_locks_for_window("win_b");
+    {
+      let map = ACCOUNT_LOCKS.lock().unwrap();
+      assert!(!map.contains_key(&uid));
+    }
+    let lock_path = tmp_dir.join(format!("account_{uid}.lock"));
+    assert!(open_exclusive_lock_file(&lock_path).is_ok());
+    let _ = fs::remove_dir_all(&tmp_dir);
+  }
 }

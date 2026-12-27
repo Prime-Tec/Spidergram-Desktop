@@ -94,6 +94,11 @@ interface PendingBatchRecord {
   plan: V2AtomicCommitPlan;
   preKeySaves: Array<{ preKeyId: number; data: Uint8Array }>;
   preKeyDeletes: number[];
+  preKeyBuffersToZero: Uint8Array[];
+  sentCachePending: Array<{
+    cacheKey: string;
+    entry: { dialogId: bigint; wire: string; epochHex?: string; createdAt: number };
+  }>;
   archiveAdded: Array<{ record: SpiderArchiveRecord; replacesWireHex?: string }>;
   onApplied: () => void;
   onRollback: () => void;
@@ -305,19 +310,17 @@ export class SpiderV2Store implements V2Storage {
           await this.archive.getBackend().commitV2Atomic(this.ownerUid, batch.plan);
         });
 
-        // Step 4: Promote archive records into SpiderArchiveStore hot cache
+        // Step 4: Promote archive records, reveal committed sent_cache, and zero deleted pre-key RAM buffers
         if (batch.archiveAdded.length > 0) {
           this.archive.applyCommittedArchiveRecordsSync(this.ownerUid, batch.archiveAdded);
         }
-        batch.onApplied();
-
-        // Step 5: Physically zero & delete removed DPAPI pre-key slots AFTER IDB commit
-        for (const delId of batch.preKeyDeletes) {
-          await this.secureStore.remove(preKeySlotName(this.ownerUid, delId));
+        for (const sc of batch.sentCachePending) {
+          this.sentCache.set(sc.cacheKey, sc.entry);
         }
-
-        // Step 6: Crash hook AFTER durable commit
-        this.crashHook?.(batch.plan.stage, true);
+        for (const buf of batch.preKeyBuffersToZero) {
+          buf.fill(0);
+        }
+        batch.onApplied();
       } catch (err) {
         batch.onRollback();
         // Roll back any remaining queued batches too
@@ -326,7 +329,49 @@ export class SpiderV2Store implements V2Storage {
         }
         throw err;
       }
+
+      // Step 5: Physically zero & delete removed DPAPI pre-key slots AFTER durable IDB commit.
+      // A post-commit file-delete failure (e.g. antivirus EBUSY) never rolls back RAM or fails
+      // the already-committed operation; remaining slots are swept on next startup.
+      for (const delId of batch.preKeyDeletes) {
+        try {
+          await this.secureStore.remove(preKeySlotName(this.ownerUid, delId));
+        } catch {
+          // Will be swept by sweepOrphanPreKeys() on next startup
+        }
+      }
+
+      // Step 6: Crash hook AFTER durable commit
+      this.crashHook?.(batch.plan.stage, true);
     }
+  }
+
+  /**
+   * Sweeps DPAPI pre-key files (`v2_pk_<uid>_<id>`) on disk that are no longer referenced
+   * by committed DeviceState (e.g. after crash between IDB commit and unlink, or EBUSY).
+   */
+  async sweepOrphanPreKeys(livePreKeyIds: ReadonlySet<number>): Promise<number> {
+    const prefix = preKeySlotPrefix(this.ownerUid);
+    if (!this.secureStore.listPrefix) return 0;
+    const slots = await this.secureStore.listPrefix(prefix);
+    let swept = 0;
+    for (const slot of slots) {
+      const idNum = Number(slot.slice(prefix.length));
+      if (!Number.isInteger(idNum) || idNum <= 0) continue;
+      if (livePreKeyIds.has(idNum)) continue;
+      const buf = this.preKeys.get(idNum);
+      if (buf) {
+        buf.fill(0);
+        this.preKeys.delete(idNum);
+      }
+      try {
+        await this.secureStore.remove(slot);
+        swept++;
+      } catch {
+        // Retry on next startup
+      }
+    }
+    return swept;
   }
 
   /** Wipes all in-memory state and all DPAPI pre-key slots of this account (IDB wiped by SpiderArchiveStore.forgetAccount). */
@@ -456,6 +501,11 @@ export class SpiderV2Store implements V2Storage {
     };
     const preKeySaves: Array<{ preKeyId: number; data: Uint8Array }> = [];
     const preKeyDeletes: number[] = [];
+    const preKeyBuffersToZero: Uint8Array[] = [];
+    const sentCachePending: Array<{
+      cacheKey: string;
+      entry: { dialogId: bigint; wire: string; epochHex?: string; createdAt: number };
+    }> = [];
     const archiveAdded: Array<{ record: SpiderArchiveRecord; replacesWireHex?: string }> = [];
 
     // Save rollback snapshots for optimistic RAM updates
@@ -463,7 +513,6 @@ export class SpiderV2Store implements V2Storage {
     const prevChats = new Map<string, Uint8Array | undefined>();
     const prevPreKeys = new Map<number, Uint8Array | undefined>();
     const prevEks = new Map<string, V2EpochKeyRow | undefined>();
-    const prevSent = new Map<string, { dialogId: bigint; wire: string; epochHex?: string; createdAt: number } | undefined>();
 
     const savePrevChat = (cidStr: string) => {
       if (!prevChats.has(cidStr)) prevChats.set(cidStr, this.chats.get(cidStr));
@@ -495,7 +544,7 @@ export class SpiderV2Store implements V2Storage {
             savePrevPk(op.preKeyId);
             preKeyDeletes.push(op.preKeyId);
             const old = this.preKeys.get(op.preKeyId);
-            old?.fill(0);
+            if (old) preKeyBuffersToZero.push(old);
             this.preKeys.delete(op.preKeyId);
             break;
           }
@@ -585,14 +634,14 @@ export class SpiderV2Store implements V2Storage {
         }
       }
 
-      // Atomically persist outgoing wire cache inside pre_send_commit FULL transaction
+      // Atomically persist outgoing wire cache inside pre_send_commit FULL transaction.
+      // Revealed in RAM (this.sentCache) ONLY after IndexedDB commit completes!
       if (
         singleCtx?.sentCacheKey
         && singleCtx.sentWire
         && (stage === 'pre_send_commit' || stage === 'pre_send_archive_fallback')
       ) {
         const ck = singleCtx.sentCacheKey;
-        prevSent.set(ck, this.sentCache.get(ck));
         const wireBytes = new TextEncoder().encode(singleCtx.sentWire);
         const scope = new TextEncoder().encode(ck);
         const blob = sealStoreBlob(key, 'sent_cache', this.ownerUid, scope, wireBytes);
@@ -605,11 +654,14 @@ export class SpiderV2Store implements V2Storage {
           createdAt: nowSec,
           blob,
         });
-        this.sentCache.set(ck, {
-          dialogId: singleCtx.dialogId,
-          wire: singleCtx.sentWire,
-          epochHex: singleCtx.sentEpochHex,
-          createdAt: nowSec,
+        sentCachePending.push({
+          cacheKey: ck,
+          entry: {
+            dialogId: singleCtx.dialogId,
+            wire: singleCtx.sentWire,
+            epochHex: singleCtx.sentEpochHex,
+            createdAt: nowSec,
+          },
         });
       }
     } catch {
@@ -624,9 +676,6 @@ export class SpiderV2Store implements V2Storage {
       for (const [k, v] of prevEks) {
         if (v === undefined) this.epochKeys.delete(k); else this.epochKeys.set(k, v);
       }
-      for (const [k, v] of prevSent) {
-        if (v === undefined) this.sentCache.delete(k); else this.sentCache.set(k, v);
-      }
       return false;
     }
 
@@ -634,6 +683,8 @@ export class SpiderV2Store implements V2Storage {
       plan,
       preKeySaves,
       preKeyDeletes,
+      preKeyBuffersToZero,
+      sentCachePending,
       archiveAdded,
       onApplied: () => undefined,
       onRollback: () => {
@@ -647,9 +698,6 @@ export class SpiderV2Store implements V2Storage {
         for (const [k, v] of prevEks) {
           if (v === undefined) this.epochKeys.delete(k); else this.epochKeys.set(k, v);
         }
-        for (const [k, v] of prevSent) {
-          if (v === undefined) this.sentCache.delete(k); else this.sentCache.set(k, v);
-        }
       },
     });
     return true;
@@ -658,7 +706,7 @@ export class SpiderV2Store implements V2Storage {
   /**
    * Injects a `v2_sent_cache` row into the most recently staged pending batch (`pre_send_commit`
    * or `pre_send_archive_fallback`) so sendChain + CONSUMED + archive + sent_cache all commit
-   * in ONE single FULL IndexedDB transaction with zero extra round-trips.
+   * in ONE single FULL IndexedDB transaction. Visible in RAM ONLY after tx.oncomplete!
    */
   attachSentCacheToLastPendingBatch(
     cacheKey: string,
@@ -670,7 +718,6 @@ export class SpiderV2Store implements V2Storage {
     const last = this.pendingBatches[this.pendingBatches.length - 1];
     const key = this.archiveKey ?? this.archive.getArchiveKeySync(this.ownerUid);
     if (!last || !key) return;
-    const prevVal = this.sentCache.get(cacheKey);
     const blob = sealStoreBlob(key, 'sent_cache', this.ownerUid, new TextEncoder().encode(cacheKey), new TextEncoder().encode(wire));
     last.plan.putSentCache = last.plan.putSentCache ?? [];
     last.plan.putSentCache.push({
@@ -681,13 +728,10 @@ export class SpiderV2Store implements V2Storage {
       createdAt: nowSec,
       blob,
     });
-    this.sentCache.set(cacheKey, { dialogId, wire, epochHex, createdAt: nowSec });
-    const origRollback = last.onRollback;
-    last.onRollback = () => {
-      origRollback();
-      if (prevVal === undefined) this.sentCache.delete(cacheKey);
-      else this.sentCache.set(cacheKey, prevVal);
-    };
+    last.sentCachePending.push({
+      cacheKey,
+      entry: { dialogId, wire, epochHex, createdAt: nowSec },
+    });
   }
 
   // ---- Sent cache, pending wires, metadata & dialogId <-> wireChatId mapping ------------------

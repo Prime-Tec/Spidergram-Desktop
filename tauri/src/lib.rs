@@ -167,6 +167,7 @@ pub fn run() {
       }
     }
     tauri::WindowEvent::Destroyed => {
+      dpapi::release_account_locks_for_window(window.label());
       if let Ok(mut states) = WINDOW_STATES.lock() {
         states.remove(window.label());
       }

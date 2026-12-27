@@ -1171,8 +1171,27 @@ export class SpiderArchiveStore {
       }
       const states = await this.backend.getAllBackfillStates(ownerUid);
       const doneSet = new Set<string>();
-      for (const st of states) {
-        if (st.done) doneSet.add(st.dialogId);
+      const backfillFixed = await this.backend.getMeta(ownerUid, 'backfill_v2_fixed');
+      if (backfillFixed !== '1') {
+        // One-time migration: older Desktop builds could mark backfill complete without
+        // paging GetHistory; reset existing markers once so 90-day backfill runs cleanly.
+        const nowSec = Math.floor(Date.now() / 1000);
+        for (const st of states) {
+          if (st.done || st.minMid > 0) {
+            await this.backend.setBackfillState(ownerUid, {
+              dialogId: st.dialogId,
+              minMid: 0,
+              done: false,
+              updatedAt: nowSec,
+            });
+          }
+        }
+        await this.backend.setMeta(ownerUid, 'backfill_complete', '0');
+        await this.backend.setMeta(ownerUid, 'backfill_v2_fixed', '1');
+      } else {
+        for (const st of states) {
+          if (st.done) doneSet.add(st.dialogId);
+        }
       }
       this.completedDialogs.set(uidStr, doneSet);
       this.loadedAccounts.add(uidStr);
@@ -1181,6 +1200,18 @@ export class SpiderArchiveStore {
     });
     this.loadPromises.set(uidStr, promise);
     return promise;
+  }
+
+  /** Forces a fresh reload of an account's archive cache & backfill flags from disk (used on window handover). */
+  async reloadAccount(ownerUid: bigint): Promise<void> {
+    if (ownerUid === 0n) return;
+    const uidStr = ownerUid.toString();
+    const pending = this.writeChains.get(uidStr);
+    if (pending) await pending;
+    this.loadedAccounts.delete(uidStr);
+    this.memCache.delete(uidStr);
+    this.completedDialogs.delete(uidStr);
+    await this.loadAccount(ownerUid);
   }
 
   /** Synchronous read from warm cache (for decryptApiMessageInPlace). */

@@ -79,7 +79,9 @@ jobs:
 
       - name: Rust check (always verifies DPAPI, Relay HTTPS, Protection)
         working-directory: tauri
-        run: cargo check --all-targets
+        run: |
+          cargo check --all-targets
+          cargo test --lib dpapi::tests
 
       - name: Cache npm (only for full production .exe build)
         if: env.HAS_API_CREDS == 'true'

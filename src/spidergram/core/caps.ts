@@ -64,6 +64,13 @@ export class SpiderCapsStore {
     this.loaded = true;
   }
 
+  async reload(): Promise<void> {
+    this.levels.clear();
+    this.since.clear();
+    this.loaded = false;
+    await this.load();
+  }
+
   private async persist(): Promise<void> {
     const out: StoredCaps = {
       levels: Object.fromEntries(this.levels.entries()),

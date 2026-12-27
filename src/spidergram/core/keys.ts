@@ -142,10 +142,16 @@ export class SpiderKeyStore {
   private loaded = false;
   private nowFn: () => bigint;
   private pruneGuard?: (ownerUid: bigint, dialogId: bigint) => boolean;
+  private onMutated?: () => void;
 
   constructor(backend: SecureStoreBackend, nowFn: () => bigint = () => BigInt(Math.floor(Date.now() / 1000))) {
     this.backend = backend;
     this.nowFn = nowFn;
+  }
+
+  /** Optional callback fired after persisting key changes so sibling windows can refresh. */
+  setOnMutated(cb: (() => void) | undefined): void {
+    this.onMutated = cb;
   }
 
   /** Optional guard: returns true only when old keys for (ownerUid, dialogId) are safe to prune. */
@@ -201,6 +207,12 @@ export class SpiderKeyStore {
     await this.pruneExpired();
   }
 
+  /** Reloads keys from SecureStoreBackend (used by standby windows & on leadership handover). */
+  async reload(): Promise<void> {
+    this.loaded = false;
+    await this.load();
+  }
+
   private async persist(): Promise<void> {
     const out: Record<string, StoredAccountData> = {};
     for (const [ownerUid, rec] of this.accounts.entries()) {
@@ -228,6 +240,7 @@ export class SpiderKeyStore {
       };
     }
     await this.backend.save(KEYS_SLOT, JSON.stringify(out));
+    this.onMutated?.();
   }
 
   private getOrCreateAccount(ownerUid: bigint): AccountRecord {

@@ -171,16 +171,20 @@ export async function fetchMessages({
   chat,
   threadId,
   offsetId,
+  offsetDate,
   isSavedDialog,
   addOffset,
   limit,
+  throwOnError,
 }: {
   chat: ApiChat;
   threadId?: ThreadId;
   offsetId?: number;
+  offsetDate?: number;
   isSavedDialog?: boolean;
   addOffset?: number;
   limit: number;
+  throwOnError?: boolean;
 }) {
   const RequestClass = threadId === MAIN_THREAD_ID
     ? GramJs.messages.GetHistory : isSavedDialog
@@ -193,7 +197,7 @@ export async function fetchMessages({
       hash: DEFAULT_PRIMITIVES.BIGINT,
       maxId: DEFAULT_PRIMITIVES.INT,
       minId: DEFAULT_PRIMITIVES.INT,
-      offsetDate: DEFAULT_PRIMITIVES.INT,
+      offsetDate: offsetDate ?? DEFAULT_PRIMITIVES.INT,
       peer: buildInputPeer(chat.id, chat.accessHash),
       ...(threadId !== MAIN_THREAD_ID && !isSavedDialog && {
         msgId: Number(threadId),
@@ -208,7 +212,7 @@ export async function fetchMessages({
       abortControllerThreadId: threadId,
     });
   } catch (err: any) {
-    if (err.errorMessage === 'CHANNEL_PRIVATE') {
+    if (err?.errorMessage === 'CHANNEL_PRIVATE') {
       sendApiUpdate({
         '@type': 'updateChat',
         id: chat.id,
@@ -217,13 +221,28 @@ export async function fetchMessages({
         },
       });
     }
+    if (throwOnError) {
+      throw err;
+    }
   }
 
-  if (
-    !result
-    || result instanceof GramJs.messages.MessagesNotModified
-    || !result.messages
-  ) {
+  if (result instanceof GramJs.messages.MessagesNotModified) {
+    if (throwOnError) {
+      return {
+        messages: [],
+        users: [],
+        chats: [],
+        count: 0,
+        topics: [],
+      };
+    }
+    return undefined;
+  }
+
+  if (!result || !result.messages) {
+    if (throwOnError) {
+      throw new Error('NETWORK_DISCONNECTED');
+    }
     return undefined;
   }
 
@@ -235,7 +254,9 @@ export async function fetchMessages({
   const users = result.users.map(buildApiUser).filter(Boolean);
   const chats = result.chats.map((c) => buildApiChatFromPreview(c)).filter(Boolean);
   const count = 'count' in result ? result.count : messages.length;
-  const topics = result.topics.map(buildApiTopicWithState).filter(Boolean);
+  const topics = ('topics' in result && Array.isArray(result.topics) ? result.topics : [])
+    .map(buildApiTopicWithState)
+    .filter(Boolean);
 
   return {
     messages,
