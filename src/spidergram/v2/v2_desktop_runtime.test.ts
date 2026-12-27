@@ -18,8 +18,9 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ApiChat, ApiMessage } from '../../api/types';
 import { utf8Decode, utf8Encode } from '../core/bytes';
-import { CONTEXT_FORWARD, CONTEXT_MESSAGE, looksEncrypted, parseEnvelope, wireChatId } from '../core/codec';
-import { unpackBody } from '../core/formats';
+import { CONTEXT_FORWARD, CONTEXT_MESSAGE, looksEncrypted, parseEnvelope, sealEnvelope, wireChatId } from '../core/codec';
+import { bundleKey, createAnnounce, generateIdentity } from '../core/control';
+import { packBody, unpackBody } from '../core/formats';
 import { createMemorySecureStore, exportSpiderKey, type SecureStoreBackend } from '../core/keys';
 import { wireIdBytes } from '../core/relayCodec';
 import { MemoryWalArchiveBackend, SpiderArchiveStore } from '../engine/archive';
@@ -901,5 +902,87 @@ describe('Step 3.3: Desktop speed benchmark (v1 baseline vs v2 send & open-chat 
     await pair.alice.v2.shutdownAll();
     await pair.bob.v2.shutdownAll();
     void V2_UPGRADE_GRACE_SECONDS;
+  });
+});
+
+describe('Step 3.2: v0.1.0 seamless migration & two-account isolation', () => {
+  it('migrates live v0.1.0 identity, verified peer, v1 key (aeadKey) & history with zero new prompts and isolates two accounts on logout', async () => {
+    const uid1 = 870_001n;
+    const uid2 = 870_002n;
+    const peerUid = 870_099n;
+
+    const sharedStore = createMemorySecureStore();
+    const sharedArchive = new MemoryWalArchiveBackend();
+    const sharedLock = createMemoryAccountLockProvider();
+
+    // 1. Seed a genuine v0.1.0 state (before SpiderV2Manager ever loaded!) using SpiderKeyStore + SpiderAutoEngine + SpiderArchiveStore
+    const preKeyStore = new (await import('../core/keys')).SpiderKeyStore(sharedStore);
+    const preCapsStore = new (await import('../core/caps')).SpiderCapsStore(sharedStore);
+    const preAuto = new (await import('../engine/auto')).SpiderAutoEngine(sharedStore, preKeyStore, preCapsStore, {
+      sendControlMessage: async () => undefined,
+      getGroupAdmins: async () => [],
+    });
+    const preArchive = new SpiderArchiveStore(sharedStore, sharedArchive);
+    await preKeyStore.load();
+    await preCapsStore.load();
+    await preAuto.load();
+    await preArchive.loadAccount(uid1);
+
+    const legacyId = await preAuto.ensureIdentity(uid1);
+    const v1Key = await preKeyStore.generate(uid1, peerUid);
+    await preAuto.enableChat(uid1, peerUid, false);
+
+    // Seed verified v0.1.0 peer in DM
+    const peerId = generateIdentity(peerUid);
+    const wCid = wireChatId(uid1, peerUid);
+    const peerAnn = createAnnounce(peerId, wCid, BigInt(BASE_TIME - 1000));
+    await preAuto.onControlMessage(uid1, peerUid, peerUid, peerAnn, BigInt(BASE_TIME - 1000));
+    const peerKey = bundleKey(peerId.bundle);
+    await preAuto.approveDevice(uid1, peerUid, peerKey);
+
+    // Seal a v0.1.0 historical message under v1Key.aeadKey
+    const v1Wire = sealEnvelope(v1Key.aeadKey, v1Key.keyId, CONTEXT_MESSAGE, wCid, peerUid, packBody('История v0.1.0'), false);
+
+    // 2. Boot new Release B runtime over the exact same v0.1.0 disk storage!
+    const rt = new SpidergramDesktopRuntime(sharedLock, { store: sharedStore, archiveBackend: sharedArchive, relayHttpClient: OFFLINE_RELAY_HTTP });
+    rt.registerUpdateEmitter(() => undefined);
+    rt.registerRawApiCaller(async () => undefined);
+    rt.setCurrentUser(uid1.toString());
+    await rt.ensureLoaded();
+    await rt.v2.ensureAccountLoaded(uid1);
+    rt.v2.noteServerTime(BASE_TIME);
+
+    // Exact same deviceId & Ed25519 key preserved!
+    const v2Ds = rt.v2.deviceStateSync(uid1)!;
+    expect(v2Ds.deviceId).toBe(legacyId.bundle.deviceId);
+    expect(Buffer.from(v2Ds.ed25519Pub).toString('hex')).toBe(Buffer.from(legacyId.bundle.ed25519).toString('hex'));
+    // One calm notice line shown (no modal prompts!)
+    expect(rt.v2.hasCodeFormatNoticeSync(uid1)).toBe(true);
+    expect(rt.getSecurityStatusSummary().showCodeFormatNotice).toBe(true);
+    // Verified peer survived migration!
+    const devs = rt.auto.listDevices(uid1, peerUid);
+    expect(devs.some((d) => d.deviceKey === peerKey && d.verified)).toBe(true);
+    // Old v0.1.0 message decrypts cleanly via migrated aeadKey!
+    const openedV1 = await rt.v2.receiveSingle(uid1, peerUid, CONTEXT_MESSAGE, v1Wire, peerUid, false, BASE_TIME - 100);
+    expect(openedV1?.status).toBe('OK_LEGACY_V1');
+    expect(unpackBody(openedV1!.body!).text).toBe('История v0.1.0');
+
+    // 3. Two-account isolation: initialize second account uid2 alongside uid1
+    await rt.v2.ensureAccountLoaded(uid2);
+    expect(rt.v2.isLeader(uid1)).toBe(true);
+    expect(rt.v2.isLeader(uid2)).toBe(true);
+    const ds2Before = rt.v2.deviceStateSync(uid2)!;
+    expect(ds2Before.deviceId).not.toBe(v2Ds.deviceId);
+
+    // Logout uid1 -> wipes ONLY uid1 pre-keys & v2 state; uid2 stays completely intact & active!
+    await rt.v2.forgetAccount(uid1);
+    await rt.archive.forgetAccount(uid1);
+    expect(rt.v2.deviceStateSync(uid1)).toBeUndefined();
+    expect(await sharedStore.listPrefix!(`v2_pk_${uid1}_`)).toHaveLength(0);
+    expect(rt.v2.isLeader(uid2)).toBe(true);
+    expect(rt.v2.deviceStateSync(uid2)!.deviceId).toBe(ds2Before.deviceId);
+    expect((await sharedStore.listPrefix!(`v2_pk_${uid2}_`)).length).toBeGreaterThan(0);
+
+    await rt.v2.shutdownAll();
   });
 });
