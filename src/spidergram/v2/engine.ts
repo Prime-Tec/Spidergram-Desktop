@@ -1208,9 +1208,17 @@ export class SpiderV2Engine {
 
     installEpochLocked(st, ep, now);
     st.rotationTimestamps.push(now);
-    this.commitOrClearChat(chatId, 'epoch_rotate', 'FULL', [
+    if (!this.commitOrClearChat(chatId, 'epoch_rotate', 'FULL', [
       { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
-    ]);
+    ])) {
+      return {
+        ok: false,
+        reason: 'storage_commit_failed',
+        epochSeq: 0,
+        packets: [],
+        skippedDevicesWithoutPreKey: skippedNoPk,
+      };
+    }
     return {
       ok: true,
       reason: 'ok',
@@ -1234,16 +1242,18 @@ export class SpiderV2Engine {
     return out;
   }
 
-  /** Clears persisted pendingKeyPackets once the transport confirmed delivery to the network. */
-  confirmEpochPacketsSent(chatId: bigint, epochId: Uint8Array): boolean {
+  /** Removes ONE confirmed MEMBERS_V2 / KEYS_V2 packet from pendingKeyPackets; epoch activates only once empty. */
+  confirmEpochPacketSent(chatId: bigint, epochId: Uint8Array, packetWire: string): boolean {
+    if (!packetWire) return false;
     const st = this.chat(chatId);
     const ep = st.epochs.get(toHex(epochId));
     if (!ep || ep.pendingKeyPackets.length === 0) return false;
-    ep.pendingKeyPackets = [];
-    this.commitOrClearChat(chatId, 'epoch_packets_sent', 'NORMAL', [
+    const idx = ep.pendingKeyPackets.indexOf(packetWire);
+    if (idx < 0) return false;
+    ep.pendingKeyPackets.splice(idx, 1);
+    return this.commitOrClearChat(chatId, 'epoch_packet_sent', 'NORMAL', [
       { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
     ]);
-    return true;
   }
 
   onKeysV2(chatId: bigint, wire: string, allowTofu: boolean): V2ControlResult {
@@ -1608,15 +1618,17 @@ export class SpiderV2Engine {
         throw err;
       }
       if (!fbOk) {
-        // Storage completely unavailable: revert in-memory sendChain and abort send!
+        // Storage completely unavailable: revert in-memory sendChain and clear cache to reload exact disk state!
         ep.sendChain.nextIndex = i;
         ep.sendChain.chainKey = oldCk;
+        this.chats.delete(chatId.toString());
         mk.fill(0);
         return sendFail('storage_commit_failed', false);
       }
     } else if (!archived && viewOnce) {
       ep.sendChain.nextIndex = i;
       ep.sendChain.chainKey = oldCk;
+      this.chats.delete(chatId.toString());
       mk.fill(0);
       return sendFail('storage_commit_failed', false);
     }
@@ -2484,18 +2496,22 @@ export class SpiderV2Engine {
     return active.members.some((m) => m.userId === userId && m.deviceId === deviceId);
   }
 
-  private commitOrClearDevice(stage: string, durability: V2Durability, ops: readonly V2WriteOp[]): void {
+  private commitOrClearDevice(stage: string, durability: V2Durability, ops: readonly V2WriteOp[]): boolean {
     try {
-      this.storage.commitBatch(stage, durability, ops);
+      const ok = this.storage.commitBatch(stage, durability, ops);
+      if (!ok) this.device = undefined;
+      return ok;
     } catch (err) {
       this.device = undefined;
       throw err;
     }
   }
 
-  private commitOrClearChat(chatId: bigint, stage: string, durability: V2Durability, ops: readonly V2WriteOp[]): void {
+  private commitOrClearChat(chatId: bigint, stage: string, durability: V2Durability, ops: readonly V2WriteOp[]): boolean {
     try {
-      this.storage.commitBatch(stage, durability, ops);
+      const ok = this.storage.commitBatch(stage, durability, ops);
+      if (!ok) this.chats.delete(chatId.toString());
+      return ok;
     } catch (err) {
       this.chats.delete(chatId.toString());
       throw err;

@@ -298,7 +298,7 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       for (const b of others) {
         for (const p of r.packets) b.engine.onKeysV2(chatId, p, true);
       }
-      a.engine.confirmEpochPacketsSent(chatId, r.epochId!);
+      for (const p of r.packets) a.engine.confirmEpochPacketSent(chatId, r.epochId!, p);
       return r;
     };
 
@@ -414,7 +414,7 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       // Concurrent rotation race: A rotates WITH X, B rotates WITHOUT X -> B keeps sending only in its clean epoch!
       const rAWithX = A.engine.rotateEpoch(chatId, true);
       const rBNoX = B.engine.rotateEpoch(chatId, true);
-      B.engine.confirmEpochPacketsSent(chatId, rBNoX.epochId!);
+      for (const p of rBNoX.packets) B.engine.confirmEpochPacketSent(chatId, rBNoX.epochId!, p);
       for (const p of rAWithX.packets) B.engine.onKeysV2(chatId, p, true);
       const activeB = B.engine.activeSendEpoch(chatId)!;
       expect(activeB.members.some((m) => m.deviceId === 33n)).toBe(false);
@@ -510,7 +510,7 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       expect(B.engine.receiveMessage(chatId, CONTEXT_MESSAGE, s.wire!, 1n, false).status).toBe('OK');
       // Delivering pending packets + confirming switches seamlessly to ep2
       for (const p of pending[0].packets) expect(B.engine.onKeysV2(chatId, p, true).accepted).toBe(true);
-      expect(A2.confirmEpochPacketsSent(chatId, pending[0].epochId)).toBe(true);
+      for (const p of pending[0].packets) expect(A2.confirmEpochPacketSent(chatId, pending[0].epochId, p)).toBe(true);
       const s2 = A2.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('on-ep2'), false, false, false);
       expect(toHex(s2.epochId!)).toBe(toHex(pending[0].epochId));
       expect(B.engine.receiveMessage(chatId, CONTEXT_MESSAGE, s2.wire!, 1n, false).status).toBe('OK');
@@ -522,7 +522,7 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       const B = mkNode(2n, 22n);
       meet(A, B);
       const r = A.engine.rotateEpoch(chatId, true);
-      A.engine.confirmEpochPacketsSent(chatId, r.epochId!);
+      for (const p of r.packets) A.engine.confirmEpochPacketSent(chatId, r.epochId!, p);
       const m = A.engine.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('while-away'), false, false, false);
       now += 35n * DAY;
       expect(B.engine.onKeysV2(chatId, r.packets[0], true).reason).toBe('installed');
@@ -606,7 +606,7 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       alice.onAnnounceV2(chatId, bob.buildAnnounce(chatId, false), true);
       bob.onAnnounceV2(chatId, alice.buildAnnounce(chatId, false), true);
       const r1 = alice.rotateEpoch(chatId, true);
-      alice.confirmEpochPacketsSent(chatId, r1.epochId!);
+      for (const p of r1.packets) alice.confirmEpochPacketSent(chatId, r1.epochId!, p);
       for (const p of r1.packets) bob.onKeysV2(chatId, p, true);
 
       const draft = alice.sealDraft(chatId, utf8Encode('secret draft'))!;
@@ -616,7 +616,7 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
 
       // Supersede epoch 1
       const r2 = alice.rotateEpoch(chatId, true);
-      alice.confirmEpochPacketsSent(chatId, r2.epochId!);
+      for (const p of r2.packets) alice.confirmEpochPacketSent(chatId, r2.epochId!, p);
       for (const p of r2.packets) bob.onKeysV2(chatId, p, true);
 
       now += CALL_KEY_KEEP_AFTER_SUPERSEDE_SECONDS;
@@ -648,7 +648,7 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       alice.onAnnounceV2(chatId, bob.buildAnnounce(chatId, false), true);
       bob.onAnnounceV2(chatId, alice.buildAnnounce(chatId, false), true);
       const r = alice.rotateEpoch(chatId, true);
-      alice.confirmEpochPacketsSent(chatId, r.epochId!);
+      for (const p of r.packets) alice.confirmEpochPacketSent(chatId, r.epochId!, p);
       for (const p of r.packets) bob.onKeysV2(chatId, p, true);
 
       const msg = alice.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('authentic'), false, false, false);
@@ -706,7 +706,7 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       alice.onAnnounceV2(chatId, bob.buildAnnounce(chatId, false), true);
       bob.onAnnounceV2(chatId, alice.buildAnnounce(chatId, false), true);
       const r = alice.rotateEpoch(chatId, true);
-      alice.confirmEpochPacketsSent(chatId, r.epochId!);
+      for (const p of r.packets) alice.confirmEpochPacketSent(chatId, r.epochId!, p);
       for (const p of r.packets) bob.onKeysV2(chatId, p, true);
 
       const vo = alice.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('secret-photo'), true, true, false);
@@ -820,5 +820,47 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       expect(ds.deviceId).toBe(77n);
       expect(toHex(ds.ed25519Pub)).toBe(toHex(edExisting.publicKey));
     }
+  }, 20000);
+
+  it('confirms multi-packet epoch outbox per packet', () => {
+    const now = 1_750_000_000n;
+    const clock = () => now;
+    const chatId = -700010n;
+    const aStore = new InMemoryV2Storage();
+    const alice = new SpiderV2Engine(101n, aStore, clock);
+    alice.ensureInitialized(1n);
+    alice.initFreshV2Chat(chatId, false);
+
+    // Register 36 trusted v2 devices (> 32 inline limit) so rotateEpoch emits MEMBERS_V2 + 2 KEYS_V2 chunks = 3 packets
+    for (let i = 0; i < 36; i++) {
+      const pStore = new InMemoryV2Storage();
+      const peer = new SpiderV2Engine(BigInt(2000 + i), pStore, clock);
+      peer.ensureInitialized(BigInt(100 + i));
+      const ann = peer.buildAnnounce(chatId, false);
+      alice.onAnnounceV2(chatId, ann, true);
+    }
+
+    const rot = alice.rotateEpoch(chatId, true);
+    expect(rot.ok).toBe(true);
+    expect(rot.packets.length).toBeGreaterThanOrEqual(3);
+    expect(alice.activeSendEpoch(chatId)).toBeUndefined();
+
+    // Confirming only the first packet must keep all remaining packets pending and keep epoch unconfirmed
+    expect(alice.confirmEpochPacketSent(chatId, rot.epochId!, rot.packets[0])).toBe(true);
+
+    const afterOne = alice.pendingEpochPackets(chatId);
+    expect(afterOne.length).toBe(1);
+    expect(afterOne[0].packets.length).toBe(rot.packets.length - 1);
+    expect(afterOne[0].packets).not.toContain(rot.packets[0]);
+    expect(alice.activeSendEpoch(chatId)).toBeUndefined();
+
+    // Confirming remaining packets one by one activates the epoch only after the final packet
+    for (let i = 1; i < rot.packets.length - 1; i++) {
+      expect(alice.confirmEpochPacketSent(chatId, rot.epochId!, rot.packets[i])).toBe(true);
+      expect(alice.activeSendEpoch(chatId)).toBeUndefined();
+    }
+    expect(alice.confirmEpochPacketSent(chatId, rot.epochId!, rot.packets[rot.packets.length - 1])).toBe(true);
+    expect(alice.pendingEpochPackets(chatId).length).toBe(0);
+    expect(alice.activeSendEpoch(chatId)).toBeDefined();
   }, 20000);
 });
