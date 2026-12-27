@@ -433,12 +433,6 @@ export class SpiderKeyStore {
     return Boolean(chat && !chat.send);
   }
 
-  /** True if sending is enabled (or not explicitly disabled) for this chat. */
-  isSendEnabled(ownerUid: bigint, dialogId: bigint): boolean {
-    const chat = this.accounts.get(ownerUid)?.chats.get(dialogId);
-    return chat ? chat.send : true;
-  }
-
   /** Records the user's send toggle even when all legacy v1 keys were pruned (v2 chats). */
   async setSendEnabledForV2(ownerUid: bigint, dialogId: bigint, send: boolean): Promise<void> {
     if (ownerUid === 0n || dialogId === 0n) return;

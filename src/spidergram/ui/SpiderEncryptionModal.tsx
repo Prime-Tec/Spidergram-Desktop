@@ -63,11 +63,14 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
   const [postApproveHistoryOffer, setPostApproveHistoryOffer] = useState<{ deviceKey: string; label: string; code: string } | undefined>(undefined);
   const [confirmForgetKeys, setConfirmForgetKeys] = useState(false);
 
+  const [adminNotice, setAdminNotice] = useState(() => spidergramRuntime.getLastAdminHistoryNotice());
+
   const sync = () => {
     setState(spidergramRuntime.getChatUiState(chatId, threadId));
     setUpdateState(spidergramRuntime.getUpdateUiState());
     setChatOv(spidergramRuntime.getSecurityChatOverride(chatId));
     setChatEff(spidergramRuntime.getSecurityEffective(chatId));
+    setAdminNotice(spidergramRuntime.getLastAdminHistoryNotice());
   };
 
   useEffect(() => {
@@ -235,6 +238,32 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
         {state.scheduledTooFarWarning && (
           <div className="spider-notice is-warn">
             {state.scheduledTooFarWarning}
+          </div>
+        )}
+
+        {adminNotice && (
+          <div className="spider-notice is-info">
+            <span>{adminNotice}</span>
+            <button
+              type="button"
+              className="spider-btn spider-btn-sm"
+              onClick={() => spidergramRuntime.clearLastAdminHistoryNotice()}
+            >
+              Понятно
+            </button>
+          </div>
+        )}
+
+        {state.waitsForKey && !chatEff.alwaysEncrypt && (
+          <div className="spider-notice is-info">
+            <span>Ждём ключ шифрования для этого чата.</span>
+            <button
+              type="button"
+              className="spider-btn spider-btn-sm"
+              onClick={() => void spidergramRuntime.agreePlainWait(chatId)}
+            >
+              Писать без шифрования, пока ждём
+            </button>
           </div>
         )}
 

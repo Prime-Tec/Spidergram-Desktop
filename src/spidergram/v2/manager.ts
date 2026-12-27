@@ -665,10 +665,6 @@ export class SpiderV2Manager {
     return !rt.engine.canSendV1(wireChatId(ownerUid, dialogId));
   }
 
-  canSendV1Sync(ownerUid: bigint, dialogId: bigint): boolean {
-    return !this.isV2ChatSync(ownerUid, dialogId);
-  }
-
   hasLiveV2EpochsSync(ownerUid: bigint, dialogId: bigint): boolean {
     if (ownerUid === 0n || dialogId === 0n) return false;
     const rt = this.runtimes.get(ownerUid);
@@ -694,13 +690,6 @@ export class SpiderV2Manager {
     const wCid = wireChatId(ownerUid, dialogId);
     const cs = rt.engine.chat(wCid);
     return cs.protocolVersion >= 2 && rt.engine.pendingEpochPackets(wCid).length > 0;
-  }
-
-  hasSendableOrPendingCleanEpochSync(ownerUid: bigint, dialogId: bigint): boolean {
-    if (ownerUid === 0n || dialogId === 0n) return false;
-    const rt = this.runtimes.get(ownerUid);
-    if (!rt || rt.forgotten || !rt.initialized) return false;
-    return rt.engine.hasSendableOrPendingCleanEpoch(wireChatId(ownerUid, dialogId));
   }
 
   listV2DialogsSync(ownerUid: bigint): bigint[] {
@@ -1830,6 +1819,7 @@ export class SpiderV2Manager {
         const active = rt.engine.activeSendEpoch(wCid);
         if (active) {
           await this.recordSendableEpochSeqLocked(rt, wCid, active.epochSeq);
+          await this.autoEngine.clearPlainOk(rt.ownerUid, dialogId);
           sendableSeq = active.epochSeq;
         }
       }

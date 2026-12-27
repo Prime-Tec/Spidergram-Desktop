@@ -886,32 +886,6 @@ export class SpiderV2Store implements V2Storage {
     return Array.from(set);
   }
 
-  async deleteChatCompletely(wireChatId: bigint, dialogId: bigint): Promise<void> {
-    const cidStr = wireChatId.toString();
-    const ekPks: string[] = [];
-    for (const pk of this.epochKeys.keys()) {
-      if (pk.startsWith(`${cidStr}:`)) ekPks.push(pk);
-    }
-    this.chats.delete(cidStr);
-    for (const pk of ekPks) this.epochKeys.delete(pk);
-    const metaDel = [
-      `dlg:${cidStr}`,
-      `catchup_cur:${dialogId.toString()}`,
-      `v2_sendable_seq:${cidStr}`,
-      `ann_v2:${cidStr}`,
-    ];
-    for (const mk of metaDel) this.meta.delete(mk);
-    await this.archive.enqueueAccountOp(this.ownerUid, async () => {
-      await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
-        stage: 'delete_chat_v2',
-        durability: 'FULL',
-        deleteChats: [cidStr],
-        deleteEpochKeyPks: ekPks,
-        deleteV2MetaKeys: metaDel,
-      });
-    });
-  }
-
   private buildArchiveRecord(e: V2ArchiveEntry, ctx?: V2ArchiveWriteContext): SpiderArchiveRecord {
     const dialogId = ctx?.dialogId && ctx.dialogId !== 0n
       ? ctx.dialogId

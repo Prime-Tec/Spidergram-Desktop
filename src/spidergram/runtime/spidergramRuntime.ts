@@ -132,6 +132,7 @@ import {
 import { encodeRichMessageSafe, richMessageToPlainFallback } from '../core/rich';
 import {
   exportSpiderKey,
+  type SecureStoreBackend,
   type SpiderChatKey,
   spiderKeyFingerprint,
   SpiderKeyStore,
@@ -197,6 +198,7 @@ import {
   reactionToTagKey,
   type RelayBoxTarget,
   type RelayDeliveredMessage,
+  type RelayHttpClient,
   type RelayStatus,
   type BackupCreateResult,
   type BackupEstimate,
@@ -207,6 +209,7 @@ import {
   CHAT_FLAG_NO_COPY_ME,
   CHAT_FLAG_NO_COPY_THEM,
   CHAT_FLAG_SEND,
+  type ArchiveBackend,
   SpiderArchiveStore,
   SpiderAutoEngine,
   SpiderAvatarsManager,
@@ -388,22 +391,22 @@ const NO_COPY_OFF_TEXT = '✅ Spidergram: копировать и пересыл
 const DEFAULT_PART_CIPHER_LIMIT = 2000n * 1024n * 1024n;
 
 export class SpidergramDesktopRuntime {
-  readonly store = createDpapiSecureStore();
-  readonly keyStore = new SpiderKeyStore(this.store);
-  readonly capsStore = new SpiderCapsStore(this.store);
-  readonly archive = new SpiderArchiveStore(this.store);
-  readonly backup = new SpiderBackupManager(this.store, this.archive);
+  readonly store: SecureStoreBackend;
+  readonly keyStore: SpiderKeyStore;
+  readonly capsStore: SpiderCapsStore;
+  readonly archive: SpiderArchiveStore;
+  readonly backup: SpiderBackupManager;
   readonly boards = new SpiderBoardsManager();
-  readonly noCopy = new SpiderNoCopyManager(this.store);
-  readonly securityPrefs = new SpiderSecurityPrefsStore(this.store);
-  readonly ghost = new SpiderGhostEngine(this.store);
-  readonly tags = new SpiderTagsManager(this.store);
-  readonly folders = new SpiderFoldersManager(this.store);
-  readonly gifs = new SpiderGifsManager(this.store);
-  readonly circle = new SpiderCircleEngine(this.store, () => this.notifyUi());
+  readonly noCopy: SpiderNoCopyManager;
+  readonly securityPrefs: SpiderSecurityPrefsStore;
+  readonly ghost: SpiderGhostEngine;
+  readonly tags: SpiderTagsManager;
+  readonly folders: SpiderFoldersManager;
+  readonly gifs: SpiderGifsManager;
+  readonly circle: SpiderCircleEngine;
   readonly avatars = new SpiderAvatarsManager<ApiUser, ApiPhoto>();
-  readonly music = new SpiderMusicManager(this.store);
-  readonly themes = new SpiderThemesManager(this.store);
+  readonly music: SpiderMusicManager;
+  readonly themes: SpiderThemesManager;
   readonly parts = new SpiderPartsAssembler();
   readonly auto: SpiderAutoEngine;
   readonly relay: SpiderRelayEngine;
@@ -491,7 +494,24 @@ export class SpidergramDesktopRuntime {
     this.partCipherLimitBytes = bytes > 0n ? bytes : DEFAULT_PART_CIPHER_LIMIT;
   }
 
-  constructor(lockProvider?: AccountLockProvider) {
+  constructor(
+    lockProvider?: AccountLockProvider,
+    deps?: { store?: SecureStoreBackend; archiveBackend?: ArchiveBackend; relayHttpClient?: RelayHttpClient },
+  ) {
+    this.store = deps?.store ?? createDpapiSecureStore();
+    this.keyStore = new SpiderKeyStore(this.store);
+    this.capsStore = new SpiderCapsStore(this.store);
+    this.archive = new SpiderArchiveStore(this.store, deps?.archiveBackend);
+    this.backup = new SpiderBackupManager(this.store, this.archive);
+    this.noCopy = new SpiderNoCopyManager(this.store);
+    this.securityPrefs = new SpiderSecurityPrefsStore(this.store);
+    this.ghost = new SpiderGhostEngine(this.store);
+    this.tags = new SpiderTagsManager(this.store);
+    this.folders = new SpiderFoldersManager(this.store);
+    this.gifs = new SpiderGifsManager(this.store);
+    this.circle = new SpiderCircleEngine(this.store, () => this.notifyUi());
+    this.music = new SpiderMusicManager(this.store);
+    this.themes = new SpiderThemesManager(this.store);
     this.keyStore.setPruneGuard(
       (ownerUid, dialogId) => this.archive.isDialogBackfillCompleteSync(ownerUid, dialogId),
     );
@@ -543,7 +563,7 @@ export class SpidergramDesktopRuntime {
         });
       },
       onStatusChanged: () => this.notifyUi(),
-    });
+    }, deps?.relayHttpClient);
 
     this.v2 = new SpiderV2Manager(
       this.archive,
@@ -922,10 +942,6 @@ export class SpidergramDesktopRuntime {
     return enc;
   }
 
-  getOutgoingIntent(webChatId: string, msgId: number): boolean | undefined {
-    return this.outgoingIntentByMsgKey.get(`${webChatId}:${msgId}`);
-  }
-
   /** Computes A5 notification display policy for a chat message (name+text [default], name only, nothing). */
   getNotificationPrivacy(
     webChatId: string | undefined,
@@ -1028,6 +1044,7 @@ export class SpidergramDesktopRuntime {
         this.archive.loadAccount(next),
         this.backup.loadAccount(next),
       ]);
+      this.startBackupScheduler(next);
       await this.v2.ensureAccountLoaded(next);
       if (isTauriRuntime()) {
         const curBk = this.backup.getSettings(next);
@@ -1046,7 +1063,6 @@ export class SpidergramDesktopRuntime {
       }
       this.circle.startPolling(next, false);
       this.scheduleArchiveBackfill(next);
-      this.startBackupScheduler(next);
       void this.probeSavedMessagesForBackup(next);
       void this.checkSavedMessagesHistoryTransfers(next);
       this.notifyUi();
@@ -1790,11 +1806,9 @@ export class SpidergramDesktopRuntime {
     const uid = this.currentUserId;
     const chats = this.listEnabledWebChats();
     const pendingTotal = chats.reduce((acc, c) => acc + c.pending, 0);
-    const v2Ds = uid !== 0n ? this.v2.deviceStateSync(uid) : undefined;
     const id = uid !== 0n ? this.auto.getIdentity(uid) : undefined;
-    const myFullCode = v2Ds?.ed25519Pub?.length === 32
-      ? v2FullSafetyCode24(v2Ds.ed25519Pub)
-      : (id ? bundleFullCode(id.bundle) : '—');
+    const myFullCode = (uid !== 0n ? this.v2.myFullCodeSync(uid) : undefined)
+      ?? (id ? bundleFullCode(id.bundle) : '—');
     const bSet = uid !== 0n ? this.backup.getSettings(uid) : undefined;
     const hasCode = Boolean(uid !== 0n && this.backup.hasRecoveryCode(uid) && bSet?.recoveryCodeConfirmed);
     const lastBackupAt = bSet?.lastBackupAt ?? 0;
@@ -1877,9 +1891,8 @@ export class SpidergramDesktopRuntime {
     const myCode = v2Ds?.ed25519Pub?.length === 32
       ? v2SafetyCode16(v2Ds.ed25519Pub)
       : (id ? bundleCode(id.bundle) : '—');
-    const myFullCode = v2Ds?.ed25519Pub?.length === 32
-      ? v2FullSafetyCode24(v2Ds.ed25519Pub)
-      : (id ? bundleFullCode(id.bundle) : '—');
+    const myFullCode = (uid !== 0n ? this.v2.myFullCodeSync(uid) : undefined)
+      ?? (id ? bundleFullCode(id.bundle) : '—');
     const isStandbyWindow = uid !== 0n && this.v2.storeFor(uid) !== undefined && !this.v2.isLeader(uid);
     const canSendAdminHistory30d = uid !== 0n && dialogId < 0n && this.isKnownGroupAdmin(uid, dialogId, uid);
 
@@ -3060,6 +3073,7 @@ export class SpidergramDesktopRuntime {
     if (this.isExplicitlyPlain(ownerUid, dialogId, topicId)) {
       return { mode: 'plain' };
     }
+    await this.v2.ensureAccountLoaded(ownerUid);
     const isV2 = this.v2.isV2ChatSync(ownerUid, dialogId);
     const hasV2Epochs = this.v2.hasLiveV2EpochsSync(ownerUid, dialogId);
     if (isV2 || hasV2Epochs) {
