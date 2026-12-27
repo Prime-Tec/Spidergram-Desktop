@@ -1014,14 +1014,41 @@ export function openMessageV2(params: {
   return { status: 'OK', body, isMedia, v2Auth, msgRand };
 }
 
+export type V2AuthVerifyStatus = 'VERIFIED_PINNED' | 'UNVERIFIED_UNKNOWN_DEVICE' | 'INVALID';
+
+export interface V2AuthVerifyResult {
+  readonly status: V2AuthVerifyStatus;
+  readonly senderDeviceId: bigint;
+  readonly senderEd25519?: Uint8Array;
+  readonly epochId?: Uint8Array;
+  readonly epochSeq: number;
+  readonly senderIdx: number;
+  readonly msgIndex: number;
+}
+
+export function extractV2AuthDeviceId(v2Auth: Uint8Array | undefined): bigint | undefined {
+  if (!v2Auth || v2Auth.length !== V2_AUTH_BYTES || v2Auth[0] !== V2_AUTH_VERSION) return undefined;
+  const r = new BeReader(v2Auth, 1 + 1 + EPOCH_ID_BYTES + 4 + MEMBERS_HASH_BYTES);
+  return r.getInt64();
+}
+
+/**
+ * Verifies an archived message's Ed25519 signature against an externally pinned sender public key.
+ * - VERIFIED_PINNED: signature valid AND key matches `expectedSenderEd25519`.
+ * - UNVERIFIED_UNKNOWN_DEVICE: signature mathematically valid, but `expectedSenderEd25519` is absent
+ *   (device not pinned locally; UI must display "forwarded by admin", never "verified").
+ * - INVALID: malformed, bad signature, or key mismatches the pinned key.
+ */
 export function verifyV2Auth(
   chatId: bigint,
   senderUserId: bigint,
   body: Uint8Array,
   isMedia: boolean,
-  v2Auth: Uint8Array,
-): boolean {
-  if (v2Auth.length !== V2_AUTH_BYTES || v2Auth[0] !== V2_AUTH_VERSION) return false;
+  v2Auth: Uint8Array | undefined,
+  expectedSenderEd25519?: Uint8Array,
+): V2AuthVerifyResult {
+  const invalid: V2AuthVerifyResult = { status: 'INVALID', senderDeviceId: 0n, epochSeq: 0, senderIdx: -1, msgIndex: -1 };
+  if (!v2Auth || v2Auth.length !== V2_AUTH_BYTES || v2Auth[0] !== V2_AUTH_VERSION) return invalid;
   const r = new BeReader(v2Auth, 1);
   const context = r.getByte();
   const epochId = r.take(EPOCH_ID_BYTES);
@@ -1035,12 +1062,24 @@ export function verifyV2Auth(
   const senderEd25519 = r.take(ED25519_PUBLIC_BYTES);
   const signature = r.take(ED25519_SIGNATURE_BYTES);
   const expectedSemantic = isMedia ? FLAG_MEDIA : 0;
-  if (semanticFlags !== expectedSemantic) return false;
+  if (semanticFlags !== expectedSemantic) return invalid;
+  if (expectedSenderEd25519 && !bytesEqual(senderEd25519, expectedSenderEd25519)) {
+    return invalid;
+  }
   const sigInput = buildSigInput(
     context, chatId, epochId, epochSeq, membersHash,
     senderUserId, senderDeviceId, senderIdx, msgIndex, semanticFlags, msgRand, body,
   );
-  return ed25519Verify(senderEd25519, sigInput, signature);
+  if (!ed25519Verify(senderEd25519, sigInput, signature)) return invalid;
+  return {
+    status: expectedSenderEd25519 ? 'VERIFIED_PINNED' : 'UNVERIFIED_UNKNOWN_DEVICE',
+    senderDeviceId,
+    senderEd25519,
+    epochId,
+    epochSeq,
+    senderIdx,
+    msgIndex,
+  };
 }
 
 export function wireLengthV2(body: Uint8Array, isMedia: boolean, canPack: boolean): number {

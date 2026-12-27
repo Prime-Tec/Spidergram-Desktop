@@ -1,11 +1,28 @@
 /**
- * Spidergram v2: pure state machine & key lifecycle engine (B1, B2, B3, B5).
- * Pure TypeScript (no Web A / DOM / Telegram dependencies), behaviour- and wire-identical to Android SpiderV2Engine.java.
+ * SpiderV2Engine: pure, platform-agnostic v2 protocol state machine (TypeScript).
+ * Mirrors Android SpiderV2Engine.java 1:1 in behaviour, state transitions, and binary serialization.
+ *
+ * Security invariants enforced directly by the engine:
+ *  - Own chain exists ONLY as sendChain (myIdx is never placed in recvChains).
+ *  - Pre-keys are erased upon ACK of all active peers (+24h) and strictly within <=7d after rotate / <=14d from creation.
+ *  - Skipped keys are stored row-by-row with capacity >= MAX_CHAIN_INDEX (no destructive eviction on reverse history load).
+ *  - Active send epoch dynamically checks current peer trust (rejected/untrusted/removed devices never receive new sends).
+ *  - Messages from rejected devices never get a trusted lock (existing archived messages remain untouched).
+ *  - KEYS_V2 enforces creator membership in D and respects confirmNewDevices even before ANNOUNCE_V2.
+ *  - Outgoing KEYS_V2 packets are committed atomically with the epoch (pendingKeyPackets) until confirmed sent.
+ *  - Incoming KEYS_V2 expiry and seenEpochIds retention are measured relative to min(now, lastSyncedAt).
+ *  - Legacy v1 messages in flight / in history still open while v1 keys exist; post-upgrade new v1 gets no trusted lock.
+ *  - draftKey / callKey of superseded epochs expire in 24h / 1h (max 8d overall).
+ *  - v2Auth verification checks the pinned Ed25519 key for (senderUserId, senderDeviceId).
+ *  - v2 upgrade requires both CAPS_LEVEL_V2 and a valid pre-key for every active trusted peer.
+ *  - viewOnce messages retain mk until explicit consumeViewOnce() (max 7d), never touching the archive.
+ *  - All state + row-level epoch keys + archive writes commit atomically via V2Storage.commitBatch().
  */
 import {
   BeReader,
+  BeWriter,
   bytesEqual,
-  readBe64,
+  fromHex,
   toHex,
   utf8Decode,
   utf8Encode,
@@ -14,10 +31,22 @@ import {
   CONTEXT_CALL,
   CONTEXT_DRAFT,
   envelopeKind,
+  openEnvelopeAny,
+  parseEnvelope,
   SPIDER_VERSION,
+  unwrapBytes,
 } from '../core/codec';
 import { KEY_BYTES, randomBytes } from '../core/crypto';
-import { ed25519Generate, mlKemGenerate, x25519Generate } from '../core/pq';
+import {
+  ED25519_PUBLIC_BYTES,
+  ed25519Generate,
+  isValidMlKemPublic,
+  isValidX25519Public,
+  MLKEM_PUBLIC_BYTES,
+  mlKemGenerate,
+  X25519_BYTES,
+  x25519Generate,
+} from '../core/pq';
 import { wireIdBytes } from '../core/relayCodec';
 import {
   ANNOUNCE_FLAG_NEED_EPOCH,
@@ -33,8 +62,11 @@ import {
   deriveMsgKey,
   deriveNextChainKey,
   deriveServiceKeys,
+  EPOCH_ID_BYTES,
+  extractV2AuthDeviceId,
   isCanonicalOrder,
   MAX_CHAIN_INDEX,
+  MEMBERS_HASH_BYTES,
   openMessageV2,
   openServiceV2,
   parseAnnounceV2,
@@ -42,53 +74,64 @@ import {
   parseMembersV2,
   parseMessageV2,
   parseVouchV2,
-  peekServiceEpochId,
   sealMessageV2,
   sealServiceV2,
-  v2IdentityHash,
-  type V2Member,
-  type V2PreKeySecret,
-  type V2RecipientPreKey,
+  V2AuthVerifyResult,
+  V2Member,
+  V2PreKeySecret,
+  V2RecipientPreKey,
   VERDICT_APPROVE,
+  verifyV2Auth,
   VERSION_MSG_V2,
+  VERSION_SVC_V2,
+  v2IdentityHash,
 } from './codec';
 
+// ---- Protocol timing & bounds constants (matching SpiderV2Engine.java) ------------------------
+
 export const PREKEY_ROTATE_SECONDS = 7n * 86400n;
-export const PREKEY_KEEP_SECONDS = 30n * 86400n;
+export const PREKEY_KEEP_AFTER_ROTATE_SECONDS = 7n * 86400n;
+export const PREKEY_MAX_LIFETIME_SECONDS = 14n * 86400n;
+export const PREKEY_ACK_GRACE_SECONDS = 24n * 3600n;
 export const PREKEY_WAKEUP_GRACE_SECONDS = 24n * 3600n;
+
 export const EPOCH_ROTATE_SECONDS = 7n * 86400n;
 export const EPOCH_ROTATE_MESSAGES = 4096;
 export const EPOCH_KEEP_SECONDS = 30n * 86400n;
+
+export const DRAFT_KEY_KEEP_AFTER_SUPERSEDE_SECONDS = 24n * 3600n;
+export const CALL_KEY_KEEP_AFTER_SUPERSEDE_SECONDS = 3600n;
+export const SERVICE_KEY_MAX_LIFETIME_SECONDS = 8n * 86400n;
+
+export const VIEW_ONCE_MAX_KEEP_SECONDS = 7n * 86400n;
+export const V1_IN_FLIGHT_GRACE_SECONDS = 300n;
+
 export const SEEN_EPOCHS_KEEP_SECONDS = 45n * 86400n;
-export const MIN_SEEN_EPOCHS_KEPT = 512;
-export const MAX_SKIP_AHEAD = 8192;
-export const MAX_STORED_SKIPPED_PER_CHAIN = 2048;
-export const MAX_STORED_SKIPPED_PER_CHAT = 8192;
+export const MIN_SEEN_EPOCHS = 512;
+
+export const MAX_SKIP_AHEAD = MAX_CHAIN_INDEX;
+export const BAD_JUMP_THRESHOLD = 256;
+export const BAD_JUMP_LIMIT_PER_MIN = 5;
 export const MAX_EPOCH_SEQ_JUMP = 256;
 export const V2_UPGRADE_GRACE_SECONDS = 7n * 86400n;
 export const SILENT_DEVICE_PATIENCE_SECONDS = 10n * 86400n;
 export const MAX_ROTATIONS_PER_DAY = 8;
-export const MAX_CONSUMED_PER_EPOCH = 256;
 export const MAX_CLOCK_SKEW_SECONDS = 600n;
-export const BAD_JUMP_THRESHOLD = 256;
-export const BAD_JUMP_LIMIT_PER_MIN = 4;
 
-const STATE_MAGIC = 0x53505632; // "SPV2"
-const STATE_VERSION = 1;
+export const KEY_KIND_SKIPPED = 1;
+export const KEY_KIND_PENDING_ARCHIVE = 2;
+export const KEY_KIND_VIEW_ONCE = 3;
+export const KEY_KIND_CONSUMED = 4;
 
-// ---- External pluggable interfaces ------------------------------------------------------------
+const STATE_MAGIC = utf8Encode('SPV2');
+const STATE_VERSION = 2;
+const KIND_DEVICE = 1;
+const KIND_CHAT = 2;
+const KIND_PREKEY = 3;
 
-export type V2Clock = () => bigint;
+// ---- Unified transactional storage & archive interfaces ---------------------------------------
 
-export interface V2Storage {
-  loadDeviceState(): Uint8Array | undefined;
-  saveDeviceState(stage: string, data: Uint8Array): void;
-  loadChatState(chatId: bigint): Uint8Array | undefined;
-  saveChatState(chatId: bigint, stage: string, data: Uint8Array): void;
-  loadPreKey(preKeyId: number): Uint8Array | undefined;
-  savePreKey(preKeyId: number, secretBlob: Uint8Array): void;
-  deletePreKey(preKeyId: number): void;
-}
+export type V2Durability = 'FULL' | 'NORMAL';
 
 export interface V2ArchiveEntry {
   readonly wireId: Uint8Array;
@@ -99,57 +142,144 @@ export interface V2ArchiveEntry {
   readonly body: Uint8Array;
   readonly isMedia: boolean;
   readonly v2Auth?: Uint8Array;
+  readonly legacyFormat?: boolean;
+  readonly trustedLock?: boolean;
 }
 
-export interface V2ArchiveSink {
-  putDurable(entry: V2ArchiveEntry): boolean;
-  get(wireId: Uint8Array): V2ArchiveEntry | undefined;
-  isDialogBackfillComplete(chatId: bigint): boolean;
-}
-
-// ---- Result types -----------------------------------------------------------------------------
-
-export type V2RecvStatus =
-  | 'OK'
-  | 'FROM_ARCHIVE'
-  | 'INVALID_SIGNATURE'
-  | 'DECRYPT_FAILED'
-  | 'UNKNOWN_EPOCH'
-  | 'EXPIRED_KEY'
-  | 'KEY_ERASED'
-  | 'SKIP_LIMIT_EXCEEDED'
-  | 'RATE_LIMITED'
-  | 'DOWNGRADE_REJECTED'
-  | 'MALFORMED';
-
-export interface V2SendResult {
-  readonly ok: boolean;
-  readonly error?: string;
-  readonly wire?: string;
-  readonly wireId?: Uint8Array;
-  readonly epochId?: Uint8Array;
+export interface V2EpochKeyRow {
+  readonly chatId: bigint;
+  readonly epochId: Uint8Array;
+  readonly kind: number; // KEY_KIND_*
   readonly senderIdx: number;
   readonly msgIndex: number;
-  readonly v2Auth?: Uint8Array;
-  readonly archiveSaved: boolean;
-  readonly needRotation: boolean;
-  readonly rotationPackets: string[];
+  readonly msgKey?: Uint8Array; // absent for KEY_KIND_CONSUMED
+  readonly wireId?: Uint8Array; // set for PENDING_ARCHIVE, VIEW_ONCE, CONSUMED
+  readonly createdAt: bigint;
 }
 
-export interface V2RecvResult {
-  readonly status: V2RecvStatus;
-  readonly body?: Uint8Array;
-  readonly isMedia: boolean;
-  readonly senderUserId: bigint;
-  readonly senderDeviceId: bigint;
-  readonly epochId?: Uint8Array;
-  readonly msgIndex: number;
-  readonly v2Auth?: Uint8Array;
-  readonly archiveFailed: boolean;
-  readonly needRotation: boolean;
-  readonly snapshotRollbackDetected: boolean;
-  readonly duplicateIndexAnomaly: boolean;
+export type V2WriteOp =
+  | { readonly type: 'saveDeviceMeta'; readonly data: Uint8Array }
+  | { readonly type: 'savePreKey'; readonly preKeyId: number; readonly blob: Uint8Array }
+  | { readonly type: 'deletePreKey'; readonly preKeyId: number }
+  | { readonly type: 'saveChatMeta'; readonly chatId: bigint; readonly data: Uint8Array }
+  | { readonly type: 'putEpochKey'; readonly row: V2EpochKeyRow }
+  | {
+    readonly type: 'deleteEpochKey';
+    readonly chatId: bigint;
+    readonly epochId: Uint8Array;
+    readonly kind: number;
+    readonly senderIdx: number;
+    readonly msgIndex: number;
+  }
+  | { readonly type: 'deleteAllEpochKeys'; readonly chatId: bigint; readonly epochId: Uint8Array }
+  | { readonly type: 'putArchive'; readonly entry: V2ArchiveEntry };
+
+/**
+ * Single transactional storage + archive interface for SQLite (Android, secure_delete=ON)
+ * and IndexedDB (Desktop, single readwrite transaction).
+ */
+export interface V2Storage {
+  loadDeviceMeta(): Uint8Array | undefined;
+  loadPreKey(preKeyId: number): Uint8Array | undefined;
+  loadChatMeta(chatId: bigint): Uint8Array | undefined;
+  getEpochKey(chatId: bigint, epochId: Uint8Array, kind: number, senderIdx: number, msgIndex: number): V2EpochKeyRow | undefined;
+  findEpochKeyByWireId(chatId: bigint, kind: number, wireId: Uint8Array): V2EpochKeyRow | undefined;
+  listEpochKeys(chatId: bigint, epochId?: Uint8Array, kind?: number): V2EpochKeyRow[];
+  getArchive(wireId: Uint8Array): V2ArchiveEntry | undefined;
+  isDialogBackfillComplete(chatId: bigint): boolean;
+  /**
+   * Executes all operations atomically in a single DB transaction (all succeed or all roll back).
+   * Returns false if the transaction cannot be committed (e.g. archive disk full / key error).
+   * Durability 'FULL' requires fsync / strict durability before returning (used before network send).
+   */
+  commitBatch(stage: string, durability: V2Durability, ops: readonly V2WriteOp[]): boolean;
 }
+
+export type V2Clock = () => bigint;
+
+// ---- State data structures --------------------------------------------------------------------
+
+export interface V2PreKeyMeta {
+  readonly preKeyId: number;
+  readonly createdAt: bigint;
+  replacedAt: bigint;
+  readonly x25519Pub: Uint8Array;
+  readonly mlkemPub: Uint8Array;
+}
+
+export interface V2DeviceState {
+  readonly ownerUid: bigint;
+  readonly deviceId: bigint;
+  readonly ed25519Pub: Uint8Array;
+  readonly ed25519Priv: Uint8Array;
+  currentPreKeyId: number;
+  lastSyncedAt: bigint;
+  readonly preKeys: Map<number, V2PreKeyMeta>;
+}
+
+export interface V2PeerDevice {
+  readonly userId: bigint;
+  readonly deviceId: bigint;
+  readonly ed25519Pub: Uint8Array;
+  trusted: boolean;
+  rejected: boolean;
+  rejectedAt: bigint;
+  verified: boolean;
+  capsLevel: number;
+  highestPreKeyId: number;
+  preKeyCreated: bigint;
+  x25519Pub?: Uint8Array;
+  mlkemPub?: Uint8Array;
+  ackedMyPreKeyId: number;
+  readonly firstSeenAt: bigint;
+}
+
+export interface V2ChainState {
+  nextIndex: number;
+  chainKey: Uint8Array;
+  badJumpCount: number;
+  badJumpWindowAt: bigint;
+}
+
+export interface V2EpochState {
+  readonly epochId: Uint8Array;
+  readonly epochSeq: number;
+  readonly createdAt: bigint;
+  readonly installedAt: bigint;
+  supersededAt: bigint;
+  readonly creatorUserId: bigint;
+  readonly creatorDeviceId: bigint;
+  readonly membersHash: Uint8Array;
+  readonly members: V2Member[];
+  readOnly: boolean;
+  readonly myIdx: number;
+  readonly sendChain: V2ChainState;
+  /** Strictly for peer indices idx !== myIdx. Own chain NEVER resides here. */
+  readonly recvChains: Map<number, V2ChainState>;
+  readonly relayKey: Uint8Array;
+  readonly relayItemKey: Uint8Array;
+  draftKey?: Uint8Array;
+  callKey?: Uint8Array;
+  /** Ready signed KEYS_V2/MEMBERS_V2 wire packets persisted atomically until confirmEpochPacketsSent(). */
+  pendingKeyPackets: string[];
+}
+
+export interface V2ChatState {
+  readonly chatId: bigint;
+  protocolVersion: number;
+  confirmNewDevices: boolean;
+  v2ReadySince: bigint;
+  v2UpgradedAt: bigint;
+  maxEpochSeq: number;
+  readonly legacyV1Keys: Map<number, Uint8Array>;
+  readonly seenEpochIds: Map<string, bigint>;
+  rotationTimestamps: bigint[];
+  readonly knownDevices: Map<string, V2PeerDevice>;
+  readonly pendingMembers: Map<string, V2Member[]>;
+  readonly epochs: Map<string, V2EpochState>;
+}
+
+// ---- Operation result types -------------------------------------------------------------------
 
 export interface V2ControlResult {
   readonly accepted: boolean;
@@ -165,155 +295,336 @@ export interface V2RotateResult {
   readonly epochId?: Uint8Array;
   readonly epochSeq: number;
   readonly packets: string[];
+  readonly skippedDevicesWithoutPreKey: string[];
 }
 
-// ---- State models -----------------------------------------------------------------------------
-
-export interface V2PreKeyMeta {
-  preKeyId: number;
-  createdAt: bigint;
-  replacedAt: bigint;
-  x25519Pub: Uint8Array;
-  mlkemPub: Uint8Array;
+export interface V2PendingEpochOutbox {
+  readonly epochId: Uint8Array;
+  readonly epochSeq: number;
+  readonly packets: string[];
 }
 
-export interface V2DeviceState {
-  ownerUid: bigint;
-  deviceId: bigint;
-  ed25519Pub: Uint8Array;
-  ed25519Priv: Uint8Array;
-  currentPreKeyId: number;
-  lastOnlineAt: bigint;
-  preKeys: Map<number, V2PreKeyMeta>;
-}
-
-export interface V2PeerDevice {
-  userId: bigint;
-  deviceId: bigint;
-  ed25519Pub: Uint8Array;
-  trusted: boolean;
-  rejected: boolean;
-  verified: boolean;
-  capsLevel: number;
-  highestPreKeyId: number;
-  preKeyCreated: bigint;
-  x25519Pub?: Uint8Array;
-  mlkemPub?: Uint8Array;
-  firstSeenAt: bigint;
-}
-
-export interface V2ChainState {
-  nextIndex: number;
-  chainKey: Uint8Array;
-  badJumpCount: number;
-  badJumpWindowAt: bigint;
-}
-
-export interface V2StoredMsgKey {
+export interface V2SendResult {
+  readonly ok: boolean;
+  readonly error?: string;
+  readonly wire?: string;
+  readonly wireId?: Uint8Array;
+  readonly epochId?: Uint8Array;
   readonly senderIdx: number;
   readonly msgIndex: number;
-  readonly msgKey: Uint8Array;
-  readonly wireId?: Uint8Array;
-  readonly createdAt: bigint;
+  readonly v2Auth?: Uint8Array;
+  readonly archiveSaved: boolean;
+  readonly needRotation: boolean;
+  readonly rotationPackets: string[];
 }
 
-export interface V2EpochState {
-  epochId: Uint8Array;
-  epochSeq: number;
-  createdAt: bigint;
-  supersededAt: bigint;
-  creatorUserId: bigint;
-  creatorDeviceId: bigint;
-  membersHash: Uint8Array;
-  members: V2Member[];
-  readOnly: boolean;
-  myIdx: number;
-  sendChain: V2ChainState;
-  recvChains: Map<number, V2ChainState>;
-  skippedKeys: Map<string, V2StoredMsgKey>;
-  pendingArchiveKeys: Map<string, V2StoredMsgKey>;
-  consumedIndices: Map<string, string>;
-  relayKey: Uint8Array;
-  relayItemKey: Uint8Array;
-  draftKey: Uint8Array;
-  callKey: Uint8Array;
+export type V2RecvStatus =
+  | 'OK'
+  | 'FROM_ARCHIVE'
+  | 'OK_LEGACY_V1'
+  | 'DOWNGRADE_LEGACY_V1'
+  | 'DOWNGRADE_REJECTED'
+  | 'SENDER_REJECTED'
+  | 'UNKNOWN_EPOCH'
+  | 'EXPIRED_KEY'
+  | 'KEY_ERASED'
+  | 'SKIP_LIMIT_EXCEEDED'
+  | 'RATE_LIMITED'
+  | 'DECRYPT_FAILED'
+  | 'INVALID_SIGNATURE'
+  | 'MALFORMED';
+
+export interface V2RecvResult {
+  readonly status: V2RecvStatus;
+  readonly body?: Uint8Array;
+  readonly isMedia: boolean;
+  readonly senderUserId: bigint;
+  readonly senderDeviceId: bigint;
+  readonly epochId?: Uint8Array;
+  readonly msgIndex: number;
+  readonly v2Auth?: Uint8Array;
+  readonly archiveFailed: boolean;
+  readonly needRotation: boolean;
+  readonly snapshotRollbackDetected: boolean;
+  readonly duplicateIndexAnomaly: boolean;
+  readonly trustedLock: boolean;
+  readonly legacyFormat: boolean;
 }
 
-export interface V2ChatState {
-  chatId: bigint;
-  protocolVersion: number;
-  v2ReadySince: bigint;
-  maxEpochSeq: number;
-  confirmNewDevices: boolean;
-  seenEpochIds: Map<string, bigint>;
-  knownDevices: Map<string, V2PeerDevice>;
-  epochs: Map<string, V2EpochState>;
-  rotationTimestamps: bigint[];
-  legacyV1Keys: Map<number, Uint8Array>;
-  pendingMembers: Map<string, V2Member[]>;
+export interface V2BatchRecvItem {
+  readonly context: number;
+  readonly wire: string;
+  readonly transportSenderUid: bigint;
+  readonly viewOnce: boolean;
+  readonly messageDate?: bigint;
+}
+
+// ---- Reference InMemoryV2Storage (for tests & simulation) -------------------------------------
+
+function epochKeyMapId(chatId: bigint, epochIdHex: string, kind: number, senderIdx: number, msgIndex: number): string {
+  return `${chatId}|${epochIdHex}|${kind}|${senderIdx}|${msgIndex}`;
+}
+
+export class InMemoryV2Storage implements V2Storage {
+  deviceMeta?: Uint8Array;
+  readonly preKeys = new Map<number, Uint8Array>();
+  readonly chatMetas = new Map<string, Uint8Array>();
+  readonly epochKeys = new Map<string, V2EpochKeyRow>();
+  readonly archive = new Map<string, V2ArchiveEntry>();
+  readonly backfillComplete = new Set<string>();
+  /** 0=ok, 1=failNextArchiveCommit, 2=alwaysFailArchiveCommit */
+  archiveFailMode = 0;
+  /** Optional crash injection hooks (stage name) */
+  crashBeforeStage?: string;
+  crashAfterStage?: string;
+  crashFactory: (stage: string) => Error = (stage) => new Error(`SIGKILL@${stage}`);
+  readonly commitLog: { stage: string; durability: V2Durability; opCount: number }[] = [];
+
+  snapshotCopy(): InMemoryV2Storage {
+    const c = new InMemoryV2Storage();
+    c.deviceMeta = this.deviceMeta ? this.deviceMeta.slice() : undefined;
+    for (const [k, v] of this.preKeys) c.preKeys.set(k, v.slice());
+    for (const [k, v] of this.chatMetas) c.chatMetas.set(k, v.slice());
+    for (const [k, v] of this.epochKeys) c.epochKeys.set(k, cloneKeyRow(v));
+    for (const [k, v] of this.archive) c.archive.set(k, cloneArchiveEntry(v));
+    for (const k of this.backfillComplete) c.backfillComplete.add(k);
+    return c;
+  }
+
+  restoreFrom(snap: InMemoryV2Storage): void {
+    this.deviceMeta = snap.deviceMeta ? snap.deviceMeta.slice() : undefined;
+    this.preKeys.clear();
+    for (const [k, v] of snap.preKeys) this.preKeys.set(k, v.slice());
+    this.chatMetas.clear();
+    for (const [k, v] of snap.chatMetas) this.chatMetas.set(k, v.slice());
+    this.epochKeys.clear();
+    for (const [k, v] of snap.epochKeys) this.epochKeys.set(k, cloneKeyRow(v));
+    this.archive.clear();
+    for (const [k, v] of snap.archive) this.archive.set(k, cloneArchiveEntry(v));
+    this.backfillComplete.clear();
+    for (const k of snap.backfillComplete) this.backfillComplete.add(k);
+  }
+
+  loadDeviceMeta(): Uint8Array | undefined {
+    return this.deviceMeta ? this.deviceMeta.slice() : undefined;
+  }
+
+  loadPreKey(preKeyId: number): Uint8Array | undefined {
+    const b = this.preKeys.get(preKeyId);
+    return b ? b.slice() : undefined;
+  }
+
+  loadChatMeta(chatId: bigint): Uint8Array | undefined {
+    const b = this.chatMetas.get(chatId.toString());
+    return b ? b.slice() : undefined;
+  }
+
+  getEpochKey(chatId: bigint, epochId: Uint8Array, kind: number, senderIdx: number, msgIndex: number): V2EpochKeyRow | undefined {
+    const row = this.epochKeys.get(epochKeyMapId(chatId, toHex(epochId), kind, senderIdx, msgIndex));
+    return row ? cloneKeyRow(row) : undefined;
+  }
+
+  findEpochKeyByWireId(chatId: bigint, kind: number, wireId: Uint8Array): V2EpochKeyRow | undefined {
+    for (const row of this.epochKeys.values()) {
+      if (row.chatId === chatId && row.kind === kind && row.wireId && bytesEqual(row.wireId, wireId)) {
+        return cloneKeyRow(row);
+      }
+    }
+    return undefined;
+  }
+
+  listEpochKeys(chatId: bigint, epochId?: Uint8Array, kind?: number): V2EpochKeyRow[] {
+    const out: V2EpochKeyRow[] = [];
+    for (const row of this.epochKeys.values()) {
+      if (row.chatId !== chatId) continue;
+      if (epochId && !bytesEqual(row.epochId, epochId)) continue;
+      if (kind !== undefined && kind > 0 && row.kind !== kind) continue;
+      out.push(cloneKeyRow(row));
+    }
+    return out;
+  }
+
+  getArchive(wireId: Uint8Array): V2ArchiveEntry | undefined {
+    const e = this.archive.get(toHex(wireId));
+    return e ? cloneArchiveEntry(e) : undefined;
+  }
+
+  isDialogBackfillComplete(chatId: bigint): boolean {
+    return this.backfillComplete.has(chatId.toString());
+  }
+
+  commitBatch(stage: string, durability: V2Durability, ops: readonly V2WriteOp[]): boolean {
+    if (this.crashBeforeStage && (this.crashBeforeStage === stage || this.crashBeforeStage === '*')) {
+      const s = stage;
+      this.crashBeforeStage = undefined;
+      throw this.crashFactory(`before:${s}`);
+    }
+    const hasArchiveWrite = ops.some((op) => op.type === 'putArchive');
+    if (hasArchiveWrite) {
+      if (this.archiveFailMode === 2) return false;
+      if (this.archiveFailMode === 1) {
+        this.archiveFailMode = 0;
+        return false;
+      }
+    }
+    for (const op of ops) {
+      switch (op.type) {
+        case 'saveDeviceMeta':
+          this.deviceMeta = op.data.slice();
+          break;
+        case 'savePreKey':
+          this.preKeys.set(op.preKeyId, op.blob.slice());
+          break;
+        case 'deletePreKey':
+          this.preKeys.delete(op.preKeyId);
+          break;
+        case 'saveChatMeta':
+          this.chatMetas.set(op.chatId.toString(), op.data.slice());
+          break;
+        case 'putEpochKey':
+          this.epochKeys.set(
+            epochKeyMapId(op.row.chatId, toHex(op.row.epochId), op.row.kind, op.row.senderIdx, op.row.msgIndex),
+            cloneKeyRow(op.row),
+          );
+          break;
+        case 'deleteEpochKey':
+          this.epochKeys.delete(
+            epochKeyMapId(op.chatId, toHex(op.epochId), op.kind, op.senderIdx, op.msgIndex),
+          );
+          break;
+        case 'deleteAllEpochKeys': {
+          const prefix = `${op.chatId}|${toHex(op.epochId)}|`;
+          for (const k of Array.from(this.epochKeys.keys())) {
+            if (k.startsWith(prefix)) this.epochKeys.delete(k);
+          }
+          break;
+        }
+        case 'putArchive':
+          this.archive.set(toHex(op.entry.wireId), cloneArchiveEntry(op.entry));
+          break;
+      }
+    }
+    this.commitLog.push({ stage, durability, opCount: ops.length });
+    if (this.crashAfterStage && (this.crashAfterStage === stage || this.crashAfterStage === '*')) {
+      const s = stage;
+      this.crashAfterStage = undefined;
+      throw this.crashFactory(`after:${s}`);
+    }
+    return true;
+  }
+}
+
+function cloneKeyRow(r: V2EpochKeyRow): V2EpochKeyRow {
+  return {
+    chatId: r.chatId,
+    epochId: r.epochId.slice(),
+    kind: r.kind,
+    senderIdx: r.senderIdx,
+    msgIndex: r.msgIndex,
+    msgKey: r.msgKey ? r.msgKey.slice() : undefined,
+    wireId: r.wireId ? r.wireId.slice() : undefined,
+    createdAt: r.createdAt,
+  };
+}
+
+function cloneArchiveEntry(e: V2ArchiveEntry): V2ArchiveEntry {
+  return {
+    wireId: e.wireId.slice(),
+    chatId: e.chatId,
+    senderUserId: e.senderUserId,
+    senderDeviceId: e.senderDeviceId,
+    date: e.date,
+    body: e.body.slice(),
+    isMedia: e.isMedia,
+    v2Auth: e.v2Auth ? e.v2Auth.slice() : undefined,
+    legacyFormat: e.legacyFormat,
+    trustedLock: e.trustedLock,
+  };
 }
 
 // ---- Engine -----------------------------------------------------------------------------------
 
 export class SpiderV2Engine {
+  private readonly ownerUid: bigint;
+  private readonly storage: V2Storage;
+  private readonly clock: V2Clock;
   private device?: V2DeviceState;
   private readonly chats = new Map<string, V2ChatState>();
 
-  constructor(
-    private readonly ownerUid: bigint,
-    private readonly storage: V2Storage,
-    private readonly archive: V2ArchiveSink,
-    private readonly clock: V2Clock,
-  ) {
-    const rawDev = storage.loadDeviceState();
-    if (rawDev) {
-      this.device = decodeDeviceState(rawDev);
-    }
+  constructor(ownerUid: bigint, storage: V2Storage, clock: V2Clock) {
+    this.ownerUid = ownerUid;
+    this.storage = storage;
+    this.clock = clock;
   }
 
-  ensureInitialized(explicitDeviceId = 0n): V2DeviceState {
-    if (this.device) return this.device;
-    const now = this.clock();
-    const ed = ed25519Generate();
-    let did = explicitDeviceId > 0n
-      ? explicitDeviceId
-      : (readBe64(randomBytes(8), 0) & 0x7fffffffffffffffn);
-    if (did === 0n) did = 1n;
+  // ---- Device identity & pre-key lifecycle ----------------------------------------------------
 
+  ensureInitialized(explicitDeviceId?: bigint): V2DeviceState {
+    if (this.device) return this.device;
+    const raw = this.storage.loadDeviceMeta();
+    if (raw) {
+      const loaded = decodeDeviceState(raw);
+      if (loaded && loaded.ownerUid === this.ownerUid) {
+        this.device = loaded;
+        return this.device;
+      }
+    }
+    const devId = explicitDeviceId && explicitDeviceId > 0n ? explicitDeviceId : randomPositiveInt64();
+    const ed = ed25519Generate();
     const x = x25519Generate();
     const kem = mlKemGenerate();
-    this.storage.savePreKey(1, encodePreKeySecret(1, x.privateKey, x.publicKey, kem.privateKey, kem.publicKey));
-    const ds: V2DeviceState = {
+    const now = this.clock();
+
+    const preKeys = new Map<number, V2PreKeyMeta>();
+    preKeys.set(1, {
+      preKeyId: 1,
+      createdAt: now,
+      replacedAt: 0n,
+      x25519Pub: x.publicKey,
+      mlkemPub: kem.publicKey,
+    });
+    const st: V2DeviceState = {
       ownerUid: this.ownerUid,
-      deviceId: did,
+      deviceId: devId,
       ed25519Pub: ed.publicKey,
       ed25519Priv: ed.privateKey,
       currentPreKeyId: 1,
-      lastOnlineAt: now,
-      preKeys: new Map([[1, {
-        preKeyId: 1,
-        createdAt: now,
-        replacedAt: 0n,
-        x25519Pub: x.publicKey,
-        mlkemPub: kem.publicKey,
-      }]]),
+      lastSyncedAt: now,
+      preKeys,
     };
-    this.storage.saveDeviceState('init_device', encodeDeviceState(ds));
-    this.device = ds;
-    return ds;
+    const pkBlob = encodePreKeySecret(x.privateKey, kem.privateKey);
+    x.privateKey.fill(0);
+    kem.privateKey.fill(0);
+    this.commitOrClearDevice('device_init', 'FULL', [
+      { type: 'savePreKey', preKeyId: 1, blob: pkBlob },
+      { type: 'saveDeviceMeta', data: encodeDeviceState(st) },
+    ]);
+    this.device = st;
+    return st;
   }
 
-  deviceState(): V2DeviceState | undefined {
-    return this.device;
+  deviceState(): V2DeviceState {
+    return this.ensureInitialized();
   }
 
-  selfMember(): V2Member {
+  currentPreKeyMeta(): V2PreKeyMeta {
     const d = this.ensureInitialized();
-    return { userId: d.ownerUid, deviceId: d.deviceId, ed25519Pub: d.ed25519Pub };
+    const pk = d.preKeys.get(d.currentPreKeyId);
+    if (!pk) throw new Error('missing current pre-key');
+    return pk;
   }
 
-  currentPreKeyMeta(): V2PreKeyMeta | undefined {
-    return this.device?.preKeys.get(this.device.currentPreKeyId);
+  /** Marks that this device finished catching up with network history and updates lastSyncedAt. */
+  markSynced(): number {
+    const d = this.ensureInitialized();
+    const now = this.clock();
+    if (now > d.lastSyncedAt) {
+      d.lastSyncedAt = now;
+      this.commitOrClearDevice('mark_synced', 'NORMAL', [
+        { type: 'saveDeviceMeta', data: encodeDeviceState(d) },
+      ]);
+    }
+    return this.pruneExpiredPreKeys(true);
   }
 
   maybeRotatePreKey(force = false): boolean {
@@ -326,7 +637,6 @@ export class SpiderV2Engine {
     const nextId = d.currentPreKeyId + 1;
     const x = x25519Generate();
     const kem = mlKemGenerate();
-    this.storage.savePreKey(nextId, encodePreKeySecret(nextId, x.privateKey, x.publicKey, kem.privateKey, kem.publicKey));
     if (cur && cur.replacedAt === 0n) {
       cur.replacedAt = now;
     }
@@ -338,53 +648,78 @@ export class SpiderV2Engine {
       mlkemPub: kem.publicKey,
     });
     d.currentPreKeyId = nextId;
-    d.lastOnlineAt = now;
-    this.storage.saveDeviceState('prekey_rotate', encodeDeviceState(d));
+    const pkBlob = encodePreKeySecret(x.privateKey, kem.privateKey);
+    x.privateKey.fill(0);
+    kem.privateKey.fill(0);
+    this.commitOrClearDevice('prekey_rotate', 'NORMAL', [
+      { type: 'savePreKey', preKeyId: nextId, blob: pkBlob },
+      { type: 'saveDeviceMeta', data: encodeDeviceState(d) },
+    ]);
     return true;
   }
 
-  pruneExpiredPreKeys(syncedSinceWakeup: boolean): number {
-    const d = this.device;
-    if (!d) return 0;
+  /**
+   * Prunes superseded pre-keys ONLY when synced == true (never while catching up after offline).
+   * A superseded pre-key is deleted as soon as ANY of these holds:
+   *   1) all active trusted peers across loaded chats have ACKed >= currentPreKeyId AND >= 24h elapsed since replacement;
+   *   2) >= 7 days elapsed since replacement (PREKEY_KEEP_AFTER_ROTATE_SECONDS);
+   *   3) >= 14 days elapsed since creation (PREKEY_MAX_LIFETIME_SECONDS).
+   */
+  pruneExpiredPreKeys(synced: boolean): number {
+    if (!synced) return 0;
+    const d = this.ensureInitialized();
     const now = this.clock();
-    const offlineGap = d.lastOnlineAt > 0n && now > d.lastOnlineAt ? now - d.lastOnlineAt : 0n;
-    const protectRecentWakeup = !syncedSinceWakeup && offlineGap > PREKEY_KEEP_SECONDS;
-
-    let latestReplacedId = -1;
-    for (const pk of d.preKeys.values()) {
-      if (pk.preKeyId !== d.currentPreKeyId && pk.preKeyId > latestReplacedId) {
-        latestReplacedId = pk.preKeyId;
-      }
+    let updatedSync = false;
+    if (now > d.lastSyncedAt) {
+      d.lastSyncedAt = now;
+      updatedSync = true;
     }
-
-    const toRemove: number[] = [];
+    const allAcked = this.allActiveTrustedPeersAckedPreKey(d.currentPreKeyId);
+    const toDelete: number[] = [];
     for (const pk of d.preKeys.values()) {
       if (pk.preKeyId === d.currentPreKeyId) continue;
-      if (protectRecentWakeup && pk.preKeyId === latestReplacedId) continue;
-      const refTime = pk.replacedAt > 0n ? pk.replacedAt : pk.createdAt;
-      if (now - refTime > PREKEY_KEEP_SECONDS) {
-        toRemove.push(pk.preKeyId);
+      if (pk.replacedAt <= 0n) continue;
+      const pastRotateKeep = now - pk.replacedAt >= PREKEY_KEEP_AFTER_ROTATE_SECONDS;
+      const pastMaxLife = now - pk.createdAt >= PREKEY_MAX_LIFETIME_SECONDS;
+      const ackedAndGraced = allAcked && now - pk.replacedAt >= PREKEY_ACK_GRACE_SECONDS;
+      if (pastRotateKeep || pastMaxLife || ackedAndGraced) {
+        toDelete.push(pk.preKeyId);
       }
     }
-    if (toRemove.length === 0) {
-      if (syncedSinceWakeup) {
-        d.lastOnlineAt = now;
-        this.storage.saveDeviceState('online_mark', encodeDeviceState(d));
+    if (toDelete.length === 0) {
+      if (updatedSync) {
+        this.commitOrClearDevice('prekey_sync_ts', 'NORMAL', [
+          { type: 'saveDeviceMeta', data: encodeDeviceState(d) },
+        ]);
       }
       return 0;
     }
-    for (const id of toRemove) {
+    const ops: V2WriteOp[] = [];
+    for (const id of toDelete) {
       d.preKeys.delete(id);
-      this.storage.deletePreKey(id);
+      ops.push({ type: 'deletePreKey', preKeyId: id });
     }
-    if (syncedSinceWakeup) d.lastOnlineAt = now;
-    this.storage.saveDeviceState('prekey_prune', encodeDeviceState(d));
-    return toRemove.length;
+    ops.push({ type: 'saveDeviceMeta', data: encodeDeviceState(d) });
+    this.commitOrClearDevice('prekey_prune', 'NORMAL', ops);
+    return toDelete.length;
+  }
+
+  private allActiveTrustedPeersAckedPreKey(targetPreKeyId: number): boolean {
+    let sawAnyPeer = false;
+    for (const st of this.chats.values()) {
+      if (st.protocolVersion < 2) continue;
+      for (const p of st.knownDevices.values()) {
+        if (!p.trusted || p.rejected) continue;
+        sawAnyPeer = true;
+        if (p.ackedMyPreKeyId < targetPreKeyId) return false;
+      }
+    }
+    return sawAnyPeer;
   }
 
   buildAnnounce(chatId: bigint, needEpoch = false): string {
     const d = this.ensureInitialized();
-    const pk = d.preKeys.get(d.currentPreKeyId)!;
+    const pk = this.currentPreKeyMeta();
     return buildAnnounceV2({
       chatId,
       userId: d.ownerUid,
@@ -393,21 +728,15 @@ export class SpiderV2Engine {
       capsLevel: CAPS_LEVEL_V2,
       flags: needEpoch ? ANNOUNCE_FLAG_NEED_EPOCH : 0,
       ed25519Pub: d.ed25519Pub,
-      ed25519Priv: d.ed25519Priv,
       preKeyId: pk.preKeyId,
       preKeyCreated: pk.createdAt,
       x25519Pub: pk.x25519Pub,
       mlkemPub: pk.mlkemPub,
+      ed25519Priv: d.ed25519Priv,
     });
   }
 
-  buildVouch(
-    chatId: bigint,
-    verdict: number,
-    targetUserId: bigint,
-    targetDeviceId: bigint,
-    targetEd25519Pub: Uint8Array,
-  ): string {
+  buildVouch(chatId: bigint, verdict: number, targetUserId: bigint, targetDeviceId: bigint, targetEd25519: Uint8Array): string {
     const d = this.ensureInitialized();
     return buildVouchV2({
       chatId,
@@ -418,81 +747,172 @@ export class SpiderV2Engine {
       verdict,
       targetUserId,
       targetDeviceId,
-      targetEd25519Pub,
+      targetEd25519Pub: targetEd25519,
       created: this.clock(),
     });
   }
 
-  // ---- Chat state & v1 -> v2 upgrade ----------------------------------------------------------
+  // ---- Chat initialization & v1 -> v2 upgrade -------------------------------------------------
 
   chat(chatId: bigint): V2ChatState {
-    const ck = chatId.toString();
-    const existing = this.chats.get(ck);
-    if (existing) return existing;
-    const raw = this.storage.loadChatState(chatId);
-    const st: V2ChatState = raw ? (decodeChatState(raw) ?? emptyChatState(chatId)) : emptyChatState(chatId);
-    this.chats.set(ck, st);
+    const k = chatId.toString();
+    let st = this.chats.get(k);
+    if (st) return st;
+    const raw = this.storage.loadChatMeta(chatId);
+    if (raw) {
+      const loaded = decodeChatState(raw);
+      if (loaded && loaded.chatId === chatId) {
+        this.chats.set(k, loaded);
+        return loaded;
+      }
+    }
+    st = {
+      chatId,
+      protocolVersion: 1,
+      confirmNewDevices: false,
+      v2ReadySince: 0n,
+      v2UpgradedAt: 0n,
+      maxEpochSeq: 0,
+      legacyV1Keys: new Map(),
+      seenEpochIds: new Map(),
+      rotationTimestamps: [],
+      knownDevices: new Map(),
+      pendingMembers: new Map(),
+      epochs: new Map(),
+    };
+    this.chats.set(k, st);
     return st;
   }
 
   initV1Chat(
     chatId: bigint,
-    legacyKeyId: number,
-    legacySecret: Uint8Array | undefined,
-    initialPeers: readonly V2PeerDevice[] | undefined,
-    confirmNewDevices: boolean,
+    v1KeyId: number,
+    v1Secret: Uint8Array,
+    existingPeers?: readonly V2PeerDevice[],
+    confirmNewDevices = false,
   ): void {
     this.ensureInitialized();
     const st = this.chat(chatId);
+    st.protocolVersion = 1;
+    st.v2UpgradedAt = 0n;
     st.confirmNewDevices = confirmNewDevices;
-    if (legacySecret && legacySecret.length === KEY_BYTES) {
-      st.legacyV1Keys.set(legacyKeyId, legacySecret.slice());
-    }
-    if (initialPeers) {
-      for (const p of initialPeers) {
-        st.knownDevices.set(`${p.userId}:${p.deviceId}`, {
-          ...p,
-          ed25519Pub: p.ed25519Pub.slice(),
-          x25519Pub: p.x25519Pub?.slice(),
-          mlkemPub: p.mlkemPub?.slice(),
-        });
+    st.legacyV1Keys.set(v1KeyId, v1Secret.slice());
+    if (existingPeers) {
+      for (const p of existingPeers) {
+        st.knownDevices.set(`${p.userId}:${p.deviceId}`, p);
       }
     }
-    this.storage.saveChatState(chatId, 'init_v1', encodeChatState(st));
+    this.commitOrClearChat(chatId, 'chat_init_v1', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
   }
 
   initFreshV2Chat(chatId: bigint, confirmNewDevices = false): void {
     this.ensureInitialized();
     const st = this.chat(chatId);
     st.protocolVersion = 2;
+    if (st.v2UpgradedAt === 0n) st.v2UpgradedAt = this.clock();
     st.confirmNewDevices = confirmNewDevices;
-    this.storage.saveChatState(chatId, 'init_v2', encodeChatState(st));
+    this.commitOrClearChat(chatId, 'chat_init_v2', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
   }
 
   setConfirmNewDevices(chatId: bigint, enabled: boolean): void {
     const st = this.chat(chatId);
     st.confirmNewDevices = enabled;
-    this.storage.saveChatState(chatId, 'confirm_flag', encodeChatState(st));
+    this.commitOrClearChat(chatId, 'set_confirm', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
   }
 
-  /** Upgrading protocolVersion 1->2 depends ONLY on device versions + 7 days, NEVER on archive completeness. */
-  checkV2Upgrade(chatId: bigint): boolean {
+  /**
+   * Records a peer's advertised capsLevel (e.g. from relay TYPE_HELLO) before its ANNOUNCE_V2 arrives.
+   * This allows testing and handling peers that advertise level 4 without yet having a v2 pre-key.
+   */
+  notePeerCapsLevel(
+    chatId: bigint,
+    userId: bigint,
+    deviceId: bigint,
+    capsLevel: number,
+    ed25519Pub?: Uint8Array,
+    trusted = true,
+  ): void {
     const d = this.ensureInitialized();
+    if (userId === d.ownerUid && deviceId === d.deviceId) return;
+    const st = this.chat(chatId);
+    const k = `${userId}:${deviceId}`;
+    const existing = st.knownDevices.get(k);
+    if (existing) {
+      if (capsLevel > existing.capsLevel) {
+        existing.capsLevel = capsLevel;
+        this.commitOrClearChat(chatId, 'note_peer_caps', 'NORMAL', [
+          { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+        ]);
+      }
+      return;
+    }
+    if (!ed25519Pub || ed25519Pub.length !== ED25519_PUBLIC_BYTES) return;
+    st.knownDevices.set(k, {
+      userId,
+      deviceId,
+      ed25519Pub: ed25519Pub.slice(),
+      trusted: trusted && !st.confirmNewDevices,
+      rejected: false,
+      rejectedAt: 0n,
+      verified: false,
+      capsLevel,
+      highestPreKeyId: 0,
+      preKeyCreated: 0n,
+      ackedMyPreKeyId: 0,
+      firstSeenAt: this.clock(),
+    });
+    this.commitOrClearChat(chatId, 'note_peer_caps', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
+  }
+
+  /**
+   * Evaluates v1 -> v2 upgrade: decoupled from archive backfill completeness,
+   * but STRICTLY requires BOTH capsLevel >= CAPS_LEVEL_V2 AND a valid pre-key
+   * on every active trusted peer so no device is silently excluded on upgrade.
+   */
+  checkV2Upgrade(chatId: bigint): boolean {
     const st = this.chat(chatId);
     if (st.protocolVersion >= 2) return true;
-    const now = this.clock();
+    let trustedCount = 0;
     for (const p of st.knownDevices.values()) {
       if (!p.trusted || p.rejected) continue;
-      if (p.userId === d.ownerUid && p.deviceId === d.deviceId) continue;
-      if (p.capsLevel < CAPS_LEVEL_V2) return false;
+      trustedCount++;
+      const hasPreKey = p.highestPreKeyId > 0
+        && p.x25519Pub !== undefined
+        && p.mlkemPub !== undefined
+        && isValidX25519Public(p.x25519Pub)
+        && isValidMlKemPublic(p.mlkemPub);
+      if (p.capsLevel < CAPS_LEVEL_V2 || !hasPreKey) {
+        if (st.v2ReadySince !== 0n) {
+          st.v2ReadySince = 0n;
+          this.commitOrClearChat(chatId, 'v2_ready_reset', 'NORMAL', [
+            { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+          ]);
+        }
+        return false;
+      }
     }
+    if (trustedCount === 0) return false;
+    const now = this.clock();
     if (st.v2ReadySince === 0n) {
       st.v2ReadySince = now;
-      this.storage.saveChatState(chatId, 'v2_ready_timer', encodeChatState(st));
+      this.commitOrClearChat(chatId, 'v2_ready_timer', 'NORMAL', [
+        { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+      ]);
     }
     if (now - st.v2ReadySince >= V2_UPGRADE_GRACE_SECONDS) {
       st.protocolVersion = 2;
-      this.storage.saveChatState(chatId, 'v2_upgrade', encodeChatState(st));
+      st.v2UpgradedAt = now;
+      this.commitOrClearChat(chatId, 'v2_upgrade', 'NORMAL', [
+        { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+      ]);
       return true;
     }
     return false;
@@ -502,14 +922,17 @@ export class SpiderV2Engine {
   maybePruneLegacyV1Keys(chatId: bigint): boolean {
     const st = this.chat(chatId);
     if (st.protocolVersion < 2 || st.legacyV1Keys.size === 0) return false;
-    if (!this.archive.isDialogBackfillComplete(chatId)) return false;
+    if (!this.storage.isDialogBackfillComplete(chatId)) return false;
     for (const k of st.legacyV1Keys.values()) k.fill(0);
     st.legacyV1Keys.clear();
-    this.storage.saveChatState(chatId, 'prune_v1_keys', encodeChatState(st));
+    this.commitOrClearChat(chatId, 'prune_v1_keys', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
     return true;
   }
 
-  acceptV1Packet(chatId: bigint): boolean {
+  /** Sending v1 is permanently disabled once protocolVersion >= 2. */
+  canSendV1(chatId: bigint): boolean {
     return this.chat(chatId).protocolVersion < 2;
   }
 
@@ -543,16 +966,20 @@ export class SpiderV2Engine {
           return { accepted: false, reason: 'prekey_mismatch_same_id', needRotation: false, preKeyExpired: false };
         }
       }
-      const upgraded = ann.preKeyId > existing.highestPreKeyId || ann.capsLevel > existing.capsLevel;
+      const upgraded = ann.preKeyId > existing.highestPreKeyId
+        || ann.capsLevel > existing.capsLevel
+        || !existing.x25519Pub;
       existing.highestPreKeyId = Math.max(existing.highestPreKeyId, ann.preKeyId);
       existing.preKeyCreated = ann.preKeyCreated;
       existing.x25519Pub = ann.x25519Pub.slice();
       existing.mlkemPub = ann.mlkemPub.slice();
       existing.capsLevel = Math.max(existing.capsLevel, ann.capsLevel);
       const needsEpochFlag = (ann.flags & ANNOUNCE_FLAG_NEED_EPOCH) !== 0;
-      const needRot = existing.trusted && (needsEpochFlag || !isInActiveEpoch(st, ann.userId, ann.deviceId));
+      const needRot = existing.trusted && (needsEpochFlag || !this.isInActiveEpoch(st, ann.userId, ann.deviceId, now));
       if (upgraded || needRot) {
-        this.storage.saveChatState(chatId, 'announce_update', encodeChatState(st));
+        this.commitOrClearChat(chatId, 'announce_update', 'NORMAL', [
+          { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+        ]);
       }
       return { accepted: true, reason: 'updated', needRotation: needRot, preKeyExpired: false };
     }
@@ -563,16 +990,20 @@ export class SpiderV2Engine {
       ed25519Pub: ann.ed25519Pub.slice(),
       trusted: autoTrust && !st.confirmNewDevices,
       rejected: false,
+      rejectedAt: 0n,
       verified: false,
       capsLevel: ann.capsLevel,
       highestPreKeyId: ann.preKeyId,
       preKeyCreated: ann.preKeyCreated,
       x25519Pub: ann.x25519Pub.slice(),
       mlkemPub: ann.mlkemPub.slice(),
+      ackedMyPreKeyId: 0,
       firstSeenAt: now,
     };
     st.knownDevices.set(k, fresh);
-    this.storage.saveChatState(chatId, 'announce_new', encodeChatState(st));
+    this.commitOrClearChat(chatId, 'announce_new', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
     return { accepted: true, reason: 'new_device', needRotation: fresh.trusted, preKeyExpired: false };
   }
 
@@ -600,12 +1031,18 @@ export class SpiderV2Engine {
     if (v.verdict === VERDICT_APPROVE) {
       target.trusted = true;
       target.rejected = false;
-      this.storage.saveChatState(chatId, 'vouch_approve', encodeChatState(st));
+      target.rejectedAt = 0n;
+      this.commitOrClearChat(chatId, 'vouch_approve', 'NORMAL', [
+        { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+      ]);
       return { accepted: true, reason: 'approved', needRotation: true, preKeyExpired: false };
     }
     target.trusted = false;
     target.rejected = true;
-    this.storage.saveChatState(chatId, 'vouch_reject', encodeChatState(st));
+    target.rejectedAt = this.clock();
+    this.commitOrClearChat(chatId, 'vouch_reject', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
     return { accepted: true, reason: 'rejected', needRotation: true, preKeyExpired: false };
   }
 
@@ -615,7 +1052,10 @@ export class SpiderV2Engine {
     if (!p || (expectedEd25519 && !bytesEqual(p.ed25519Pub, expectedEd25519))) return false;
     p.trusted = true;
     p.rejected = false;
-    this.storage.saveChatState(chatId, 'approve_local', encodeChatState(st));
+    p.rejectedAt = 0n;
+    this.commitOrClearChat(chatId, 'approve_local', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
     return true;
   }
 
@@ -625,7 +1065,20 @@ export class SpiderV2Engine {
     if (!p) return false;
     p.trusted = false;
     p.rejected = true;
-    this.storage.saveChatState(chatId, 'reject_local', encodeChatState(st));
+    p.rejectedAt = this.clock();
+    this.commitOrClearChat(chatId, 'reject_local', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
+    return true;
+  }
+
+  /** Removes a device that left the chat/group so existing epochs containing it are no longer sendable. */
+  removeDevice(chatId: bigint, userId: bigint, deviceId: bigint): boolean {
+    const st = this.chat(chatId);
+    if (!st.knownDevices.delete(`${userId}:${deviceId}`)) return false;
+    this.commitOrClearChat(chatId, 'remove_device', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
     return true;
   }
 
@@ -643,30 +1096,36 @@ export class SpiderV2Engine {
       }
     }
     st.pendingMembers.set(toHex(pkt.membersHash), pkt.members);
-    this.storage.saveChatState(chatId, 'members_buffer', encodeChatState(st));
+    this.commitOrClearChat(chatId, 'members_buffer', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
     return { accepted: true, reason: 'buffered', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
   }
 
-  // ---- Epoch rotation & reception -------------------------------------------------------------
+  // ---- Epoch rotation, atomic outbox & reception ----------------------------------------------
 
   rotateEpoch(chatId: bigint, bypassRateLimit = false): V2RotateResult {
     const d = this.ensureInitialized();
     const st = this.chat(chatId);
     if (st.protocolVersion < 2) {
-      return { ok: false, reason: 'not_on_v2', epochSeq: 0, packets: [] };
+      return { ok: false, reason: 'not_on_v2', epochSeq: 0, packets: [], skippedDevicesWithoutPreKey: [] };
     }
     const now = this.clock();
     st.rotationTimestamps = st.rotationTimestamps.filter((ts) => now - ts <= 86400n);
     if (!bypassRateLimit && st.rotationTimestamps.length >= MAX_ROTATIONS_PER_DAY) {
-      return { ok: false, reason: 'rate_limited', epochSeq: 0, packets: [] };
+      return { ok: false, reason: 'rate_limited', epochSeq: 0, packets: [], skippedDevicesWithoutPreKey: [] };
     }
 
     const membersList: V2Member[] = [this.selfMember()];
     const recipients: V2RecipientPreKey[] = [];
+    const skippedNoPk: string[] = [];
     for (const p of st.knownDevices.values()) {
       if (!p.trusted || p.rejected) continue;
       if (p.userId === d.ownerUid && p.deviceId === d.deviceId) continue;
-      if (p.highestPreKeyId <= 0 || !p.x25519Pub || !p.mlkemPub) continue;
+      if (p.highestPreKeyId <= 0 || !p.x25519Pub || !p.mlkemPub) {
+        skippedNoPk.push(`${p.userId}:${p.deviceId}`);
+        continue;
+      }
       membersList.push({ userId: p.userId, deviceId: p.deviceId, ed25519Pub: p.ed25519Pub });
       recipients.push({
         userId: p.userId,
@@ -679,7 +1138,7 @@ export class SpiderV2Engine {
     const canonical = canonicalMembers(membersList);
     const newSeq = st.maxEpochSeq + 1;
     const epochSecret = randomBytes(KEY_BYTES);
-    const myPk = d.preKeys.get(d.currentPreKeyId)!;
+    const myPk = this.currentPreKeyMeta();
     const membersHash = computeMembersHash(canonical);
     const epochId = computeEpochId(chatId, newSeq, now, d.ownerUid, d.deviceId, membersHash, epochSecret);
 
@@ -702,14 +1161,48 @@ export class SpiderV2Engine {
     });
 
     const ep = this.buildEpochState(
-      chatId, epochId, newSeq, now, d.ownerUid, d.deviceId, membersHash, canonical, epochSecret, false,
+      chatId, epochId, newSeq, now, now, d.ownerUid, d.deviceId, membersHash, canonical, epochSecret, false, packets,
     );
     epochSecret.fill(0);
 
     installEpochLocked(st, ep, now);
     st.rotationTimestamps.push(now);
-    this.storage.saveChatState(chatId, 'epoch_rotate', encodeChatState(st));
-    return { ok: true, reason: 'ok', epochId, epochSeq: newSeq, packets };
+    this.commitOrClearChat(chatId, 'epoch_rotate', 'FULL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
+    return {
+      ok: true,
+      reason: 'ok',
+      epochId,
+      epochSeq: newSeq,
+      packets,
+      skippedDevicesWithoutPreKey: skippedNoPk,
+    };
+  }
+
+  /** Returns all epochs in this chat whose KEYS_V2 packets have not yet been confirmed sent. */
+  pendingEpochPackets(chatId: bigint): V2PendingEpochOutbox[] {
+    const st = this.chat(chatId);
+    const out: V2PendingEpochOutbox[] = [];
+    for (const ep of st.epochs.values()) {
+      if (ep.pendingKeyPackets.length > 0) {
+        out.push({ epochId: ep.epochId.slice(), epochSeq: ep.epochSeq, packets: [...ep.pendingKeyPackets] });
+      }
+    }
+    out.sort((a, b) => a.epochSeq - b.epochSeq);
+    return out;
+  }
+
+  /** Clears persisted pendingKeyPackets once the transport confirmed delivery to the network. */
+  confirmEpochPacketsSent(chatId: bigint, epochId: Uint8Array): boolean {
+    const st = this.chat(chatId);
+    const ep = st.epochs.get(toHex(epochId));
+    if (!ep || ep.pendingKeyPackets.length === 0) return false;
+    ep.pendingKeyPackets = [];
+    this.commitOrClearChat(chatId, 'epoch_packets_sent', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
+    return true;
   }
 
   onKeysV2(chatId: bigint, wire: string, allowTofu: boolean): V2ControlResult {
@@ -721,58 +1214,63 @@ export class SpiderV2Engine {
     const st = this.chat(chatId);
     const now = this.clock();
     const sk = `${pkt.senderUserId}:${pkt.senderDeviceId}`;
+    const isSelfSender = pkt.senderUserId === d.ownerUid && pkt.senderDeviceId === d.deviceId;
+    let senderPeer: V2PeerDevice | undefined;
+    let newPeerToAdd: V2PeerDevice | undefined;
 
-    if (!(pkt.senderUserId === d.ownerUid && pkt.senderDeviceId === d.deviceId)) {
-      const sender = st.knownDevices.get(sk);
-      if (sender) {
-        if (!bytesEqual(sender.ed25519Pub, pkt.senderEd25519)) {
+    if (!isSelfSender) {
+      senderPeer = st.knownDevices.get(sk);
+      if (senderPeer) {
+        if (!bytesEqual(senderPeer.ed25519Pub, pkt.senderEd25519)) {
           return { accepted: false, reason: 'sender_pin_mismatch', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
         }
-        if (sender.rejected) {
+        if (senderPeer.rejected) {
           return { accepted: false, reason: 'sender_rejected', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
         }
-        if (!sender.trusted && !allowTofu) {
+        if (!senderPeer.trusted && !allowTofu) {
           return { accepted: false, reason: 'sender_untrusted', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
         }
-        if (pkt.senderPreKeyId > sender.highestPreKeyId) {
-          sender.highestPreKeyId = pkt.senderPreKeyId;
-          sender.preKeyCreated = pkt.senderPreKeyCreated;
-          sender.x25519Pub = pkt.senderX25519.slice();
-          sender.mlkemPub = pkt.senderMlKem.slice();
-        }
-        sender.capsLevel = Math.max(sender.capsLevel, pkt.senderCapsLevel);
       } else {
         if (!allowTofu) {
           return { accepted: false, reason: 'unknown_sender', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
         }
-        st.knownDevices.set(sk, {
+        newPeerToAdd = {
           userId: pkt.senderUserId,
           deviceId: pkt.senderDeviceId,
           ed25519Pub: pkt.senderEd25519.slice(),
-          trusted: true,
+          // CRITICAL: when confirmNewDevices is on, a new device sending KEYS_V2 first is NEVER auto-trusted!
+          trusted: !st.confirmNewDevices,
           rejected: false,
+          rejectedAt: 0n,
           verified: false,
           capsLevel: pkt.senderCapsLevel,
           highestPreKeyId: pkt.senderPreKeyId,
           preKeyCreated: pkt.senderPreKeyCreated,
           x25519Pub: pkt.senderX25519.slice(),
           mlkemPub: pkt.senderMlKem.slice(),
+          ackedMyPreKeyId: pkt.matchedPreKeyId > 0 ? pkt.matchedPreKeyId : 0,
           firstSeenAt: now,
-        });
+        };
       }
     }
 
     const epHex = toHex(pkt.epochId);
     if (st.seenEpochIds.has(epHex)) {
+      pkt.epochSecretForMe?.fill(0);
       return { accepted: false, reason: 'epoch_replay', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
     }
-    if (now - pkt.epochCreated > EPOCH_KEEP_SECONDS) {
+    // Expiry is checked against min(now, lastSyncedAt) so a phone offline >= 31 days still accepts epochs sealed to its surviving pre-key!
+    const refTime = d.lastSyncedAt < now ? d.lastSyncedAt : now;
+    if (refTime - pkt.epochCreated > EPOCH_KEEP_SECONDS) {
+      pkt.epochSecretForMe?.fill(0);
       return { accepted: false, reason: 'epoch_expired', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
     }
     if (st.maxEpochSeq > 0 && pkt.epochSeq > st.maxEpochSeq + MAX_EPOCH_SEQ_JUMP) {
+      pkt.epochSecretForMe?.fill(0);
       return { accepted: false, reason: 'epoch_seq_jump', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
     }
     if (!pkt.myEntryFound) {
+      pkt.epochSecretForMe?.fill(0);
       return { accepted: false, reason: 'not_for_me', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
     }
     if (!pkt.epochSecretForMe) {
@@ -801,35 +1299,87 @@ export class SpiderV2Engine {
       pkt.epochSecretForMe.fill(0);
       return { accepted: false, reason: 'self_not_in_D', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
     }
-    let hasUnconfirmed = false;
+    // CRITICAL: epoch creator MUST appear in D with the exact same Ed25519 key!
+    const creatorIdx = findMemberIndex(members, pkt.senderUserId, pkt.senderDeviceId, pkt.senderEd25519);
+    if (creatorIdx < 0) {
+      pkt.epochSecretForMe.fill(0);
+      return { accepted: false, reason: 'creator_not_in_D', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
+    }
+
+    // Validate member pins BEFORE mutating st.knownDevices
     for (const m of members) {
       if (m.userId === d.ownerUid && m.deviceId === d.deviceId) continue;
       const known = st.knownDevices.get(`${m.userId}:${m.deviceId}`);
+      if (known && !bytesEqual(known.ed25519Pub, m.ed25519Pub)) {
+        pkt.epochSecretForMe.fill(0);
+        return { accepted: false, reason: 'member_pin_mismatch', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
+      }
+    }
+
+    // Apply peer updates now that packet integrity and member pins are fully verified
+    if (newPeerToAdd) {
+      st.knownDevices.set(sk, newPeerToAdd);
+      senderPeer = newPeerToAdd;
+    } else if (senderPeer) {
+      if (pkt.senderPreKeyId > senderPeer.highestPreKeyId) {
+        senderPeer.highestPreKeyId = pkt.senderPreKeyId;
+        senderPeer.preKeyCreated = pkt.senderPreKeyCreated;
+        senderPeer.x25519Pub = pkt.senderX25519.slice();
+        senderPeer.mlkemPub = pkt.senderMlKem.slice();
+      }
+      senderPeer.capsLevel = Math.max(senderPeer.capsLevel, pkt.senderCapsLevel);
+      if (pkt.matchedPreKeyId > senderPeer.ackedMyPreKeyId) {
+        senderPeer.ackedMyPreKeyId = pkt.matchedPreKeyId;
+      }
+    }
+
+    const creatorTrusted = isSelfSender || Boolean(senderPeer && senderPeer.trusted && !senderPeer.rejected);
+    let hasUnconfirmed = !creatorTrusted;
+    for (const m of members) {
+      if (m.userId === d.ownerUid && m.deviceId === d.deviceId) continue;
+      const mk = `${m.userId}:${m.deviceId}`;
+      const known = st.knownDevices.get(mk);
       if (known) {
-        if (!bytesEqual(known.ed25519Pub, m.ed25519Pub)) {
-          pkt.epochSecretForMe.fill(0);
-          return { accepted: false, reason: 'member_pin_mismatch', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
-        }
-        if (known.rejected || (st.confirmNewDevices && !known.trusted)) hasUnconfirmed = true;
-      } else if (st.confirmNewDevices) {
-        hasUnconfirmed = true;
+        if (known.rejected || !known.trusted) hasUnconfirmed = true;
+      } else {
+        const autoTrustMember = allowTofu && !st.confirmNewDevices && creatorTrusted;
+        st.knownDevices.set(mk, {
+          userId: m.userId,
+          deviceId: m.deviceId,
+          ed25519Pub: m.ed25519Pub.slice(),
+          trusted: autoTrustMember,
+          rejected: false,
+          rejectedAt: 0n,
+          verified: false,
+          capsLevel: CAPS_LEVEL_V2,
+          highestPreKeyId: 0,
+          preKeyCreated: 0n,
+          ackedMyPreKeyId: 0,
+          firstSeenAt: now,
+        });
+        if (!autoTrustMember) hasUnconfirmed = true;
       }
     }
 
     const ep = this.buildEpochState(
-      chatId, pkt.epochId, pkt.epochSeq, pkt.epochCreated,
-      pkt.senderUserId, pkt.senderDeviceId, pkt.membersHash, members, pkt.epochSecretForMe, hasUnconfirmed,
+      chatId, pkt.epochId, pkt.epochSeq, pkt.epochCreated, now,
+      pkt.senderUserId, pkt.senderDeviceId, pkt.membersHash, members, pkt.epochSecretForMe, hasUnconfirmed, [],
     );
     pkt.epochSecretForMe.fill(0);
 
-    st.protocolVersion = 2;
+    if (st.protocolVersion < 2) {
+      st.protocolVersion = 2;
+      st.v2UpgradedAt = now;
+    }
     installEpochLocked(st, ep, now);
     st.pendingMembers.delete(toHex(pkt.membersHash));
-    this.storage.saveChatState(chatId, 'epoch_install', encodeChatState(st));
+    this.commitOrClearChat(chatId, 'epoch_install', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
     return { accepted: true, reason: 'installed', needRotation: hasUnconfirmed, preKeyExpired: false, epochId: pkt.epochId };
   }
 
-  // ---- Sending & receiving v2 messages --------------------------------------------------------
+  // ---- Sending v2 messages (single FULL atomic transaction) -----------------------------------
 
   sendMessage(
     chatId: bigint,
@@ -842,25 +1392,57 @@ export class SpiderV2Engine {
     const d = this.ensureInitialized();
     const st = this.chat(chatId);
     if (st.protocolVersion < 2) {
-      return sendFail('chat_not_on_v2');
+      return sendFail('chat_not_on_v2', false);
     }
     const now = this.clock();
-    let ep = activeSendEpochOf(st, now);
+    let ep = this.selectSendEpoch(st, now, true);
     let rotPackets: string[] = [];
-    if (!ep || ep.sendChain.nextIndex >= EPOCH_ROTATE_MESSAGES || now - ep.createdAt >= EPOCH_ROTATE_SECONDS) {
+
+    // Collect any pending unconfirmed epoch packets so the caller can deliver them
+    const pendingClean = this.selectSendEpoch(st, now, false);
+    if (ep && pendingClean && !bytesEqual(ep.epochId, pendingClean.epochId) && pendingClean.pendingKeyPackets.length > 0) {
+      rotPackets = [...pendingClean.pendingKeyPackets];
+    }
+
+    const needsFresh = !ep
+      || ep.sendChain.nextIndex >= EPOCH_ROTATE_MESSAGES
+      || now - ep.createdAt >= EPOCH_ROTATE_SECONDS;
+
+    if (needsFresh) {
       if (autoRotate) {
-        const rr = this.rotateEpoch(chatId, true);
-        if (rr.ok) {
-          rotPackets = rr.packets;
-          ep = activeSendEpochOf(st, now);
+        if (pendingClean && pendingClean.pendingKeyPackets.length > 0
+          && pendingClean.sendChain.nextIndex < EPOCH_ROTATE_MESSAGES
+          && now - pendingClean.createdAt < EPOCH_ROTATE_SECONDS) {
+          ep = pendingClean;
+          rotPackets = [...pendingClean.pendingKeyPackets];
+        } else {
+          const rr = this.rotateEpoch(chatId, true);
+          if (rr.ok && rr.epochId) {
+            rotPackets = rr.packets;
+            ep = st.epochs.get(toHex(rr.epochId));
+          }
         }
+      } else if (!ep) {
+        if (pendingClean && pendingClean.pendingKeyPackets.length > 0) {
+          return {
+            ok: false,
+            error: 'epoch_keys_pending',
+            senderIdx: -1,
+            msgIndex: -1,
+            archiveSaved: false,
+            needRotation: false,
+            rotationPackets: [...pendingClean.pendingKeyPackets],
+          };
+        }
+        return sendFail('no_sendable_epoch', true);
       }
     }
-    if (!ep) return sendFail('no_sendable_epoch');
-    if (ep.sendChain.nextIndex >= MAX_CHAIN_INDEX) return sendFail('chain_exhausted');
+
+    if (!ep) return sendFail('no_sendable_epoch', true);
+    if (ep.sendChain.nextIndex >= MAX_CHAIN_INDEX) return sendFail('chain_exhausted', true);
 
     const i = ep.sendChain.nextIndex;
-    const oldCk = ep.sendChain.chainKey;
+    const oldCk = ep.sendChain.chainKey.slice();
     const mk = deriveMsgKey(oldCk, chatId, ep.epochId, ep.myIdx, i);
     const nextCk = deriveNextChainKey(oldCk, chatId, ep.epochId, ep.myIdx, i);
     const me = ep.members[ep.myIdx];
@@ -880,47 +1462,97 @@ export class SpiderV2Engine {
       canPack: true,
     });
 
-    // Step A (BEFORE network): advance sendChain, erase oldCk, park mk until archive confirms
+    // Advance sendChain in memory before serializing ChatMeta
     ep.sendChain.nextIndex = i + 1;
     ep.sendChain.chainKey = nextCk;
-    oldCk.fill(0);
-    const slotKey = `${ep.myIdx}:${i}`;
-    putConsumedIndex(ep, slotKey, toHex(sealed.wireId));
+
+    const consumedRow: V2EpochKeyRow = {
+      chatId,
+      epochId: ep.epochId.slice(),
+      kind: KEY_KIND_CONSUMED,
+      senderIdx: ep.myIdx,
+      msgIndex: i,
+      wireId: sealed.wireId.slice(),
+      createdAt: now,
+    };
+
+    const metaBytes = encodeChatState(st);
+    const primaryOps: V2WriteOp[] = [
+      { type: 'saveChatMeta', chatId, data: metaBytes },
+      { type: 'putEpochKey', row: consumedRow },
+    ];
     if (!viewOnce) {
-      ep.pendingArchiveKeys.set(slotKey, {
-        senderIdx: ep.myIdx,
-        msgIndex: i,
-        msgKey: mk.slice(),
-        wireId: sealed.wireId.slice(),
-        createdAt: now,
+      primaryOps.push({
+        type: 'putArchive',
+        entry: {
+          wireId: sealed.wireId,
+          chatId,
+          senderUserId: d.ownerUid,
+          senderDeviceId: d.deviceId,
+          date: now,
+          body,
+          isMedia,
+          v2Auth: sealed.v2Auth,
+          legacyFormat: false,
+          trustedLock: true,
+        },
       });
     }
-    this.storage.saveChatState(chatId, 'pre_send_advance', encodeChatState(st));
 
-    // Step B: durable archive write
-    const archived = viewOnce || this.archive.putDurable({
-      wireId: sealed.wireId,
-      chatId,
-      senderUserId: d.ownerUid,
-      senderDeviceId: d.deviceId,
-      date: now,
-      body,
-      isMedia,
-      v2Auth: sealed.v2Auth,
-    });
-
-    // Step C: erase mk ONLY after confirmed archive write (or viewOnce)
-    if (archived) {
-      const parked = ep.pendingArchiveKeys.get(slotKey);
-      if (parked) {
-        parked.msgKey.fill(0);
-        ep.pendingArchiveKeys.delete(slotKey);
-      }
+    let archived = false;
+    try {
+      archived = this.storage.commitBatch('pre_send_commit', 'FULL', primaryOps);
+    } catch (err) {
+      this.chats.delete(chatId.toString());
       mk.fill(0);
-      this.storage.saveChatState(chatId, 'post_send_erase_mk', encodeChatState(st));
-    } else {
-      mk.fill(0);
+      oldCk.fill(0);
+      throw err;
     }
+
+    if (!archived && !viewOnce) {
+      // Archive failed: STILL advance sendChain atomically with FULL durability and park mk in PENDING_ARCHIVE!
+      const fallbackOps: V2WriteOp[] = [
+        { type: 'saveChatMeta', chatId, data: metaBytes },
+        { type: 'putEpochKey', row: consumedRow },
+        {
+          type: 'putEpochKey',
+          row: {
+            chatId,
+            epochId: ep.epochId.slice(),
+            kind: KEY_KIND_PENDING_ARCHIVE,
+            senderIdx: ep.myIdx,
+            msgIndex: i,
+            msgKey: mk.slice(),
+            wireId: sealed.wireId.slice(),
+            createdAt: now,
+          },
+        },
+      ];
+      let fbOk = false;
+      try {
+        fbOk = this.storage.commitBatch('pre_send_archive_fallback', 'FULL', fallbackOps);
+      } catch (err) {
+        this.chats.delete(chatId.toString());
+        mk.fill(0);
+        oldCk.fill(0);
+        throw err;
+      }
+      if (!fbOk) {
+        // Storage completely unavailable: revert in-memory sendChain and abort send!
+        ep.sendChain.nextIndex = i;
+        ep.sendChain.chainKey = oldCk;
+        mk.fill(0);
+        return sendFail('storage_commit_failed', false);
+      }
+    } else if (!archived && viewOnce) {
+      ep.sendChain.nextIndex = i;
+      ep.sendChain.chainKey = oldCk;
+      mk.fill(0);
+      return sendFail('storage_commit_failed', false);
+    }
+
+    oldCk.fill(0);
+    mk.fill(0);
 
     return {
       ok: true,
@@ -930,11 +1562,13 @@ export class SpiderV2Engine {
       senderIdx: ep.myIdx,
       msgIndex: i,
       v2Auth: sealed.v2Auth,
-      archiveSaved: archived,
+      archiveSaved: viewOnce ? true : archived,
       needRotation: ep.sendChain.nextIndex >= EPOCH_ROTATE_MESSAGES,
       rotationPackets: rotPackets,
     };
   }
+
+  // ---- Receiving messages (single & batch atomic transaction) ---------------------------------
 
   receiveMessage(
     chatId: bigint,
@@ -942,15 +1576,154 @@ export class SpiderV2Engine {
     wire: string,
     transportSenderUid: bigint,
     viewOnce: boolean,
+    messageDate = 0n,
   ): V2RecvResult {
     this.ensureInitialized();
+    const ops: V2WriteOp[] = [];
+    const overlay = new Map<string, V2EpochKeyRow | null>();
+    const res = this.receiveInternal(chatId, expectedContext, wire, transportSenderUid, viewOnce, messageDate, ops, overlay, true);
+    return res;
+  }
+
+  /**
+   * Processes a batch of incoming messages in ONE atomic DB transaction (collapsing intermediate
+   * skipped keys added & immediately consumed within the same batch — fast for reverse-order history!).
+   * Falls back cleanly to per-message commits if the batch archive commit fails.
+   */
+  receiveMessageBatch(chatId: bigint, items: readonly V2BatchRecvItem[]): V2RecvResult[] {
+    this.ensureInitialized();
+    if (items.length === 0) return [];
+    if (items.length === 1) {
+      const it = items[0];
+      return [this.receiveMessage(chatId, it.context, it.wire, it.transportSenderUid, it.viewOnce, it.messageDate ?? 0n)];
+    }
+
+    const st = this.chat(chatId);
+    const snapshotBefore = encodeChatState(st);
+    const ops: V2WriteOp[] = [];
+    const overlay = new Map<string, V2EpochKeyRow | null>();
+    const results: V2RecvResult[] = [];
+    let stateMutated = false;
+
+    for (const it of items) {
+      const prevLen = ops.length;
+      const r = this.receiveInternal(
+        chatId, it.context, it.wire, it.transportSenderUid, it.viewOnce, it.messageDate ?? 0n, ops, overlay, false,
+      );
+      if (ops.length > prevLen) stateMutated = true;
+      results.push(r);
+    }
+
+    if (!stateMutated) return results;
+
+    const collapsed = collapseBatchOps(chatId, encodeChatState(st), ops);
+    let ok = false;
+    try {
+      ok = this.storage.commitBatch('recv_batch', 'NORMAL', collapsed);
+    } catch (err) {
+      this.chats.delete(chatId.toString());
+      throw err;
+    }
+    if (ok) return results;
+
+    // Batch failed (e.g. archive write error on one record): restore snapshot and process per-item!
+    const restored = decodeChatState(snapshotBefore);
+    if (restored) this.chats.set(chatId.toString(), restored);
+    else this.chats.delete(chatId.toString());
+    return items.map((it) =>
+      this.receiveMessage(chatId, it.context, it.wire, it.transportSenderUid, it.viewOnce, it.messageDate ?? 0n),
+    );
+  }
+
+  /**
+   * Explicitly consumes (erases) the decryption key of a view-once message after the user views it.
+   */
+  consumeViewOnce(chatId: bigint, wireId: Uint8Array): boolean {
+    this.ensureInitialized();
+    const row = this.storage.findEpochKeyByWireId(chatId, KEY_KIND_VIEW_ONCE, wireId);
+    if (!row) return false;
+    const ops: V2WriteOp[] = [
+      {
+        type: 'deleteEpochKey',
+        chatId,
+        epochId: row.epochId,
+        kind: KEY_KIND_VIEW_ONCE,
+        senderIdx: row.senderIdx,
+        msgIndex: row.msgIndex,
+      },
+      {
+        type: 'putEpochKey',
+        row: {
+          chatId,
+          epochId: row.epochId.slice(),
+          kind: KEY_KIND_CONSUMED,
+          senderIdx: row.senderIdx,
+          msgIndex: row.msgIndex,
+          wireId: wireId.slice(),
+          createdAt: this.clock(),
+        },
+      },
+    ];
+    return this.storage.commitBatch('view_once_consume', 'NORMAL', ops);
+  }
+
+  /** Verifies an imported/backed-up message's v2Auth against the locally pinned sender Ed25519 key. */
+  verifyImportedAuth(
+    chatId: bigint,
+    senderUserId: bigint,
+    body: Uint8Array,
+    isMedia: boolean,
+    v2Auth: Uint8Array | undefined,
+  ): V2AuthVerifyResult {
+    const d = this.ensureInitialized();
+    const senderDeviceId = extractV2AuthDeviceId(v2Auth);
+    if (senderDeviceId === undefined) {
+      return { status: 'INVALID', senderDeviceId: 0n, epochSeq: 0, senderIdx: -1, msgIndex: -1 };
+    }
+    let pinnedEd: Uint8Array | undefined;
+    if (senderUserId === d.ownerUid && senderDeviceId === d.deviceId) {
+      pinnedEd = d.ed25519Pub;
+    } else {
+      const peer = this.chat(chatId).knownDevices.get(`${senderUserId}:${senderDeviceId}`);
+      if (peer) pinnedEd = peer.ed25519Pub;
+    }
+    return verifyV2Auth(chatId, senderUserId, body, isMedia, v2Auth, pinnedEd);
+  }
+
+  private receiveInternal(
+    chatId: bigint,
+    expectedContext: number,
+    wire: string,
+    transportSenderUid: bigint,
+    viewOnce: boolean,
+    messageDate: bigint,
+    batchOps: V2WriteOp[],
+    overlay: Map<string, V2EpochKeyRow | null>,
+    commitNow: boolean,
+  ): V2RecvResult {
     if (!wire) return recvOf('MALFORMED');
     const wireId = wireIdBytes(wire);
+    const now = this.clock();
 
-    // 1. Archive-first lookup
-    const cached = this.archive.get(wireId);
+    // 1. Archive-first lookup (already-read messages remain readable even if sender was later rejected!)
+    const cached = this.storage.getArchive(wireId);
     if (cached && cached.chatId === chatId) {
-      this.cleanupArchivedPendingKey(chatId, wireId);
+      const pending = this.storage.findEpochKeyByWireId(chatId, KEY_KIND_PENDING_ARCHIVE, wireId);
+      if (pending) {
+        const delOp: V2WriteOp = {
+          type: 'deleteEpochKey',
+          chatId,
+          epochId: pending.epochId,
+          kind: KEY_KIND_PENDING_ARCHIVE,
+          senderIdx: pending.senderIdx,
+          msgIndex: pending.msgIndex,
+        };
+        if (commitNow) {
+          this.storage.commitBatch('cleanup_pending_archive', 'NORMAL', [delOp]);
+        } else {
+          batchOps.push(delOp);
+        }
+      }
       return {
         status: 'FROM_ARCHIVE',
         body: cached.body,
@@ -963,14 +1736,71 @@ export class SpiderV2Engine {
         needRotation: false,
         snapshotRollbackDetected: false,
         duplicateIndexAnomaly: false,
+        trustedLock: cached.trustedLock ?? true,
+        legacyFormat: cached.legacyFormat ?? false,
       };
     }
 
     const st = this.chat(chatId);
     const kind = envelopeKind(wire);
+
+    // 2. Legacy v1 envelope handling (in-flight / history / post-upgrade warning without lock)
     if (kind === SPIDER_VERSION) {
-      return st.protocolVersion >= 2 ? recvOf('DOWNGRADE_REJECTED') : recvOf('MALFORMED');
+      const env = parseEnvelope(wire);
+      if (env) {
+        const v1Key = st.legacyV1Keys.get(env.keyId);
+        if (v1Key) {
+          try {
+            const openedV1 = openEnvelopeAny(env, v1Key, expectedContext, chatId, transportSenderUid);
+            const effDate = messageDate > 0n ? messageDate : now;
+            const isHistoricalOrInFlight = st.protocolVersion < 2
+              || (st.v2UpgradedAt > 0n && effDate <= st.v2UpgradedAt + V1_IN_FLIGHT_GRACE_SECONDS);
+            const status: V2RecvStatus = isHistoricalOrInFlight ? 'OK_LEGACY_V1' : 'DOWNGRADE_LEGACY_V1';
+            const trustedLock = isHistoricalOrInFlight;
+            let archiveFailed = false;
+            if (!viewOnce) {
+              const arcOp: V2WriteOp = {
+                type: 'putArchive',
+                entry: {
+                  wireId,
+                  chatId,
+                  senderUserId: transportSenderUid,
+                  senderDeviceId: 0n,
+                  date: effDate,
+                  body: openedV1.body,
+                  isMedia: openedV1.media,
+                  legacyFormat: true,
+                  trustedLock,
+                },
+              };
+              if (commitNow) {
+                archiveFailed = !this.storage.commitBatch('recv_legacy_v1', 'NORMAL', [arcOp]);
+              } else {
+                batchOps.push(arcOp);
+              }
+            }
+            return {
+              status,
+              body: openedV1.body,
+              isMedia: openedV1.media,
+              senderUserId: transportSenderUid,
+              senderDeviceId: 0n,
+              msgIndex: -1,
+              archiveFailed,
+              needRotation: false,
+              snapshotRollbackDetected: false,
+              duplicateIndexAnomaly: false,
+              trustedLock,
+              legacyFormat: true,
+            };
+          } catch {
+            // fall through to downgrade / decrypt failed
+          }
+        }
+      }
+      return st.protocolVersion >= 2 ? recvOf('DOWNGRADE_REJECTED') : recvOf('DECRYPT_FAILED');
     }
+
     if (kind !== VERSION_MSG_V2) return recvOf('MALFORMED');
 
     const parsed = parseMessageV2(wire);
@@ -986,32 +1816,66 @@ export class SpiderV2Engine {
       return recvOf('INVALID_SIGNATURE');
     }
 
-    const now = this.clock();
-    const keySlot = `${parsed.senderIdx}:${parsed.msgIndex}`;
-    const rollbackDetected = parsed.senderIdx === ep.myIdx && parsed.msgIndex >= ep.sendChain.nextIndex;
+    // 3. Reject NEW messages from a rejected device (no trusted lock; already-archived messages handled in step 1!)
+    const isOwnSender = parsed.senderIdx === ep.myIdx;
+    if (!isOwnSender) {
+      const peer = st.knownDevices.get(`${sender.userId}:${sender.deviceId}`);
+      if (peer && peer.rejected) {
+        return {
+          status: 'SENDER_REJECTED',
+          isMedia: false,
+          senderUserId: sender.userId,
+          senderDeviceId: sender.deviceId,
+          epochId: parsed.epochId,
+          msgIndex: parsed.msgIndex,
+          archiveFailed: false,
+          needRotation: false,
+          snapshotRollbackDetected: false,
+          duplicateIndexAnomaly: false,
+          trustedLock: false,
+          legacyFormat: false,
+        };
+      }
+    }
 
-    const recvChain = ep.recvChains.get(parsed.senderIdx);
-    if (!recvChain) return recvOf('MALFORMED');
+    // Helpers that consult batch overlay before storage
+    const getRow = (k: number, sIdx: number, mIdx: number): V2EpochKeyRow | undefined => {
+      const ok = epochKeyMapId(chatId, epHex, k, sIdx, mIdx);
+      if (overlay.has(ok)) return overlay.get(ok) ?? undefined;
+      return this.storage.getEpochKey(chatId, ep.epochId, k, sIdx, mIdx);
+    };
+    const putOverlay = (row: V2EpochKeyRow) => {
+      overlay.set(epochKeyMapId(chatId, epHex, row.kind, row.senderIdx, row.msgIndex), row);
+    };
+    const delOverlay = (k: number, sIdx: number, mIdx: number) => {
+      overlay.set(epochKeyMapId(chatId, epHex, k, sIdx, mIdx), null);
+    };
 
     let candidateMk: Uint8Array;
-    let fromPendingArchive = false;
-    let fromSkipped = false;
+    let sourceKind = 0; // 0=chain, KEY_KIND_PENDING_ARCHIVE, KEY_KIND_VIEW_ONCE, KEY_KIND_SKIPPED
     let nextCkCandidate: Uint8Array | undefined;
-    let newSkipped: V2StoredMsgKey[] = [];
+    let newSkipped: V2EpochKeyRow[] = [];
     let jump = 0;
+    let rollbackDetected = false;
 
-    const pendingArc = ep.pendingArchiveKeys.get(keySlot);
-    if (pendingArc) {
+    const pendingArc = getRow(KEY_KIND_PENDING_ARCHIVE, parsed.senderIdx, parsed.msgIndex);
+    const pendingVo = !pendingArc ? getRow(KEY_KIND_VIEW_ONCE, parsed.senderIdx, parsed.msgIndex) : undefined;
+    const skippedRow = !pendingArc && !pendingVo ? getRow(KEY_KIND_SKIPPED, parsed.senderIdx, parsed.msgIndex) : undefined;
+
+    if (pendingArc && pendingArc.msgKey) {
       candidateMk = pendingArc.msgKey.slice();
-      fromPendingArchive = true;
-    } else {
-      const skipped = ep.skippedKeys.get(keySlot);
-      if (skipped) {
-        candidateMk = skipped.msgKey.slice();
-        fromSkipped = true;
-      } else if (parsed.msgIndex < recvChain.nextIndex) {
-        const existingWireHex = ep.consumedIndices.get(keySlot);
-        const dupAnomaly = existingWireHex !== undefined && existingWireHex !== toHex(wireId);
+      sourceKind = KEY_KIND_PENDING_ARCHIVE;
+    } else if (pendingVo && pendingVo.msgKey) {
+      candidateMk = pendingVo.msgKey.slice();
+      sourceKind = KEY_KIND_VIEW_ONCE;
+    } else if (skippedRow && skippedRow.msgKey) {
+      candidateMk = skippedRow.msgKey.slice();
+      sourceKind = KEY_KIND_SKIPPED;
+    } else if (isOwnSender) {
+      // Own chain exists ONLY as sendChain (myIdx is NEVER in recvChains!)
+      if (parsed.msgIndex < ep.sendChain.nextIndex) {
+        const cons = getRow(KEY_KIND_CONSUMED, parsed.senderIdx, parsed.msgIndex);
+        const dupAnomaly = Boolean(cons && cons.wireId && !bytesEqual(cons.wireId, wireId));
         return {
           status: 'KEY_ERASED',
           isMedia: false,
@@ -1021,35 +1885,89 @@ export class SpiderV2Engine {
           msgIndex: parsed.msgIndex,
           archiveFailed: false,
           needRotation: dupAnomaly,
-          snapshotRollbackDetected: rollbackDetected,
+          snapshotRollbackDetected: false,
           duplicateIndexAnomaly: dupAnomaly,
+          trustedLock: false,
+          legacyFormat: false,
         };
-      } else {
-        jump = parsed.msgIndex - recvChain.nextIndex;
-        if (jump > MAX_SKIP_AHEAD) return recvOf('SKIP_LIMIT_EXCEEDED');
-        if (jump > BAD_JUMP_THRESHOLD) {
-          if (now - recvChain.badJumpWindowAt > 60n) {
-            recvChain.badJumpWindowAt = now;
-            recvChain.badJumpCount = 0;
-          }
-          if (recvChain.badJumpCount >= BAD_JUMP_LIMIT_PER_MIN) return recvOf('RATE_LIMITED');
-        }
-        let tmpCk: Uint8Array = recvChain.chainKey.slice();
-        newSkipped = [];
-        for (let idx = recvChain.nextIndex; idx < parsed.msgIndex; idx++) {
-          const skMk = deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
-          const next = deriveNextChainKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
-          tmpCk.fill(0);
-          tmpCk = next;
-          newSkipped.push({ senderIdx: parsed.senderIdx, msgIndex: idx, msgKey: skMk, createdAt: now });
-        }
-        candidateMk = deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, parsed.msgIndex);
-        nextCkCandidate = deriveNextChainKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, parsed.msgIndex);
-        tmpCk.fill(0);
       }
+      // Echo of our own message ahead of sendChain -> verify forward from sendChain to detect snapshot rollback!
+      jump = parsed.msgIndex - ep.sendChain.nextIndex;
+      if (jump > MAX_SKIP_AHEAD) return recvOf('SKIP_LIMIT_EXCEEDED');
+      rollbackDetected = true;
+      let tmpCk: Uint8Array = ep.sendChain.chainKey.slice();
+      newSkipped = [];
+      for (let idx = ep.sendChain.nextIndex; idx < parsed.msgIndex; idx++) {
+        const skMk = deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
+        const next = deriveNextChainKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
+        tmpCk.fill(0);
+        tmpCk = next;
+        newSkipped.push({
+          chatId,
+          epochId: ep.epochId.slice(),
+          kind: KEY_KIND_SKIPPED,
+          senderIdx: parsed.senderIdx,
+          msgIndex: idx,
+          msgKey: skMk,
+          createdAt: now,
+        });
+      }
+      candidateMk = deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, parsed.msgIndex);
+      nextCkCandidate = deriveNextChainKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, parsed.msgIndex);
+      tmpCk.fill(0);
+    } else {
+      const recvChain = ep.recvChains.get(parsed.senderIdx);
+      if (!recvChain) return recvOf('MALFORMED');
+      if (parsed.msgIndex < recvChain.nextIndex) {
+        const cons = getRow(KEY_KIND_CONSUMED, parsed.senderIdx, parsed.msgIndex);
+        const dupAnomaly = Boolean(cons && cons.wireId && !bytesEqual(cons.wireId, wireId));
+        return {
+          status: 'KEY_ERASED',
+          isMedia: false,
+          senderUserId: sender.userId,
+          senderDeviceId: sender.deviceId,
+          epochId: parsed.epochId,
+          msgIndex: parsed.msgIndex,
+          archiveFailed: false,
+          needRotation: dupAnomaly,
+          snapshotRollbackDetected: false,
+          duplicateIndexAnomaly: dupAnomaly,
+          trustedLock: false,
+          legacyFormat: false,
+        };
+      }
+      jump = parsed.msgIndex - recvChain.nextIndex;
+      if (jump > MAX_SKIP_AHEAD) return recvOf('SKIP_LIMIT_EXCEEDED');
+      if (jump > BAD_JUMP_THRESHOLD) {
+        if (now - recvChain.badJumpWindowAt > 60n) {
+          recvChain.badJumpWindowAt = now;
+          recvChain.badJumpCount = 0;
+        }
+        if (recvChain.badJumpCount >= BAD_JUMP_LIMIT_PER_MIN) return recvOf('RATE_LIMITED');
+      }
+      let tmpCk: Uint8Array = recvChain.chainKey.slice();
+      newSkipped = [];
+      for (let idx = recvChain.nextIndex; idx < parsed.msgIndex; idx++) {
+        const skMk = deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
+        const next = deriveNextChainKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
+        tmpCk.fill(0);
+        tmpCk = next;
+        newSkipped.push({
+          chatId,
+          epochId: ep.epochId.slice(),
+          kind: KEY_KIND_SKIPPED,
+          senderIdx: parsed.senderIdx,
+          msgIndex: idx,
+          msgKey: skMk,
+          createdAt: now,
+        });
+      }
+      candidateMk = deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, parsed.msgIndex);
+      nextCkCandidate = deriveNextChainKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, parsed.msgIndex);
+      tmpCk.fill(0);
     }
 
-    // Verify BOTH AEAD and Ed25519 BEFORE mutating any chain or erasing any key!
+    // 4. Verify BOTH AEAD and Ed25519 BEFORE mutating any chain or erasing any key!
     const opened = openMessageV2({
       parsed,
       msgKey: candidateMk,
@@ -1062,10 +1980,13 @@ export class SpiderV2Engine {
     if (opened.status !== 'OK' || !opened.body) {
       candidateMk.fill(0);
       nextCkCandidate?.fill(0);
-      for (const sm of newSkipped) sm.msgKey.fill(0);
-      if (opened.status === 'DECRYPT_FAILED' && jump > BAD_JUMP_THRESHOLD) {
-        recvChain.badJumpCount++;
-        recvChain.badJumpWindowAt = now;
+      for (const sm of newSkipped) sm.msgKey?.fill(0);
+      if (!isOwnSender && opened.status === 'DECRYPT_FAILED' && jump > BAD_JUMP_THRESHOLD) {
+        const rc = ep.recvChains.get(parsed.senderIdx);
+        if (rc) {
+          rc.badJumpCount++;
+          rc.badJumpWindowAt = now;
+        }
       }
       return {
         status: opened.status === 'INVALID_SIGNATURE' ? 'INVALID_SIGNATURE' : 'DECRYPT_FAILED',
@@ -1078,81 +1999,224 @@ export class SpiderV2Engine {
         needRotation: false,
         snapshotRollbackDetected: false,
         duplicateIndexAnomaly: false,
+        trustedLock: false,
+        legacyFormat: false,
       };
     }
 
-    // Step D: Durable archive write FIRST (unless viewOnce)
-    const archived = viewOnce || this.archive.putDurable({
-      wireId,
-      chatId,
-      senderUserId: sender.userId,
-      senderDeviceId: sender.deviceId,
-      date: now,
-      body: opened.body,
-      isMedia: opened.isMedia,
-      v2Auth: opened.v2Auth,
-    });
+    // 5. Build atomic transaction ops: archive + key erase + chain advance + new skipped keys
+    const itemOps: V2WriteOp[] = [];
+    const effDate = messageDate > 0n ? messageDate : now;
 
-    // Step E: Advance chain & erase mk ONLY after confirmed archive write
-    if (fromPendingArchive) {
-      if (archived) {
-        const rem = ep.pendingArchiveKeys.get(keySlot);
-        if (rem) {
-          rem.msgKey.fill(0);
-          ep.pendingArchiveKeys.delete(keySlot);
-        }
-      }
-    } else if (fromSkipped) {
-      const rem = ep.skippedKeys.get(keySlot);
-      if (rem) {
-        rem.msgKey.fill(0);
-        ep.skippedKeys.delete(keySlot);
-      }
-      if (!archived) {
-        ep.pendingArchiveKeys.set(keySlot, {
-          senderIdx: parsed.senderIdx,
-          msgIndex: parsed.msgIndex,
-          msgKey: candidateMk.slice(),
-          wireId: wireId.slice(),
-          createdAt: now,
-        });
-      }
-    } else {
-      recvChain.chainKey.fill(0);
-      recvChain.chainKey = nextCkCandidate!;
-      recvChain.nextIndex = parsed.msgIndex + 1;
-      recvChain.badJumpCount = 0;
+    // Save old chain in case of rollback on total storage failure
+    const targetChain = isOwnSender ? ep.sendChain : ep.recvChains.get(parsed.senderIdx)!;
+    const prevNextIdx = targetChain.nextIndex;
+    const prevChainKey = targetChain.chainKey.slice();
+    const prevBadJump = targetChain.badJumpCount;
+    let chainAdvanced = false;
+
+    if (sourceKind === 0) {
+      targetChain.chainKey.fill(0);
+      targetChain.chainKey = nextCkCandidate!;
+      targetChain.nextIndex = parsed.msgIndex + 1;
+      targetChain.badJumpCount = 0;
+      chainAdvanced = true;
       for (const sm of newSkipped) {
-        ep.skippedKeys.set(`${sm.senderIdx}:${sm.msgIndex}`, sm);
+        itemOps.push({ type: 'putEpochKey', row: sm });
+        putOverlay(sm);
       }
-      enforceSkippedLimits(ep, parsed.senderIdx);
-      if (!archived) {
-        ep.pendingArchiveKeys.set(keySlot, {
+    }
+
+    if (viewOnce) {
+      // View-once: NEVER write to archive; retain mk in VIEW_ONCE until explicit consumeViewOnce()!
+      if (sourceKind === KEY_KIND_SKIPPED) {
+        itemOps.push({
+          type: 'deleteEpochKey',
+          chatId,
+          epochId: ep.epochId.slice(),
+          kind: KEY_KIND_SKIPPED,
+          senderIdx: parsed.senderIdx,
+          msgIndex: parsed.msgIndex,
+        });
+        delOverlay(KEY_KIND_SKIPPED, parsed.senderIdx, parsed.msgIndex);
+      }
+      if (sourceKind !== KEY_KIND_VIEW_ONCE) {
+        const voRow: V2EpochKeyRow = {
+          chatId,
+          epochId: ep.epochId.slice(),
+          kind: KEY_KIND_VIEW_ONCE,
           senderIdx: parsed.senderIdx,
           msgIndex: parsed.msgIndex,
           msgKey: candidateMk.slice(),
           wireId: wireId.slice(),
           createdAt: now,
+        };
+        itemOps.push({ type: 'putEpochKey', row: voRow });
+        putOverlay(voRow);
+      }
+      if (chainAdvanced) {
+        itemOps.push({ type: 'saveChatMeta', chatId, data: encodeChatState(st) });
+      }
+      candidateMk.fill(0);
+      prevChainKey.fill(0);
+
+      if (commitNow && itemOps.length > 0) {
+        try {
+          this.storage.commitBatch('recv_view_once', 'NORMAL', itemOps);
+        } catch (err) {
+          this.chats.delete(chatId.toString());
+          throw err;
+        }
+      } else {
+        batchOps.push(...itemOps);
+      }
+
+      return {
+        status: 'OK',
+        body: opened.body,
+        isMedia: opened.isMedia,
+        senderUserId: sender.userId,
+        senderDeviceId: sender.deviceId,
+        epochId: parsed.epochId,
+        msgIndex: parsed.msgIndex,
+        v2Auth: opened.v2Auth,
+        archiveFailed: false,
+        needRotation: rollbackDetected,
+        snapshotRollbackDetected: rollbackDetected,
+        duplicateIndexAnomaly: false,
+        trustedLock: true,
+        legacyFormat: false,
+      };
+    }
+
+    // Regular message: PutArchive + erase mk + update chain in ONE atomic transaction!
+    const archiveOp: V2WriteOp = {
+      type: 'putArchive',
+      entry: {
+        wireId,
+        chatId,
+        senderUserId: sender.userId,
+        senderDeviceId: sender.deviceId,
+        date: effDate,
+        body: opened.body,
+        isMedia: opened.isMedia,
+        v2Auth: opened.v2Auth,
+        legacyFormat: false,
+        trustedLock: true,
+      },
+    };
+    const consumedRow: V2EpochKeyRow = {
+      chatId,
+      epochId: ep.epochId.slice(),
+      kind: KEY_KIND_CONSUMED,
+      senderIdx: parsed.senderIdx,
+      msgIndex: parsed.msgIndex,
+      wireId: wireId.slice(),
+      createdAt: now,
+    };
+
+    const primaryOps: V2WriteOp[] = [...itemOps, archiveOp, { type: 'putEpochKey', row: consumedRow }];
+    if (sourceKind === KEY_KIND_SKIPPED || sourceKind === KEY_KIND_PENDING_ARCHIVE || sourceKind === KEY_KIND_VIEW_ONCE) {
+      primaryOps.push({
+        type: 'deleteEpochKey',
+        chatId,
+        epochId: ep.epochId.slice(),
+        kind: sourceKind,
+        senderIdx: parsed.senderIdx,
+        msgIndex: parsed.msgIndex,
+      });
+    }
+    if (chainAdvanced) {
+      primaryOps.push({ type: 'saveChatMeta', chatId, data: encodeChatState(st) });
+    }
+
+    if (!commitNow) {
+      if (sourceKind === KEY_KIND_SKIPPED || sourceKind === KEY_KIND_PENDING_ARCHIVE || sourceKind === KEY_KIND_VIEW_ONCE) {
+        delOverlay(sourceKind, parsed.senderIdx, parsed.msgIndex);
+      }
+      putOverlay(consumedRow);
+      batchOps.push(...primaryOps);
+      candidateMk.fill(0);
+      prevChainKey.fill(0);
+      return {
+        status: 'OK',
+        body: opened.body,
+        isMedia: opened.isMedia,
+        senderUserId: sender.userId,
+        senderDeviceId: sender.deviceId,
+        epochId: parsed.epochId,
+        msgIndex: parsed.msgIndex,
+        v2Auth: opened.v2Auth,
+        archiveFailed: false,
+        needRotation: rollbackDetected,
+        snapshotRollbackDetected: rollbackDetected,
+        duplicateIndexAnomaly: false,
+        trustedLock: true,
+        legacyFormat: false,
+      };
+    }
+
+    let committed = false;
+    try {
+      committed = this.storage.commitBatch('recv_commit', 'NORMAL', primaryOps);
+    } catch (err) {
+      this.chats.delete(chatId.toString());
+      candidateMk.fill(0);
+      prevChainKey.fill(0);
+      throw err;
+    }
+
+    if (!committed) {
+      // Archive write failed: advance chain & save skipped keys, but NEVER erase mk -> park in PENDING_ARCHIVE!
+      const fallbackOps: V2WriteOp[] = [...itemOps, { type: 'putEpochKey', row: consumedRow }];
+      if (sourceKind === KEY_KIND_SKIPPED) {
+        fallbackOps.push({
+          type: 'deleteEpochKey',
+          chatId,
+          epochId: ep.epochId.slice(),
+          kind: KEY_KIND_SKIPPED,
+          senderIdx: parsed.senderIdx,
+          msgIndex: parsed.msgIndex,
         });
       }
-    }
-
-    if (rollbackDetected) {
-      let tmpSend: Uint8Array = ep.sendChain.chainKey.slice();
-      for (let sIdx = ep.sendChain.nextIndex; sIdx <= parsed.msgIndex; sIdx++) {
-        const nextS = deriveNextChainKey(tmpSend, chatId, ep.epochId, ep.myIdx, sIdx);
-        tmpSend.fill(0);
-        tmpSend = nextS;
+      if (sourceKind !== KEY_KIND_PENDING_ARCHIVE) {
+        fallbackOps.push({
+          type: 'putEpochKey',
+          row: {
+            chatId,
+            epochId: ep.epochId.slice(),
+            kind: KEY_KIND_PENDING_ARCHIVE,
+            senderIdx: parsed.senderIdx,
+            msgIndex: parsed.msgIndex,
+            msgKey: candidateMk.slice(),
+            wireId: wireId.slice(),
+            createdAt: now,
+          },
+        });
       }
-      ep.sendChain.chainKey.fill(0);
-      ep.sendChain.chainKey = tmpSend;
-      ep.sendChain.nextIndex = parsed.msgIndex + 1;
+      if (chainAdvanced) {
+        fallbackOps.push({ type: 'saveChatMeta', chatId, data: encodeChatState(st) });
+      }
+      let fbOk = false;
+      try {
+        fbOk = this.storage.commitBatch('recv_archive_fallback', 'NORMAL', fallbackOps);
+      } catch (err) {
+        this.chats.delete(chatId.toString());
+        candidateMk.fill(0);
+        prevChainKey.fill(0);
+        throw err;
+      }
+      if (!fbOk) {
+        targetChain.nextIndex = prevNextIdx;
+        targetChain.chainKey = prevChainKey;
+        targetChain.badJumpCount = prevBadJump;
+        candidateMk.fill(0);
+        return recvOf('DECRYPT_FAILED');
+      }
     }
 
-    putConsumedIndex(ep, keySlot, toHex(wireId));
     candidateMk.fill(0);
-    this.storage.saveChatState(chatId, archived ? 'post_recv_erase_mk' : 'post_recv_archive_failed', encodeChatState(st));
-
+    prevChainKey.fill(0);
     return {
       status: 'OK',
       body: opened.body,
@@ -1162,19 +2226,22 @@ export class SpiderV2Engine {
       epochId: parsed.epochId,
       msgIndex: parsed.msgIndex,
       v2Auth: opened.v2Auth,
-      archiveFailed: !archived,
+      archiveFailed: !committed,
       needRotation: rollbackDetected,
       snapshotRollbackDetected: rollbackDetected,
       duplicateIndexAnomaly: false,
+      trustedLock: true,
+      legacyFormat: false,
     };
   }
 
-  // ---- Service messages (drafts & voice calls) ------------------------------------------------
+  // ---- Service messages: drafts & group voice calls (short TTL keys) --------------------------
 
   sealDraft(chatId: bigint, body: Uint8Array): string | undefined {
     const d = this.ensureInitialized();
-    const ep = activeSendEpochOf(this.chat(chatId), this.clock());
-    if (!ep) return undefined;
+    const now = this.clock();
+    const ep = this.activeSendEpoch(chatId);
+    if (!ep || !ep.draftKey || now - ep.createdAt >= SERVICE_KEY_MAX_LIFETIME_SECONDS) return undefined;
     return sealServiceV2({
       svcKey: ep.draftKey,
       subtype: CONTEXT_DRAFT,
@@ -1188,10 +2255,11 @@ export class SpiderV2Engine {
 
   openDraft(chatId: bigint, wire: string): Uint8Array | undefined {
     const d = this.ensureInitialized();
-    const epId = peekServiceEpochId(wire);
+    const epId = extractServiceEpochId(wire, CONTEXT_DRAFT);
     if (!epId) return undefined;
     const ep = this.chat(chatId).epochs.get(toHex(epId));
-    if (!ep) return undefined;
+    if (!ep || !ep.draftKey) return undefined;
+    if (isDraftKeyExpired(ep, this.clock())) return undefined;
     return openServiceV2({
       wire,
       svcKey: ep.draftKey,
@@ -1202,119 +2270,171 @@ export class SpiderV2Engine {
     });
   }
 
-  sealCallMessage(chatId: bigint, callScope: bigint, senderId: bigint, body: Uint8Array): string | undefined {
-    this.ensureInitialized();
-    const ep = activeSendEpochOf(this.chat(chatId), this.clock());
-    if (!ep) return undefined;
+  sealCallMessage(chatId: bigint, scopeId: bigint, senderId: bigint, body: Uint8Array): string | undefined {
+    const now = this.clock();
+    const ep = this.activeSendEpoch(chatId);
+    if (!ep || !ep.callKey || now - ep.createdAt >= SERVICE_KEY_MAX_LIFETIME_SECONDS) return undefined;
     return sealServiceV2({
       svcKey: ep.callKey,
       subtype: CONTEXT_CALL,
       epochId: ep.epochId,
-      scopeId: callScope,
+      scopeId,
       senderId,
       body,
       canPack: true,
     });
   }
 
-  openCallMessage(chatId: bigint, callScope: bigint, senderId: bigint, wire: string): Uint8Array | undefined {
-    this.ensureInitialized();
-    const epId = peekServiceEpochId(wire);
+  openCallMessage(chatId: bigint, scopeId: bigint, senderId: bigint, wire: string): Uint8Array | undefined {
+    const epId = extractServiceEpochId(wire, CONTEXT_CALL);
     if (!epId) return undefined;
     const ep = this.chat(chatId).epochs.get(toHex(epId));
-    if (!ep) return undefined;
+    if (!ep || !ep.callKey) return undefined;
+    if (isCallKeyExpired(ep, this.clock())) return undefined;
     return openServiceV2({
       wire,
       svcKey: ep.callKey,
       expectedSubtype: CONTEXT_CALL,
       expectedEpochId: ep.epochId,
-      expectedScopeId: callScope,
+      expectedScopeId: scopeId,
       expectedSenderId: senderId,
     });
   }
 
-  // ---- Maintenance ----------------------------------------------------------------------------
+  // ---- Maintenance & key expiration -----------------------------------------------------------
 
   maintenance(chatId: bigint): boolean {
-    this.ensureInitialized();
+    const d = this.ensureInitialized();
     const st = this.chat(chatId);
     const now = this.clock();
-    let changed = false;
+    const refTime = d.lastSyncedAt < now ? d.lastSyncedAt : now;
+    let metaChanged = false;
+    const ops: V2WriteOp[] = [];
 
-    for (const ep of st.epochs.values()) {
-      for (const [k, sm] of Array.from(ep.pendingArchiveKeys.entries())) {
-        const inArchive = Boolean(sm.wireId && this.archive.get(sm.wireId));
-        const expired = now - sm.createdAt > EPOCH_KEEP_SECONDS;
-        if (inArchive || expired) {
-          sm.msgKey.fill(0);
-          ep.pendingArchiveKeys.delete(k);
-          changed = true;
+    for (const [epHex, ep] of Array.from(st.epochs.entries())) {
+      // Short TTL for draftKey (24h after supersede / 8d max) & callKey (1h after supersede / 8d max)
+      if (ep.draftKey && isDraftKeyExpired(ep, now)) {
+        ep.draftKey.fill(0);
+        ep.draftKey = undefined;
+        metaChanged = true;
+      }
+      if (ep.callKey && isCallKeyExpired(ep, now)) {
+        ep.callKey.fill(0);
+        ep.callKey = undefined;
+        metaChanged = true;
+      }
+
+      // Expire superseded epoch only after it has been installed and superseded for EPOCH_KEEP_SECONDS
+      if (ep.supersededAt > 0n
+        && now - ep.supersededAt >= EPOCH_KEEP_SECONDS
+        && now - ep.installedAt >= EPOCH_KEEP_SECONDS) {
+        zeroizeEpoch(ep);
+        st.epochs.delete(epHex);
+        ops.push({ type: 'deleteAllEpochKeys', chatId, epochId: ep.epochId.slice() });
+        metaChanged = true;
+      }
+    }
+
+    // Expire old row-level keys (SKIPPED > 30d, VIEW_ONCE > 7d)
+    for (const row of this.storage.listEpochKeys(chatId)) {
+      if (!st.epochs.has(toHex(row.epochId))) continue;
+      if (row.kind === KEY_KIND_SKIPPED && now - row.createdAt >= EPOCH_KEEP_SECONDS) {
+        ops.push({
+          type: 'deleteEpochKey',
+          chatId,
+          epochId: row.epochId,
+          kind: row.kind,
+          senderIdx: row.senderIdx,
+          msgIndex: row.msgIndex,
+        });
+      } else if (row.kind === KEY_KIND_VIEW_ONCE && now - row.createdAt >= VIEW_ONCE_MAX_KEEP_SECONDS) {
+        ops.push({
+          type: 'deleteEpochKey',
+          chatId,
+          epochId: row.epochId,
+          kind: row.kind,
+          senderIdx: row.senderIdx,
+          msgIndex: row.msgIndex,
+        });
+      }
+    }
+
+    // Prune seenEpochIds relative to min(now, lastSyncedAt) while keeping at least MIN_SEEN_EPOCHS
+    if (st.seenEpochIds.size > MIN_SEEN_EPOCHS) {
+      const entries = Array.from(st.seenEpochIds.entries()).sort((a, b) => Number(a[1] - b[1]));
+      for (const [epHex, seenAt] of entries) {
+        if (st.seenEpochIds.size <= MIN_SEEN_EPOCHS) break;
+        if (!st.epochs.has(epHex) && refTime - seenAt > SEEN_EPOCHS_KEEP_SECONDS) {
+          st.seenEpochIds.delete(epHex);
+          metaChanged = true;
         }
       }
-      for (const [k, sm] of Array.from(ep.skippedKeys.entries())) {
-        if (now - sm.createdAt > EPOCH_KEEP_SECONDS) {
-          sm.msgKey.fill(0);
-          ep.skippedKeys.delete(k);
-          changed = true;
-        }
-      }
     }
 
-    const active = activeSendEpochOf(st, now);
-    const activeHex = active ? toHex(active.epochId) : undefined;
-    for (const [hex, ep] of Array.from(st.epochs.entries())) {
-      if (hex === activeHex) continue;
-      const ref = ep.supersededAt > 0n ? ep.supersededAt : ep.createdAt;
-      if (now - ref > EPOCH_KEEP_SECONDS) {
-        wipeEpochMemory(ep);
-        st.epochs.delete(hex);
-        changed = true;
-      }
+    if (metaChanged) {
+      ops.push({ type: 'saveChatMeta', chatId, data: encodeChatState(st) });
     }
-
-    if (st.seenEpochIds.size > MIN_SEEN_EPOCHS_KEPT) {
-      const sorted = Array.from(st.seenEpochIds.entries()).sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
-      let removable = st.seenEpochIds.size - MIN_SEEN_EPOCHS_KEPT;
-      for (const [hex, ts] of sorted) {
-        if (removable <= 0) break;
-        if (now - ts > SEEN_EPOCHS_KEEP_SECONDS && !st.epochs.has(hex)) {
-          st.seenEpochIds.delete(hex);
-          removable--;
-          changed = true;
-        }
-      }
+    if (ops.length > 0) {
+      this.commitOrClearChat(chatId, 'maintenance', 'NORMAL', ops);
+      return true;
     }
-
-    if (changed) {
-      this.storage.saveChatState(chatId, 'epoch_prune', encodeChatState(st));
-    }
-    if (this.maybePruneLegacyV1Keys(chatId)) {
-      changed = true;
-    }
-    return changed;
+    return false;
   }
 
+  /** Returns the current sendable epoch (dynamically checking current trust & confirmed KEYS_V2). */
   activeSendEpoch(chatId: bigint): V2EpochState | undefined {
-    return activeSendEpochOf(this.chat(chatId), this.clock());
+    return this.selectSendEpoch(this.chat(chatId), this.clock(), true);
   }
 
-  // ---- Internals ------------------------------------------------------------------------------
+  // ---- Internal helpers -----------------------------------------------------------------------
 
-  private cleanupArchivedPendingKey(chatId: bigint, wireId: Uint8Array): void {
-    const st = this.chat(chatId);
-    let changed = false;
+  private selectSendEpoch(st: V2ChatState, now: bigint, requireConfirmedKeys: boolean): V2EpochState | undefined {
+    const d = this.ensureInitialized();
+    let best: V2EpochState | undefined;
     for (const ep of st.epochs.values()) {
-      for (const [k, sm] of Array.from(ep.pendingArchiveKeys.entries())) {
-        if (sm.wireId && bytesEqual(sm.wireId, wireId)) {
-          sm.msgKey.fill(0);
-          ep.pendingArchiveKeys.delete(k);
-          changed = true;
-        }
+      if (!isEpochSendable(st, ep, d.ownerUid, d.deviceId, now, requireConfirmedKeys)) continue;
+      if (!best || compareEpochPrecedence(ep, best, now) > 0) {
+        best = ep;
       }
     }
-    if (changed) {
-      this.storage.saveChatState(chatId, 'cleanup_archived_mk', encodeChatState(st));
+    return best;
+  }
+
+  private isInActiveEpoch(st: V2ChatState, userId: bigint, deviceId: bigint, now: bigint): boolean {
+    const active = this.selectSendEpoch(st, now, false);
+    if (!active) return false;
+    return active.members.some((m) => m.userId === userId && m.deviceId === deviceId);
+  }
+
+  private commitOrClearDevice(stage: string, durability: V2Durability, ops: readonly V2WriteOp[]): void {
+    try {
+      this.storage.commitBatch(stage, durability, ops);
+    } catch (err) {
+      this.device = undefined;
+      throw err;
     }
+  }
+
+  private commitOrClearChat(chatId: bigint, stage: string, durability: V2Durability, ops: readonly V2WriteOp[]): void {
+    try {
+      this.storage.commitBatch(stage, durability, ops);
+    } catch (err) {
+      this.chats.delete(chatId.toString());
+      throw err;
+    }
+  }
+
+  private selfMember(): V2Member {
+    const d = this.ensureInitialized();
+    return { userId: d.ownerUid, deviceId: d.deviceId, ed25519Pub: d.ed25519Pub };
+  }
+
+  private loadPreKeySecret(preKeyId: number): V2PreKeySecret | undefined {
+    const d = this.ensureInitialized();
+    const meta = d.preKeys.get(preKeyId);
+    const blob = this.storage.loadPreKey(preKeyId);
+    if (!meta || !blob) return undefined;
+    return decodePreKeySecret(blob, preKeyId, meta.x25519Pub, meta.mlkemPub);
   }
 
   private buildEpochState(
@@ -1322,81 +2442,178 @@ export class SpiderV2Engine {
     epochId: Uint8Array,
     epochSeq: number,
     createdAt: bigint,
+    installedAt: bigint,
     creatorUserId: bigint,
     creatorDeviceId: bigint,
     membersHash: Uint8Array,
-    canonical: readonly V2Member[],
+    members: V2Member[],
     epochSecret: Uint8Array,
     readOnly: boolean,
+    pendingKeyPackets: string[],
   ): V2EpochState {
-    const d = this.device!;
-    const myIdx = findMemberIndex(canonical, d.ownerUid, d.deviceId, d.ed25519Pub);
-    if (myIdx < 0) throw new Error('self not present in D');
-    const recvChains = new Map<number, V2ChainState>();
-    let sendChain!: V2ChainState;
-    for (let idx = 0; idx < canonical.length; idx++) {
-      const ck0 = deriveChainKey0(epochSecret, chatId, epochId, epochSeq, membersHash, canonical[idx], idx);
-      if (idx === myIdx) {
-        sendChain = { nextIndex: 0, chainKey: ck0.slice(), badJumpCount: 0, badJumpWindowAt: 0n };
-      }
-      recvChains.set(idx, { nextIndex: 0, chainKey: ck0, badJumpCount: 0, badJumpWindowAt: 0n });
-    }
+    const d = this.ensureInitialized();
+    const myIdx = findMemberIndex(members, d.ownerUid, d.deviceId, d.ed25519Pub);
+    if (myIdx < 0) throw new Error('self missing in epoch members');
     const svc = deriveServiceKeys(epochSecret, chatId, epochId);
+    const recvChains = new Map<number, V2ChainState>();
+    let sendChain: V2ChainState | undefined;
+    for (let idx = 0; idx < members.length; idx++) {
+      const ck0 = deriveChainKey0(epochSecret, chatId, epochId, epochSeq, membersHash, members[idx], idx);
+      if (idx === myIdx) {
+        // CRITICAL: own chain is ONLY sendChain — NEVER stored in recvChains!
+        sendChain = { nextIndex: 0, chainKey: ck0, badJumpCount: 0, badJumpWindowAt: 0n };
+      } else {
+        recvChains.set(idx, { nextIndex: 0, chainKey: ck0, badJumpCount: 0, badJumpWindowAt: 0n });
+      }
+    }
     return {
       epochId: epochId.slice(),
       epochSeq,
       createdAt,
+      installedAt,
       supersededAt: 0n,
       creatorUserId,
       creatorDeviceId,
       membersHash: membersHash.slice(),
-      members: canonical.map((m) => ({ userId: m.userId, deviceId: m.deviceId, ed25519Pub: m.ed25519Pub.slice() })),
+      members: [...members],
       readOnly,
       myIdx,
-      sendChain,
+      sendChain: sendChain!,
       recvChains,
-      skippedKeys: new Map(),
-      pendingArchiveKeys: new Map(),
-      consumedIndices: new Map(),
       relayKey: svc.relayKey,
       relayItemKey: svc.relayItemKey,
       draftKey: svc.draftKey,
       callKey: svc.callKey,
+      pendingKeyPackets: [...pendingKeyPackets],
     };
   }
+}
 
-  private loadPreKeySecret(preKeyId: number): V2PreKeySecret | undefined {
-    const blob = this.storage.loadPreKey(preKeyId);
-    return blob ? decodePreKeySecret(blob) : undefined;
+// ---- Policy helpers ---------------------------------------------------------------------------
+
+function findMemberIndex(members: readonly V2Member[], userId: bigint, deviceId: bigint, ed25519Pub: Uint8Array): number {
+  for (let i = 0; i < members.length; i++) {
+    const m = members[i];
+    if (m.userId === userId && m.deviceId === deviceId && bytesEqual(m.ed25519Pub, ed25519Pub)) return i;
+  }
+  return -1;
+}
+
+function extractServiceEpochId(wire: string, expectedSubtype: number): Uint8Array | undefined {
+  const raw = unwrapBytes(wire);
+  if (!raw || raw.length < 2 + EPOCH_ID_BYTES || raw[0] !== VERSION_SVC_V2 || raw[1] !== expectedSubtype) return undefined;
+  return raw.slice(2, 2 + EPOCH_ID_BYTES);
+}
+
+function isDraftKeyExpired(ep: V2EpochState, now: bigint): boolean {
+  if (now - ep.createdAt >= SERVICE_KEY_MAX_LIFETIME_SECONDS) return true;
+  if (ep.supersededAt > 0n && now - ep.supersededAt >= DRAFT_KEY_KEEP_AFTER_SUPERSEDE_SECONDS) return true;
+  return false;
+}
+
+function isCallKeyExpired(ep: V2EpochState, now: bigint): boolean {
+  if (now - ep.createdAt >= SERVICE_KEY_MAX_LIFETIME_SECONDS) return true;
+  if (ep.supersededAt > 0n && now - ep.supersededAt >= CALL_KEY_KEEP_AFTER_SUPERSEDE_SECONDS) return true;
+  return false;
+}
+
+function isEpochSendable(
+  st: V2ChatState,
+  ep: V2EpochState,
+  myUid: bigint,
+  myDid: bigint,
+  now: bigint,
+  requireConfirmedKeys: boolean,
+): boolean {
+  if (ep.readOnly) return false;
+  if (now - ep.createdAt >= EPOCH_KEEP_SECONDS) return false;
+  if (requireConfirmedKeys && ep.pendingKeyPackets.length > 0) return false;
+  // Dynamically verify CURRENT trust for every member in D (handles post-epoch rejection & concurrent rotation race!)
+  for (const m of ep.members) {
+    if (m.userId === myUid && m.deviceId === myDid) continue;
+    const known = st.knownDevices.get(`${m.userId}:${m.deviceId}`);
+    if (!known || !known.trusted || known.rejected) return false;
+    if (!bytesEqual(known.ed25519Pub, m.ed25519Pub)) return false;
+  }
+  return true;
+}
+
+function installEpochLocked(st: V2ChatState, ep: V2EpochState, now: bigint): void {
+  const epHex = toHex(ep.epochId);
+  st.epochs.set(epHex, ep);
+  st.seenEpochIds.set(epHex, now);
+  if (ep.epochSeq > st.maxEpochSeq) st.maxEpochSeq = ep.epochSeq;
+  // Determine best overall epoch (among non-readOnly) to mark losers as superseded
+  let winner: V2EpochState | undefined;
+  for (const cand of st.epochs.values()) {
+    if (cand.readOnly) continue;
+    if (!winner || compareEpochPrecedence(cand, winner, now) > 0) winner = cand;
+  }
+  for (const cand of st.epochs.values()) {
+    if (cand === winner) {
+      cand.supersededAt = 0n;
+    } else if (cand.supersededAt === 0n) {
+      cand.supersededAt = now;
+    }
   }
 }
 
-// ---- Helpers ----------------------------------------------------------------------------------
-
-function emptyChatState(chatId: bigint): V2ChatState {
-  return {
-    chatId,
-    protocolVersion: 1,
-    v2ReadySince: 0n,
-    maxEpochSeq: 0,
-    confirmNewDevices: false,
-    seenEpochIds: new Map(),
-    knownDevices: new Map(),
-    epochs: new Map(),
-    rotationTimestamps: [],
-    legacyV1Keys: new Map(),
-    pendingMembers: new Map(),
-  };
+function compareEpochPrecedence(a: V2EpochState, b: V2EpochState, now: bigint): number {
+  if (a.epochSeq !== b.epochSeq) return a.epochSeq > b.epochSeq ? 1 : -1;
+  const maxAllowed = now + MAX_CLOCK_SKEW_SECONDS;
+  const ac = a.createdAt < maxAllowed ? a.createdAt : maxAllowed;
+  const bc = b.createdAt < maxAllowed ? b.createdAt : maxAllowed;
+  if (ac !== bc) return ac > bc ? 1 : -1;
+  return compareEpochIdUnsigned(a.epochId, b.epochId);
 }
 
-function sendFail(error: string): V2SendResult {
+function collapseBatchOps(chatId: bigint, finalMetaBytes: Uint8Array, rawOps: readonly V2WriteOp[]): V2WriteOp[] {
+  const keyState = new Map<string, V2WriteOp>();
+  const archiveOps: V2WriteOp[] = [];
+  for (const op of rawOps) {
+    if (op.type === 'putArchive') {
+      archiveOps.push(op);
+    } else if (op.type === 'putEpochKey') {
+      const k = epochKeyMapId(op.row.chatId, toHex(op.row.epochId), op.row.kind, op.row.senderIdx, op.row.msgIndex);
+      keyState.set(k, op);
+    } else if (op.type === 'deleteEpochKey') {
+      const k = epochKeyMapId(op.chatId, toHex(op.epochId), op.kind, op.senderIdx, op.msgIndex);
+      const prev = keyState.get(k);
+      if (prev && prev.type === 'putEpochKey') {
+        // Added and consumed in the exact same batch -> zero DB traffic for this transient key!
+        keyState.delete(k);
+      } else {
+        keyState.set(k, op);
+      }
+    }
+  }
+  return [
+    ...archiveOps,
+    ...keyState.values(),
+    { type: 'saveChatMeta', chatId, data: finalMetaBytes },
+  ];
+}
+
+function zeroizeEpoch(ep: V2EpochState): void {
+  ep.sendChain.chainKey.fill(0);
+  for (const c of ep.recvChains.values()) c.chainKey.fill(0);
+  ep.relayKey.fill(0);
+  ep.relayItemKey.fill(0);
+  ep.draftKey?.fill(0);
+  ep.callKey?.fill(0);
+  ep.draftKey = undefined;
+  ep.callKey = undefined;
+  ep.pendingKeyPackets = [];
+}
+
+function sendFail(error: string, needRotation: boolean): V2SendResult {
   return {
     ok: false,
     error,
     senderIdx: -1,
     msgIndex: -1,
     archiveSaved: false,
-    needRotation: false,
+    needRotation,
     rotationPackets: [],
   };
 }
@@ -1412,491 +2629,347 @@ function recvOf(status: V2RecvStatus): V2RecvResult {
     needRotation: false,
     snapshotRollbackDetected: false,
     duplicateIndexAnomaly: false,
+    trustedLock: false,
+    legacyFormat: false,
   };
 }
 
-function installEpochLocked(st: V2ChatState, ep: V2EpochState, now: bigint): void {
-  const epHex = toHex(ep.epochId);
-  st.seenEpochIds.set(epHex, now);
-  st.epochs.set(epHex, ep);
-  if (ep.epochSeq > st.maxEpochSeq) {
-    st.maxEpochSeq = ep.epochSeq;
-  }
-  const winner = activeSendEpochOf(st, now);
-  const winnerHex = winner ? toHex(winner.epochId) : undefined;
-  for (const [hex, other] of st.epochs.entries()) {
-    if (hex === winnerHex) {
-      other.supersededAt = 0n;
-    } else if (other.supersededAt === 0n) {
-      other.supersededAt = now;
-    }
-  }
+function randomPositiveInt64(): bigint {
+  const b = randomBytes(8);
+  let v = 0n;
+  for (let i = 0; i < 8; i++) v = (v << 8n) | BigInt(b[i]);
+  v &= 0x7fffffffffffffffn;
+  return v === 0n ? 1n : v;
 }
 
-function activeSendEpochOf(st: V2ChatState, now: bigint): V2EpochState | undefined {
-  let best: V2EpochState | undefined;
-  for (const ep of st.epochs.values()) {
-    if (ep.readOnly || !ep.sendChain) continue;
-    if (!best || compareEpochs(ep, best, now) > 0) best = ep;
-  }
-  return best;
+// ---- Cross-platform binary serialization (SPV2 v2, byte-identical to SpiderV2Engine.java) -----
+
+export function encodePreKeySecret(x25519Priv: Uint8Array, mlkemPriv: Uint8Array): Uint8Array {
+  const w = new BeWriter(STATE_MAGIC.length + 2 + 4 + x25519Priv.length + 4 + mlkemPriv.length);
+  w.putBytes(STATE_MAGIC).putByte(STATE_VERSION).putByte(KIND_PREKEY)
+    .putInt32(x25519Priv.length).putBytes(x25519Priv)
+    .putInt32(mlkemPriv.length).putBytes(mlkemPriv);
+  return w.array();
 }
 
-export function compareEpochs(a: V2EpochState, b: V2EpochState, now: bigint): number {
-  if (a.epochSeq !== b.epochSeq) return a.epochSeq < b.epochSeq ? -1 : 1;
-  const cap = now + MAX_CLOCK_SKEW_SECONDS;
-  const ca = a.createdAt < cap ? a.createdAt : cap;
-  const cb = b.createdAt < cap ? b.createdAt : cap;
-  if (ca !== cb) return ca < cb ? -1 : 1;
-  return compareEpochIdUnsigned(a.epochId, b.epochId);
+export function decodePreKeySecret(
+  raw: Uint8Array,
+  preKeyId = 0,
+  x25519Pub: Uint8Array = new Uint8Array(X25519_BYTES),
+  mlkemPub: Uint8Array = new Uint8Array(MLKEM_PUBLIC_BYTES),
+): V2PreKeySecret | undefined {
+  if (raw.length < 14 || !hasMagic(raw, KIND_PREKEY)) return undefined;
+  const r = new BeReader(raw, 6);
+  const xl = r.getInt32();
+  if (xl !== X25519_BYTES || r.remaining < xl + 4) return undefined;
+  const x = r.take(xl);
+  const ml = r.getInt32();
+  if (ml <= 0 || r.remaining !== ml) return undefined;
+  const m = r.take(ml);
+  return { preKeyId, x25519Priv: x, x25519Pub, mlkemPriv: m, mlkemPub };
 }
 
-function isInActiveEpoch(st: V2ChatState, userId: bigint, deviceId: bigint): boolean {
-  for (const ep of st.epochs.values()) {
-    if (ep.supersededAt !== 0n) continue;
-    for (const m of ep.members) {
-      if (m.userId === userId && m.deviceId === deviceId) return true;
-    }
+export function encodeDeviceState(d: V2DeviceState): Uint8Array {
+  const pks = Array.from(d.preKeys.values()).sort((a, b) => a.preKeyId - b.preKeyId);
+  const pkEntryBytes = 4 + 8 + 8 + X25519_BYTES + MLKEM_PUBLIC_BYTES;
+  const size = 6 + 8 + 8 + ED25519_PUBLIC_BYTES + ED25519_PUBLIC_BYTES + 4 + 8 + 4 + pks.length * pkEntryBytes;
+  const w = new BeWriter(size);
+  w.putBytes(STATE_MAGIC).putByte(STATE_VERSION).putByte(KIND_DEVICE)
+    .putInt64(d.ownerUid).putInt64(d.deviceId)
+    .putBytes(d.ed25519Pub).putBytes(d.ed25519Priv)
+    .putInt32(d.currentPreKeyId)
+    .putInt64(d.lastSyncedAt)
+    .putInt32(pks.length);
+  for (const pk of pks) {
+    w.putInt32(pk.preKeyId).putInt64(pk.createdAt).putInt64(pk.replacedAt)
+      .putBytes(pk.x25519Pub).putBytes(pk.mlkemPub);
   }
-  return false;
-}
-
-function findMemberIndex(members: readonly V2Member[], uid: bigint, did: bigint, ed: Uint8Array): number {
-  for (let i = 0; i < members.length; i++) {
-    const m = members[i];
-    if (m.userId === uid && m.deviceId === did && bytesEqual(m.ed25519Pub, ed)) return i;
-  }
-  return -1;
-}
-
-function putConsumedIndex(ep: V2EpochState, slotKey: string, wireHex: string): void {
-  ep.consumedIndices.set(slotKey, wireHex);
-  if (ep.consumedIndices.size > MAX_CONSUMED_PER_EPOCH) {
-    for (const k of ep.consumedIndices.keys()) {
-      ep.consumedIndices.delete(k);
-      if (ep.consumedIndices.size <= MAX_CONSUMED_PER_EPOCH) break;
-    }
-  }
-}
-
-function enforceSkippedLimits(ep: V2EpochState, senderIdx: number): void {
-  const chainEntries: V2StoredMsgKey[] = [];
-  for (const sm of ep.skippedKeys.values()) {
-    if (sm.senderIdx === senderIdx) chainEntries.push(sm);
-  }
-  if (chainEntries.length > MAX_STORED_SKIPPED_PER_CHAIN) {
-    chainEntries.sort((a, b) => a.msgIndex - b.msgIndex);
-    const toDrop = chainEntries.length - MAX_STORED_SKIPPED_PER_CHAIN;
-    for (let i = 0; i < toDrop; i++) {
-      chainEntries[i].msgKey.fill(0);
-      ep.skippedKeys.delete(`${chainEntries[i].senderIdx}:${chainEntries[i].msgIndex}`);
-    }
-  }
-  if (ep.skippedKeys.size > MAX_STORED_SKIPPED_PER_CHAT) {
-    const all = Array.from(ep.skippedKeys.values()).sort((a, b) => {
-      if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
-      return a.msgIndex - b.msgIndex;
-    });
-    const toDrop = ep.skippedKeys.size - MAX_STORED_SKIPPED_PER_CHAT;
-    for (let i = 0; i < toDrop; i++) {
-      all[i].msgKey.fill(0);
-      ep.skippedKeys.delete(`${all[i].senderIdx}:${all[i].msgIndex}`);
-    }
-  }
-}
-
-function wipeEpochMemory(ep: V2EpochState): void {
-  ep.sendChain.chainKey.fill(0);
-  for (const cs of ep.recvChains.values()) cs.chainKey.fill(0);
-  for (const sm of ep.skippedKeys.values()) sm.msgKey.fill(0);
-  for (const sm of ep.pendingArchiveKeys.values()) sm.msgKey.fill(0);
-  ep.relayKey.fill(0);
-  ep.relayItemKey.fill(0);
-  ep.draftKey.fill(0);
-  ep.callKey.fill(0);
-}
-
-// ---- Cross-platform binary state codecs (byte-identical to Java DataOutputStream format) ------
-
-class DynWriter {
-  private buf = new Uint8Array(256);
-  private view = new DataView(this.buf.buffer);
-  private pos = 0;
-
-  private ensure(extra: number): void {
-    if (this.pos + extra <= this.buf.length) return;
-    let next = this.buf.length * 2;
-    while (next < this.pos + extra) next *= 2;
-    const grown = new Uint8Array(next);
-    grown.set(this.buf.subarray(0, this.pos));
-    this.buf = grown;
-    this.view = new DataView(this.buf.buffer);
-  }
-
-  putByte(v: number): void {
-    this.ensure(1);
-    this.buf[this.pos++] = v & 0xff;
-  }
-
-  putBool(v: boolean): void {
-    this.putByte(v ? 1 : 0);
-  }
-
-  putInt32(v: number): void {
-    this.ensure(4);
-    this.view.setInt32(this.pos, v | 0, false);
-    this.pos += 4;
-  }
-
-  putInt64(v: bigint): void {
-    this.ensure(8);
-    this.view.setBigInt64(this.pos, BigInt.asIntN(64, v), false);
-    this.pos += 8;
-  }
-
-  putUtf(s: string): void {
-    const b = utf8Encode(s);
-    this.ensure(2 + b.length);
-    this.buf[this.pos++] = (b.length >>> 8) & 0xff;
-    this.buf[this.pos++] = b.length & 0xff;
-    this.buf.set(b, this.pos);
-    this.pos += b.length;
-  }
-
-  putLenBytes(b: Uint8Array | undefined): void {
-    if (!b) {
-      this.putInt32(-1);
-      return;
-    }
-    this.putInt32(b.length);
-    this.ensure(b.length);
-    this.buf.set(b, this.pos);
-    this.pos += b.length;
-  }
-
-  finish(): Uint8Array {
-    return this.buf.slice(0, this.pos);
-  }
-}
-
-function readUtf(r: BeReader): string {
-  const len = (r.getByte() << 8) | r.getByte();
-  return utf8Decode(r.take(len));
-}
-
-function readLenBytes(r: BeReader): Uint8Array | undefined {
-  const len = r.getInt32();
-  if (len < 0) return undefined;
-  return r.take(len);
-}
-
-export function encodePreKeySecret(
-  preKeyId: number,
-  xPriv: Uint8Array,
-  xPub: Uint8Array,
-  kemPriv: Uint8Array,
-  kemPub: Uint8Array,
-): Uint8Array {
-  const w = new DynWriter();
-  w.putInt32(STATE_MAGIC);
-  w.putByte(STATE_VERSION);
-  w.putInt32(preKeyId);
-  w.putLenBytes(xPriv);
-  w.putLenBytes(xPub);
-  w.putLenBytes(kemPriv);
-  w.putLenBytes(kemPub);
-  return w.finish();
-}
-
-export function decodePreKeySecret(blob: Uint8Array): V2PreKeySecret | undefined {
-  try {
-    const r = new BeReader(blob);
-    if (r.getInt32() !== STATE_MAGIC || r.getByte() !== STATE_VERSION) return undefined;
-    const preKeyId = r.getInt32();
-    const x25519Priv = readLenBytes(r)!;
-    const x25519Pub = readLenBytes(r)!;
-    const mlkemPriv = readLenBytes(r)!;
-    const mlkemPub = readLenBytes(r)!;
-    return { preKeyId, x25519Priv, x25519Pub, mlkemPriv, mlkemPub };
-  } catch {
-    return undefined;
-  }
-}
-
-export function encodeDeviceState(ds: V2DeviceState): Uint8Array {
-  const w = new DynWriter();
-  w.putInt32(STATE_MAGIC);
-  w.putByte(STATE_VERSION);
-  w.putInt64(ds.ownerUid);
-  w.putInt64(ds.deviceId);
-  w.putLenBytes(ds.ed25519Pub);
-  w.putLenBytes(ds.ed25519Priv);
-  w.putInt32(ds.currentPreKeyId);
-  w.putInt64(ds.lastOnlineAt);
-  w.putInt32(ds.preKeys.size);
-  for (const pk of ds.preKeys.values()) {
-    w.putInt32(pk.preKeyId);
-    w.putInt64(pk.createdAt);
-    w.putInt64(pk.replacedAt);
-    w.putLenBytes(pk.x25519Pub);
-    w.putLenBytes(pk.mlkemPub);
-  }
-  return w.finish();
+  return w.array();
 }
 
 export function decodeDeviceState(raw: Uint8Array): V2DeviceState | undefined {
-  try {
-    const r = new BeReader(raw);
-    if (r.getInt32() !== STATE_MAGIC || r.getByte() !== STATE_VERSION) return undefined;
-    const ownerUid = r.getInt64();
-    const deviceId = r.getInt64();
-    const ed25519Pub = readLenBytes(r)!;
-    const ed25519Priv = readLenBytes(r)!;
-    const currentPreKeyId = r.getInt32();
-    const lastOnlineAt = r.getInt64();
-    const n = r.getInt32();
-    const preKeys = new Map<number, V2PreKeyMeta>();
-    for (let i = 0; i < n; i++) {
-      const preKeyId = r.getInt32();
-      const createdAt = r.getInt64();
-      const replacedAt = r.getInt64();
-      const x25519Pub = readLenBytes(r)!;
-      const mlkemPub = readLenBytes(r)!;
-      preKeys.set(preKeyId, { preKeyId, createdAt, replacedAt, x25519Pub, mlkemPub });
-    }
-    return { ownerUid, deviceId, ed25519Pub, ed25519Priv, currentPreKeyId, lastOnlineAt, preKeys };
-  } catch {
-    return undefined;
+  if (raw.length < 6 + 16 + 64 + 4 + 8 + 4 || !hasMagic(raw, KIND_DEVICE)) return undefined;
+  const r = new BeReader(raw, 6);
+  const ownerUid = r.getInt64();
+  const deviceId = r.getInt64();
+  const edPub = r.take(ED25519_PUBLIC_BYTES);
+  const edPriv = r.take(ED25519_PUBLIC_BYTES);
+  const curId = r.getInt32();
+  const lastSyncedAt = r.getInt64();
+  const n = r.getInt32();
+  const preKeys = new Map<number, V2PreKeyMeta>();
+  for (let i = 0; i < n; i++) {
+    const id = r.getInt32();
+    const cr = r.getInt64();
+    const rep = r.getInt64();
+    const xp = r.take(X25519_BYTES);
+    const mp = r.take(MLKEM_PUBLIC_BYTES);
+    preKeys.set(id, { preKeyId: id, createdAt: cr, replacedAt: rep, x25519Pub: xp, mlkemPub: mp });
   }
+  return { ownerUid, deviceId, ed25519Pub: edPub, ed25519Priv: edPriv, currentPreKeyId: curId, lastSyncedAt, preKeys };
 }
 
 export function encodeChatState(st: V2ChatState): Uint8Array {
-  const w = new DynWriter();
-  w.putInt32(STATE_MAGIC);
-  w.putByte(STATE_VERSION);
-  w.putInt64(st.chatId);
-  w.putInt32(st.protocolVersion);
-  w.putInt64(st.v2ReadySince);
-  w.putInt32(st.maxEpochSeq);
-  w.putBool(st.confirmNewDevices);
+  const chunks: Uint8Array[] = [];
+  const push = (b: Uint8Array) => chunks.push(b);
 
-  w.putInt32(st.seenEpochIds.size);
-  for (const [hex, ts] of st.seenEpochIds.entries()) {
-    w.putUtf(hex);
-    w.putInt64(ts);
+  push(new BeWriter(6 + 8 + 1 + 1 + 8 + 8 + 4)
+    .putBytes(STATE_MAGIC).putByte(STATE_VERSION).putByte(KIND_CHAT)
+    .putInt64(st.chatId).putByte(st.protocolVersion).putByte(st.confirmNewDevices ? 1 : 0)
+    .putInt64(st.v2ReadySince).putInt64(st.v2UpgradedAt).putInt32(st.maxEpochSeq).array());
+
+  // legacyV1Keys
+  const v1s = Array.from(st.legacyV1Keys.entries()).sort((a, b) => a[0] - b[0]);
+  const wV1 = new BeWriter(4 + v1s.length * (4 + KEY_BYTES));
+  wV1.putInt32(v1s.length);
+  for (const [kid, sec] of v1s) wV1.putInt32(kid).putBytes(sec);
+  push(wV1.array());
+
+  // seenEpochIds
+  const seen = Array.from(st.seenEpochIds.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  const wSeen = new BeWriter(4 + seen.length * (EPOCH_ID_BYTES + 8));
+  wSeen.putInt32(seen.length);
+  for (const [hex, ts] of seen) wSeen.putBytes(fromHex(hex)!).putInt64(ts);
+  push(wSeen.array());
+
+  // rotationTimestamps
+  const wRot = new BeWriter(4 + st.rotationTimestamps.length * 8);
+  wRot.putInt32(st.rotationTimestamps.length);
+  for (const ts of st.rotationTimestamps) wRot.putInt64(ts);
+  push(wRot.array());
+
+  // knownDevices
+  const peers = Array.from(st.knownDevices.values()).sort((a, b) =>
+    a.userId !== b.userId ? (a.userId < b.userId ? -1 : 1) : (a.deviceId < b.deviceId ? -1 : 1),
+  );
+  push(new BeWriter(4).putInt32(peers.length).array());
+  for (const p of peers) {
+    const hasPk = Boolean(p.x25519Pub && p.mlkemPub);
+    const flags = (p.trusted ? 1 : 0) | (p.rejected ? 2 : 0) | (p.verified ? 4 : 0) | (hasPk ? 8 : 0);
+    const w = new BeWriter(16 + ED25519_PUBLIC_BYTES + 1 + 8 + 2 + 4 + 8 + 4 + 8 + (hasPk ? X25519_BYTES + MLKEM_PUBLIC_BYTES : 0));
+    w.putInt64(p.userId).putInt64(p.deviceId).putBytes(p.ed25519Pub).putByte(flags)
+      .putInt64(p.rejectedAt)
+      .putByte((p.capsLevel >>> 8) & 0xff).putByte(p.capsLevel & 0xff)
+      .putInt32(p.highestPreKeyId).putInt64(p.preKeyCreated)
+      .putInt32(p.ackedMyPreKeyId).putInt64(p.firstSeenAt);
+    if (hasPk) w.putBytes(p.x25519Pub!).putBytes(p.mlkemPub!);
+    push(w.array());
   }
 
-  w.putInt32(st.knownDevices.size);
-  for (const p of st.knownDevices.values()) {
-    w.putInt64(p.userId);
-    w.putInt64(p.deviceId);
-    w.putLenBytes(p.ed25519Pub);
-    w.putBool(p.trusted);
-    w.putBool(p.rejected);
-    w.putBool(p.verified);
-    w.putInt32(p.capsLevel);
-    w.putInt32(p.highestPreKeyId);
-    w.putInt64(p.preKeyCreated);
-    w.putLenBytes(p.x25519Pub);
-    w.putLenBytes(p.mlkemPub);
-    w.putInt64(p.firstSeenAt);
+  // pendingMembers
+  const pmEntries = Array.from(st.pendingMembers.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  push(new BeWriter(4).putInt32(pmEntries.length).array());
+  for (const [mHashHex, list] of pmEntries) {
+    const w = new BeWriter(MEMBERS_HASH_BYTES + 2 + list.length * (16 + ED25519_PUBLIC_BYTES));
+    w.putBytes(fromHex(mHashHex)!).putByte((list.length >>> 8) & 0xff).putByte(list.length & 0xff);
+    for (const m of list) w.putInt64(m.userId).putInt64(m.deviceId).putBytes(m.ed25519Pub);
+    push(w.array());
   }
 
-  w.putInt32(st.epochs.size);
-  for (const ep of st.epochs.values()) {
-    w.putLenBytes(ep.epochId);
-    w.putInt32(ep.epochSeq);
-    w.putInt64(ep.createdAt);
-    w.putInt64(ep.supersededAt);
-    w.putInt64(ep.creatorUserId);
-    w.putInt64(ep.creatorDeviceId);
-    w.putLenBytes(ep.membersHash);
-    w.putInt32(ep.members.length);
-    for (const m of ep.members) {
-      w.putInt64(m.userId);
-      w.putInt64(m.deviceId);
-      w.putLenBytes(m.ed25519Pub);
+  // epochs (compact metadata ONLY — row-level keys live in v2_epoch_keys!)
+  const eps = Array.from(st.epochs.values()).sort((a, b) => toHex(a.epochId).localeCompare(toHex(b.epochId)));
+  push(new BeWriter(4).putInt32(eps.length).array());
+  for (const ep of eps) {
+    const rcs = Array.from(ep.recvChains.entries()).sort((a, b) => a[0] - b[0]);
+    const headLen = EPOCH_ID_BYTES + 4 + 8 + 8 + 8 + 16 + MEMBERS_HASH_BYTES + 1 + 2 + 2
+      + ep.members.length * (16 + ED25519_PUBLIC_BYTES)
+      + 4 + KEY_BYTES + 2 + rcs.length * (2 + 4 + KEY_BYTES + 4 + 8)
+      + KEY_BYTES * 2
+      + 1 + (ep.draftKey ? KEY_BYTES : 0)
+      + 1 + (ep.callKey ? KEY_BYTES : 0)
+      + 2;
+    const w = new BeWriter(headLen);
+    w.putBytes(ep.epochId).putInt32(ep.epochSeq)
+      .putInt64(ep.createdAt).putInt64(ep.installedAt).putInt64(ep.supersededAt)
+      .putInt64(ep.creatorUserId).putInt64(ep.creatorDeviceId)
+      .putBytes(ep.membersHash).putByte(ep.readOnly ? 1 : 0)
+      .putByte((ep.myIdx >>> 8) & 0xff).putByte(ep.myIdx & 0xff)
+      .putByte((ep.members.length >>> 8) & 0xff).putByte(ep.members.length & 0xff);
+    for (const m of ep.members) w.putInt64(m.userId).putInt64(m.deviceId).putBytes(m.ed25519Pub);
+    w.putInt32(ep.sendChain.nextIndex).putBytes(ep.sendChain.chainKey);
+    w.putByte((rcs.length >>> 8) & 0xff).putByte(rcs.length & 0xff);
+    for (const [idx, c] of rcs) {
+      w.putByte((idx >>> 8) & 0xff).putByte(idx & 0xff)
+        .putInt32(c.nextIndex).putBytes(c.chainKey).putInt32(c.badJumpCount).putInt64(c.badJumpWindowAt);
     }
-    w.putBool(ep.readOnly);
-    w.putInt32(ep.myIdx);
-    w.putInt32(ep.sendChain.nextIndex);
-    w.putLenBytes(ep.sendChain.chainKey);
-    w.putInt32(ep.recvChains.size);
-    for (const [idx, rc] of ep.recvChains.entries()) {
-      w.putInt32(idx);
-      w.putInt32(rc.nextIndex);
-      w.putLenBytes(rc.chainKey);
-    }
-    writeStoredKeys(w, ep.skippedKeys);
-    writeStoredKeys(w, ep.pendingArchiveKeys);
-    w.putInt32(ep.consumedIndices.size);
-    for (const [k, v] of ep.consumedIndices.entries()) {
-      w.putUtf(k);
-      w.putUtf(v);
-    }
-    w.putLenBytes(ep.relayKey);
-    w.putLenBytes(ep.relayItemKey);
-    w.putLenBytes(ep.draftKey);
-    w.putLenBytes(ep.callKey);
-  }
-
-  w.putInt32(st.rotationTimestamps.length);
-  for (const ts of st.rotationTimestamps) w.putInt64(ts);
-
-  w.putInt32(st.legacyV1Keys.size);
-  for (const [kid, sec] of st.legacyV1Keys.entries()) {
-    w.putInt32(kid);
-    w.putLenBytes(sec);
-  }
-
-  w.putInt32(st.pendingMembers.size);
-  for (const [mh, list] of st.pendingMembers.entries()) {
-    w.putUtf(mh);
-    w.putInt32(list.length);
-    for (const m of list) {
-      w.putInt64(m.userId);
-      w.putInt64(m.deviceId);
-      w.putLenBytes(m.ed25519Pub);
+    w.putBytes(ep.relayKey).putBytes(ep.relayItemKey);
+    if (ep.draftKey) w.putByte(1).putBytes(ep.draftKey);
+    else w.putByte(0);
+    if (ep.callKey) w.putByte(1).putBytes(ep.callKey);
+    else w.putByte(0);
+    w.putByte((ep.pendingKeyPackets.length >>> 8) & 0xff).putByte(ep.pendingKeyPackets.length & 0xff);
+    push(w.array());
+    for (const pkt of ep.pendingKeyPackets) {
+      const pb = utf8Encode(pkt);
+      push(new BeWriter(4 + pb.length).putInt32(pb.length).putBytes(pb).array());
     }
   }
-  return w.finish();
+
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
 }
 
 export function decodeChatState(raw: Uint8Array): V2ChatState | undefined {
-  try {
-    const r = new BeReader(raw);
-    if (r.getInt32() !== STATE_MAGIC || r.getByte() !== STATE_VERSION) return undefined;
-    const st = emptyChatState(r.getInt64());
-    st.protocolVersion = r.getInt32();
-    st.v2ReadySince = r.getInt64();
-    st.maxEpochSeq = r.getInt32();
-    st.confirmNewDevices = r.getByte() !== 0;
+  if (raw.length < 36 || !hasMagic(raw, KIND_CHAT)) return undefined;
+  const r = new BeReader(raw, 6);
+  const chatId = r.getInt64();
+  const protocolVersion = r.getByte();
+  const confirmNewDevices = r.getByte() !== 0;
+  const v2ReadySince = r.getInt64();
+  const v2UpgradedAt = r.getInt64();
+  const maxEpochSeq = r.getInt32();
 
-    const seenN = r.getInt32();
-    for (let i = 0; i < seenN; i++) st.seenEpochIds.set(readUtf(r), r.getInt64());
+  const st: V2ChatState = {
+    chatId,
+    protocolVersion,
+    confirmNewDevices,
+    v2ReadySince,
+    v2UpgradedAt,
+    maxEpochSeq,
+    legacyV1Keys: new Map(),
+    seenEpochIds: new Map(),
+    rotationTimestamps: [],
+    knownDevices: new Map(),
+    pendingMembers: new Map(),
+    epochs: new Map(),
+  };
 
-    const devN = r.getInt32();
-    for (let i = 0; i < devN; i++) {
-      const p: V2PeerDevice = {
-        userId: r.getInt64(),
-        deviceId: r.getInt64(),
-        ed25519Pub: readLenBytes(r)!,
-        trusted: r.getByte() !== 0,
-        rejected: r.getByte() !== 0,
-        verified: r.getByte() !== 0,
-        capsLevel: r.getInt32(),
-        highestPreKeyId: r.getInt32(),
-        preKeyCreated: r.getInt64(),
-        x25519Pub: readLenBytes(r),
-        mlkemPub: readLenBytes(r),
-        firstSeenAt: r.getInt64(),
-      };
-      st.knownDevices.set(`${p.userId}:${p.deviceId}`, p);
+  const v1n = r.getInt32();
+  for (let i = 0; i < v1n; i++) st.legacyV1Keys.set(r.getInt32(), r.take(KEY_BYTES));
+
+  const sn = r.getInt32();
+  for (let i = 0; i < sn; i++) st.seenEpochIds.set(toHex(r.take(EPOCH_ID_BYTES)), r.getInt64());
+
+  const rn = r.getInt32();
+  for (let i = 0; i < rn; i++) st.rotationTimestamps.push(r.getInt64());
+
+  const kn = r.getInt32();
+  for (let i = 0; i < kn; i++) {
+    const uid = r.getInt64();
+    const did = r.getInt64();
+    const ed = r.take(ED25519_PUBLIC_BYTES);
+    const fl = r.getByte();
+    const rejectedAt = r.getInt64();
+    const caps = (r.getByte() << 8) | r.getByte();
+    const hp = r.getInt32();
+    const pc = r.getInt64();
+    const acked = r.getInt32();
+    const fs = r.getInt64();
+    const xp = (fl & 8) !== 0 ? r.take(X25519_BYTES) : undefined;
+    const mp = (fl & 8) !== 0 ? r.take(MLKEM_PUBLIC_BYTES) : undefined;
+    st.knownDevices.set(`${uid}:${did}`, {
+      userId: uid,
+      deviceId: did,
+      ed25519Pub: ed,
+      trusted: (fl & 1) !== 0,
+      rejected: (fl & 2) !== 0,
+      rejectedAt,
+      verified: (fl & 4) !== 0,
+      capsLevel: caps,
+      highestPreKeyId: hp,
+      preKeyCreated: pc,
+      x25519Pub: xp,
+      mlkemPub: mp,
+      ackedMyPreKeyId: acked,
+      firstSeenAt: fs,
+    });
+  }
+
+  const pmn = r.getInt32();
+  for (let i = 0; i < pmn; i++) {
+    const mh = toHex(r.take(MEMBERS_HASH_BYTES));
+    const mc = (r.getByte() << 8) | r.getByte();
+    const list: V2Member[] = [];
+    for (let j = 0; j < mc; j++) {
+      list.push({ userId: r.getInt64(), deviceId: r.getInt64(), ed25519Pub: r.take(ED25519_PUBLIC_BYTES) });
     }
+    st.pendingMembers.set(mh, list);
+  }
 
-    const epN = r.getInt32();
-    for (let i = 0; i < epN; i++) {
-      const epochId = readLenBytes(r)!;
-      const epochSeq = r.getInt32();
-      const createdAt = r.getInt64();
-      const supersededAt = r.getInt64();
-      const creatorUserId = r.getInt64();
-      const creatorDeviceId = r.getInt64();
-      const membersHash = readLenBytes(r)!;
-      const mN = r.getInt32();
-      const members: V2Member[] = [];
-      for (let j = 0; j < mN; j++) {
-        members.push({ userId: r.getInt64(), deviceId: r.getInt64(), ed25519Pub: readLenBytes(r)! });
-      }
-      const readOnly = r.getByte() !== 0;
-      const myIdx = r.getInt32();
-      const sendChain: V2ChainState = {
+  const en = r.getInt32();
+  for (let i = 0; i < en; i++) {
+    const epochId = r.take(EPOCH_ID_BYTES);
+    const epochSeq = r.getInt32();
+    const createdAt = r.getInt64();
+    const installedAt = r.getInt64();
+    const supersededAt = r.getInt64();
+    const creatorUid = r.getInt64();
+    const creatorDid = r.getInt64();
+    const membersHash = r.take(MEMBERS_HASH_BYTES);
+    const readOnly = r.getByte() !== 0;
+    const myIdx = (r.getByte() << 8) | r.getByte();
+    const mc = (r.getByte() << 8) | r.getByte();
+    const members: V2Member[] = [];
+    for (let j = 0; j < mc; j++) {
+      members.push({ userId: r.getInt64(), deviceId: r.getInt64(), ed25519Pub: r.take(ED25519_PUBLIC_BYTES) });
+    }
+    const sendChain: V2ChainState = {
+      nextIndex: r.getInt32(),
+      chainKey: r.take(KEY_BYTES),
+      badJumpCount: 0,
+      badJumpWindowAt: 0n,
+    };
+    const recvChains = new Map<number, V2ChainState>();
+    const rcn = (r.getByte() << 8) | r.getByte();
+    for (let j = 0; j < rcn; j++) {
+      const idx = (r.getByte() << 8) | r.getByte();
+      recvChains.set(idx, {
         nextIndex: r.getInt32(),
-        chainKey: readLenBytes(r)!,
-        badJumpCount: 0,
-        badJumpWindowAt: 0n,
-      };
-      const rcN = r.getInt32();
-      const recvChains = new Map<number, V2ChainState>();
-      for (let j = 0; j < rcN; j++) {
-        const idx = r.getInt32();
-        recvChains.set(idx, { nextIndex: r.getInt32(), chainKey: readLenBytes(r)!, badJumpCount: 0, badJumpWindowAt: 0n });
-      }
-      const skippedKeys = readStoredKeys(r);
-      const pendingArchiveKeys = readStoredKeys(r);
-      const consN = r.getInt32();
-      const consumedIndices = new Map<string, string>();
-      for (let j = 0; j < consN; j++) consumedIndices.set(readUtf(r), readUtf(r));
-      const relayKey = readLenBytes(r)!;
-      const relayItemKey = readLenBytes(r)!;
-      const draftKey = readLenBytes(r)!;
-      const callKey = readLenBytes(r)!;
-      st.epochs.set(toHex(epochId), {
-        epochId,
-        epochSeq,
-        createdAt,
-        supersededAt,
-        creatorUserId,
-        creatorDeviceId,
-        membersHash,
-        members,
-        readOnly,
-        myIdx,
-        sendChain,
-        recvChains,
-        skippedKeys,
-        pendingArchiveKeys,
-        consumedIndices,
-        relayKey,
-        relayItemKey,
-        draftKey,
-        callKey,
+        chainKey: r.take(KEY_BYTES),
+        badJumpCount: r.getInt32(),
+        badJumpWindowAt: r.getInt64(),
       });
     }
-
-    const rotN = r.getInt32();
-    for (let i = 0; i < rotN; i++) st.rotationTimestamps.push(r.getInt64());
-
-    const legN = r.getInt32();
-    for (let i = 0; i < legN; i++) st.legacyV1Keys.set(r.getInt32(), readLenBytes(r)!);
-
-    const pmN = r.getInt32();
-    for (let i = 0; i < pmN; i++) {
-      const mh = readUtf(r);
-      const mN = r.getInt32();
-      const list: V2Member[] = [];
-      for (let j = 0; j < mN; j++) {
-        list.push({ userId: r.getInt64(), deviceId: r.getInt64(), ed25519Pub: readLenBytes(r)! });
-      }
-      st.pendingMembers.set(mh, list);
+    const relayKey = r.take(KEY_BYTES);
+    const relayItemKey = r.take(KEY_BYTES);
+    const hasDraft = r.getByte() !== 0;
+    const draftKey = hasDraft ? r.take(KEY_BYTES) : undefined;
+    const hasCall = r.getByte() !== 0;
+    const callKey = hasCall ? r.take(KEY_BYTES) : undefined;
+    const pktCount = (r.getByte() << 8) | r.getByte();
+    const pendingKeyPackets: string[] = [];
+    for (let j = 0; j < pktCount; j++) {
+      const plen = r.getInt32();
+      pendingKeyPackets.push(utf8Decode(r.take(plen)));
     }
-    return st;
-  } catch {
-    return undefined;
+    st.epochs.set(toHex(epochId), {
+      epochId,
+      epochSeq,
+      createdAt,
+      installedAt,
+      supersededAt,
+      creatorUserId: creatorUid,
+      creatorDeviceId: creatorDid,
+      membersHash,
+      members,
+      readOnly,
+      myIdx,
+      sendChain,
+      recvChains,
+      relayKey,
+      relayItemKey,
+      draftKey,
+      callKey,
+      pendingKeyPackets,
+    });
   }
+
+  return st;
 }
 
-function writeStoredKeys(w: DynWriter, map: Map<string, V2StoredMsgKey>): void {
-  w.putInt32(map.size);
-  for (const sm of map.values()) {
-    w.putInt32(sm.senderIdx);
-    w.putInt32(sm.msgIndex);
-    w.putLenBytes(sm.msgKey);
-    w.putLenBytes(sm.wireId);
-    w.putInt64(sm.createdAt);
-  }
-}
-
-function readStoredKeys(r: BeReader): Map<string, V2StoredMsgKey> {
-  const n = r.getInt32();
-  const map = new Map<string, V2StoredMsgKey>();
-  for (let i = 0; i < n; i++) {
-    const senderIdx = r.getInt32();
-    const msgIndex = r.getInt32();
-    const msgKey = readLenBytes(r)!;
-    const wireId = readLenBytes(r);
-    const createdAt = r.getInt64();
-    map.set(`${senderIdx}:${msgIndex}`, { senderIdx, msgIndex, msgKey, wireId, createdAt });
-  }
-  return map;
+function hasMagic(raw: Uint8Array, kind: number): boolean {
+  return raw.length >= 6
+    && raw[0] === STATE_MAGIC[0]
+    && raw[1] === STATE_MAGIC[1]
+    && raw[2] === STATE_MAGIC[2]
+    && raw[3] === STATE_MAGIC[3]
+    && raw[4] === STATE_VERSION
+    && raw[5] === kind;
 }

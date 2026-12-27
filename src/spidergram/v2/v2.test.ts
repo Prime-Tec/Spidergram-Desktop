@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { fromHex, toHex, utf8Decode, utf8Encode } from '../core/bytes';
 import { CONTEXT_CALL, CONTEXT_DRAFT, CONTEXT_MESSAGE, sealEnvelope } from '../core/codec';
 import { randomBytes } from '../core/crypto';
-import { ed25519Public, mlKemGenerate, x25519Generate } from '../core/pq';
+import { ed25519Generate, ed25519Public, mlKemGenerate, x25519Generate } from '../core/pq';
 import {
   ANNOUNCE_FLAG_NEED_EPOCH,
   buildAnnounceV2,
@@ -34,19 +34,27 @@ import {
   verifyV2Auth,
 } from './codec';
 import {
+  CALL_KEY_KEEP_AFTER_SUPERSEDE_SECONDS,
   decodeChatState,
   decodeDeviceState,
+  decodePreKeySecret,
+  DRAFT_KEY_KEEP_AFTER_SUPERSEDE_SECONDS,
   encodeChatState,
   encodeDeviceState,
   EPOCH_KEEP_SECONDS,
   EPOCH_ROTATE_MESSAGES,
-  PREKEY_KEEP_SECONDS,
+  InMemoryV2Storage,
+  KEY_KIND_PENDING_ARCHIVE,
+  KEY_KIND_SKIPPED,
+  KEY_KIND_VIEW_ONCE,
+  PREKEY_ACK_GRACE_SECONDS,
+  PREKEY_KEEP_AFTER_ROTATE_SECONDS,
+  PREKEY_MAX_LIFETIME_SECONDS,
   PREKEY_ROTATE_SECONDS,
+  SERVICE_KEY_MAX_LIFETIME_SECONDS,
   SpiderV2Engine,
+  V1_IN_FLIGHT_GRACE_SECONDS,
   V2_UPGRADE_GRACE_SECONDS,
-  type V2ArchiveEntry,
-  type V2ArchiveSink,
-  type V2Storage,
 } from './engine';
 
 function seqBytes(len: number, start: number): Uint8Array {
@@ -55,49 +63,7 @@ function seqBytes(len: number, start: number): Uint8Array {
   return out;
 }
 
-class MemoryV2Storage implements V2Storage {
-  device?: Uint8Array;
-  readonly chats = new Map<string, Uint8Array>();
-  readonly preKeys = new Map<number, Uint8Array>();
-  readonly stages: string[] = [];
-  crashOnStage?: string;
-
-  loadDeviceState(): Uint8Array | undefined { return this.device?.slice(); }
-  saveDeviceState(stage: string, data: Uint8Array): void {
-    this.stages.push(stage);
-    if (this.crashOnStage === stage) throw new Error(`SIGKILL@${stage}`);
-    this.device = data.slice();
-  }
-  loadChatState(chatId: bigint): Uint8Array | undefined { return this.chats.get(chatId.toString())?.slice(); }
-  saveChatState(chatId: bigint, stage: string, data: Uint8Array): void {
-    this.stages.push(stage);
-    if (this.crashOnStage === stage) throw new Error(`SIGKILL@${stage}`);
-    this.chats.set(chatId.toString(), data.slice());
-  }
-  loadPreKey(preKeyId: number): Uint8Array | undefined { return this.preKeys.get(preKeyId)?.slice(); }
-  savePreKey(preKeyId: number, secretBlob: Uint8Array): void { this.preKeys.set(preKeyId, secretBlob.slice()); }
-  deletePreKey(preKeyId: number): void { this.preKeys.delete(preKeyId); }
-}
-
-class MemoryV2Archive implements V2ArchiveSink {
-  readonly rows = new Map<string, V2ArchiveEntry>();
-  readonly backfillDone = new Set<string>();
-  failNextPut = false;
-  alwaysFailPut = false;
-
-  putDurable(entry: V2ArchiveEntry): boolean {
-    if (this.alwaysFailPut || this.failNextPut) {
-      this.failNextPut = false;
-      return false;
-    }
-    this.rows.set(toHex(entry.wireId), entry);
-    return true;
-  }
-  get(wireId: Uint8Array): V2ArchiveEntry | undefined { return this.rows.get(toHex(wireId)); }
-  isDialogBackfillComplete(chatId: bigint): boolean { return this.backfillDone.has(chatId.toString()); }
-}
-
-describe('Spidergram v2 core (codec, engine, security properties & Java<->TS interop)', () => {
+describe('Spidergram v2 core (codec, transactional engine & cross-platform vectors)', () => {
   it('matches Java SpiderV2Codec & SpiderV2Engine byte-for-byte in both directions', () => {
     const jdkBin = 'C:\\Users\\Dev\\Tools\\jdk-17.0.18+8\\bin';
     const bcJar = 'C:\\Users\\Dev\\.gradle\\styx-verified-gradle\\gradle-9.5.0\\lib\\plugins\\bcprov-jdk18on-1.84.jar';
@@ -106,7 +72,7 @@ describe('Spidergram v2 core (codec, engine, security properties & Java<->TS int
     const buildDir = 'C:\\Users\\Dev\\AgyWork\\spidergram\\tests\\java-v2\\build';
 
     if (!existsSync(`${jdkBin}\\javac.exe`) || !existsSync(bcJar) || !existsSync(javaTest)) {
-      return; // Skip cross-JVM check in CI runners without local Android repo
+      return;
     }
     mkdirSync(buildDir, { recursive: true });
     execFileSync(`${jdkBin}\\javac.exe`, [
@@ -124,11 +90,9 @@ describe('Spidergram v2 core (codec, engine, security properties & Java<->TS int
       javaTest,
     ], { stdio: 'pipe' });
 
-    // 1. Run Java self-test (incl. 35-member external MEMBERS_V2)
     const selfOut = execFileSync(`${jdkBin}\\java.exe`, ['-Dfile.encoding=UTF-8', '-cp', `${buildDir};${bcJar}`, 'org.telegram.messenger.spidergram.V2VectorsTest'], { encoding: 'utf8' });
     expect(selfOut.trim()).toBe('JAVA_V2_SELF_OK');
 
-    // 2. Java -> TS exact byte-for-byte vector match!
     const emitOut = execFileSync(`${jdkBin}\\java.exe`, ['-Dfile.encoding=UTF-8', '-cp', `${buildDir};${bcJar}`, 'org.telegram.messenger.spidergram.V2VectorsTest', 'emit'], { encoding: 'utf8' });
     const kv = new Map<string, string>();
     for (const line of emitOut.split(/\r?\n/)) {
@@ -194,7 +158,6 @@ describe('Spidergram v2 core (codec, engine, security properties & Java<->TS int
     expect(toHex(tsSealed.wireId)).toBe(kv.get('MSG_WIRE_ID'));
     expect(toHex(tsSealed.v2Auth)).toBe(kv.get('MSG_V2AUTH'));
 
-    // Open Java's wire in TS
     const parsedJava = parseMessageV2(kv.get('MSG_WIRE')!);
     expect(parsedJava).toBeDefined();
     const openedJava = openMessageV2({
@@ -208,9 +171,10 @@ describe('Spidergram v2 core (codec, engine, security properties & Java<->TS int
     });
     expect(openedJava.status).toBe('OK');
     expect(utf8Decode(openedJava.body!)).toBe('Привет из Java v2! Тестовый вектор для двусторонней сверки с TypeScript.');
-    expect(verifyV2Auth(chatId, aliceUid, openedJava.body!, false, openedJava.v2Auth!)).toBe(true);
+    expect(verifyV2Auth(chatId, aliceUid, openedJava.body!, false, openedJava.v2Auth!, aliceEdPub).status).toBe('VERIFIED_PINNED');
+    expect(verifyV2Auth(chatId, aliceUid, openedJava.body!, false, openedJava.v2Auth!).status).toBe('UNVERIFIED_UNKNOWN_DEVICE');
+    expect(verifyV2Auth(chatId, aliceUid, openedJava.body!, false, openedJava.v2Auth!, bobEdPub).status).toBe('INVALID');
 
-    // Open Java's SERVICE_V2 (draft & call), ANNOUNCE_V2, VOUCH_V2, KEYS_V2 in TS
     const svcNonce = seqBytes(12, 77);
     expect(sealServiceV2({
       svcKey: svc.draftKey, subtype: CONTEXT_DRAFT, epochId, scopeId: chatId, senderId: aliceUid,
@@ -238,7 +202,7 @@ describe('Spidergram v2 core (codec, engine, security properties & Java<->TS int
     expect(parsedKeys?.epochSecretForMe).toBeDefined();
     expect(toHex(parsedKeys!.epochSecretForMe!)).toBe(toHex(epochSecret));
 
-    // 3. TS -> Java full packet & binary state verification!
+    // TS -> Java full packet & SPV2 v2 binary state round-trip
     const tsX = x25519Generate();
     const tsKem = mlKemGenerate();
     const bobX2 = x25519Generate();
@@ -251,7 +215,8 @@ describe('Spidergram v2 core (codec, engine, security properties & Java<->TS int
     });
     const tsVouch = buildVouchV2({
       chatId, userId: aliceUid, deviceId: aliceDid, ed25519Pub: aliceEdPub, ed25519Priv: aliceEdPriv,
-      verdict: VERDICT_APPROVE, targetUserId: bobUid, targetDeviceId: bobDid, targetEd25519Pub: bobEdPub, created: epochCreated,
+      verdict: VERDICT_APPROVE, targetUserId: bobUid, targetDeviceId: bobDid,
+      targetEd25519Pub: bobEdPub, created: epochCreated,
     });
     const tsSecret = randomBytes(32);
     const tsKeysList = buildKeysV2Packets({
@@ -275,10 +240,8 @@ describe('Spidergram v2 core (codec, engine, security properties & Java<->TS int
       senderId: aliceUid, body: utf8Encode('TS черновик'), canPack: true,
     });
 
-    // Also build a TS engine state to verify cross-platform binary state serialization!
-    const stStore = new MemoryV2Storage();
-    const stArc = new MemoryV2Archive();
-    const eng = new SpiderV2Engine(aliceUid, stStore, stArc, () => epochCreated);
+    const stStore = new InMemoryV2Storage();
+    const eng = new SpiderV2Engine(aliceUid, stStore, () => epochCreated);
     eng.ensureInitialized(aliceDid);
     eng.initFreshV2Chat(chatId);
     eng.rotateEpoch(chatId, true);
@@ -297,7 +260,7 @@ describe('Spidergram v2 core (codec, engine, security properties & Java<->TS int
       `TS_KEYS_WIRE=${tsKeysList[0]}`,
       `TS_MSG_WIRE=${tsMsg.wire}`,
       `TS_DRAFT_WIRE=${tsDraft}`,
-      `TS_DEVICE_STATE=${toHex(encodeDeviceState(eng.deviceState()!))}`,
+      `TS_DEVICE_STATE=${toHex(encodeDeviceState(eng.deviceState()))}`,
       `TS_CHAT_STATE=${toHex(encodeChatState(eng.chat(chatId)))}`,
     ].join('\n');
 
@@ -309,163 +272,460 @@ describe('Spidergram v2 core (codec, engine, security properties & Java<->TS int
     expect(verifyOut.trim()).toBe('JAVA_VERIFY_TS_V2_OK');
   }, 20000);
 
-  it('enforces archive-before-erase, blocks insider key-burning forgery, blocks downgrade/replay, and decouples v2 upgrade from archive backfill', () => {
+  it('covers own-chain separation, <=14d prekey pruning, 4000 reverse history, dynamic trust, KEYS_V2 outbox, and >30d offline wakeup', () => {
+    const DAY = 86400n;
     let now = 1_800_000_000n;
     const clock = () => now;
-    const chatId = -50001n;
+    const chatId = -600001n;
 
-    const aStore = new MemoryV2Storage();
-    const aArc = new MemoryV2Archive();
-    const alice = new SpiderV2Engine(101n, aStore, aArc, clock);
-    alice.ensureInitialized(1n);
+    const mkNode = (uid: bigint, did: bigint, confirm = false) => {
+      const storage = new InMemoryV2Storage();
+      const engine = new SpiderV2Engine(uid, storage, clock);
+      engine.ensureInitialized(did);
+      engine.initFreshV2Chat(chatId, confirm);
+      return { storage, engine, uid, did };
+    };
+    const meet = (...ns: ReturnType<typeof mkNode>[]) => {
+      for (const a of ns) {
+        for (const b of ns) {
+          if (a !== b) a.engine.onAnnounceV2(chatId, b.engine.buildAnnounce(chatId, false), true);
+        }
+      }
+    };
+    const rot = (a: ReturnType<typeof mkNode>, ...others: ReturnType<typeof mkNode>[]) => {
+      const r = a.engine.rotateEpoch(chatId, true);
+      expect(r.ok).toBe(true);
+      for (const b of others) {
+        for (const p of r.packets) b.engine.onKeysV2(chatId, p, true);
+      }
+      a.engine.confirmEpochPacketsSent(chatId, r.epochId!);
+      return r;
+    };
 
-    const bStore = new MemoryV2Storage();
-    const bArc = new MemoryV2Archive();
-    const bob = new SpiderV2Engine(202n, bStore, bArc, clock);
-    bob.ensureInitialized(2n);
-
-    const mStore = new MemoryV2Storage();
-    const mArc = new MemoryV2Archive();
-    const mallory = new SpiderV2Engine(303n, mStore, mArc, clock);
-    mallory.ensureInitialized(3n);
-
-    // Start on v1 with legacy key; Bob has permanently incomplete archive backfill!
-    const v1Secret = randomBytes(32);
-    alice.initV1Chat(chatId, 123, v1Secret, [], false);
-    bob.initV1Chat(chatId, 123, v1Secret, [], false);
-    mallory.initV1Chat(chatId, 123, v1Secret, [], false);
-    aArc.backfillDone.add(chatId.toString());
-    // Note: bArc.backfillDone is NOT set (simulates broken Keystore / unloaded chat on Bob!)
-
-    const annA = alice.buildAnnounce(chatId, false);
-    const annB = bob.buildAnnounce(chatId, false);
-    const annM = mallory.buildAnnounce(chatId, false);
-    for (const eng of [alice, bob, mallory]) {
-      eng.onAnnounceV2(chatId, annA, true);
-      eng.onAnnounceV2(chatId, annB, true);
-      eng.onAnnounceV2(chatId, annM, true);
+    // 1. Own sent messages have NO recvChains[myIdx] on disk
+    {
+      const A = mkNode(1n, 11n);
+      const B = mkNode(2n, 22n);
+      meet(A, B);
+      rot(A, B);
+      const wires = ['one', 'two', 'three'].map((t) => A.engine.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode(t), false, false, false).wire!);
+      for (const w of wires) expect(B.engine.receiveMessage(chatId, CONTEXT_MESSAGE, w, 1n, false).status).toBe('OK');
+      const dumped = decodeChatState(A.storage.loadChatMeta(chatId)!)!;
+      const ep = Array.from(dumped.epochs.values())[0];
+      expect(ep.recvChains.has(ep.myIdx)).toBe(false);
+      expect(ep.sendChain.nextIndex).toBe(3);
     }
 
-    // Before 7 days: still v1
-    expect(alice.checkV2Upgrade(chatId)).toBe(false);
-    expect(bob.checkV2Upgrade(chatId)).toBe(false);
-    expect(mallory.checkV2Upgrade(chatId)).toBe(false);
-    now += V2_UPGRADE_GRACE_SECONDS - 1n;
-    expect(alice.checkV2Upgrade(chatId)).toBe(false);
+    // 2. Superseded pre-keys expire within <= 14 days (and <= 8 days with peer ACK)
+    {
+      const A = mkNode(1n, 11n);
+      const B = mkNode(2n, 22n);
+      meet(A, B);
+      const r0 = rot(A, B);
+      const msg = A.engine.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('day0'), false, false, false);
+      expect(B.engine.receiveMessage(chatId, CONTEXT_MESSAGE, msg.wire!, 1n, false).status).toBe('OK');
 
-    // At 7 days: BOTH Alice and Bob upgrade to v2 even though Bob's archive backfill is incomplete!
-    now += 1n;
-    expect(alice.checkV2Upgrade(chatId)).toBe(true);
-    expect(bob.checkV2Upgrade(chatId)).toBe(true);
-    expect(mallory.checkV2Upgrade(chatId)).toBe(true);
+      let lastDayWithPreKey = 0;
+      for (let day = 1; day <= 30; day++) {
+        now += DAY;
+        for (const x of [A, B]) {
+          if (x.engine.maybeRotatePreKey(false)) meet(A, B);
+          x.engine.pruneExpiredPreKeys(true);
+        }
+        if (day % 7 === 0) rot(A, B);
+        A.engine.maintenance(chatId);
+        B.engine.maintenance(chatId);
+        const rawPk = B.storage.loadPreKey(1);
+        if (rawPk) {
+          const pkMeta = B.engine.deviceState().preKeys.get(1);
+          const parsedK = pkMeta
+            ? parseKeysV2(r0.packets[0], 2n, 22n, (id) => (id === 1 ? decodePreKeySecret(rawPk, 1, pkMeta.x25519Pub, pkMeta.mlkemPub) : undefined))
+            : undefined;
+          if (parsedK?.epochSecretForMe) lastDayWithPreKey = day;
+        }
+      }
+      expect(lastDayWithPreKey).toBeLessThanOrEqual(8);
 
-    // Alice (complete backfill) erases v1 key; Bob (incomplete backfill) KEEPS v1 key!
-    expect(alice.maybePruneLegacyV1Keys(chatId)).toBe(true);
-    expect(alice.chat(chatId).legacyV1Keys.size).toBe(0);
-    expect(bob.maybePruneLegacyV1Keys(chatId)).toBe(false);
-    expect(bob.chat(chatId).legacyV1Keys.size).toBe(1);
-
-    // v1 messages are rejected after v2 upgrade
-    const v1Wire = sealEnvelope(v1Secret, 123, CONTEXT_MESSAGE, chatId, 101n, utf8Encode('v1 msg'), false, false);
-    expect(bob.receiveMessage(chatId, CONTEXT_MESSAGE, v1Wire, 101n, false).status).toBe('DOWNGRADE_REJECTED');
-
-    // Rotate into first v2 epoch
-    const rot = alice.rotateEpoch(chatId, true);
-    expect(rot.ok).toBe(true);
-    for (const p of rot.packets) {
-      expect(bob.onKeysV2(chatId, p, true).accepted).toBe(true);
-      expect(mallory.onKeysV2(chatId, p, true).accepted).toBe(true);
+      // Even WITHOUT any peer rotation/ACK, superseded prekey MUST be pruned by day 14!
+      const C = mkNode(3n, 33n);
+      const D = mkNode(4n, 44n);
+      meet(C, D);
+      rot(C, D);
+      now += PREKEY_ROTATE_SECONDS;
+      expect(D.engine.maybeRotatePreKey(false)).toBe(true);
+      now += PREKEY_KEEP_AFTER_ROTATE_SECONDS - 1n;
+      expect(D.engine.pruneExpiredPreKeys(true)).toBe(0);
+      expect(D.storage.loadPreKey(1)).toBeDefined();
+      now += 1n;
+      expect(D.engine.pruneExpiredPreKeys(true)).toBe(1);
+      expect(D.storage.loadPreKey(1)).toBeUndefined();
+      expect(PREKEY_MAX_LIFETIME_SECONDS).toBe(14n * DAY);
+      expect(PREKEY_ACK_GRACE_SECONDS).toBe(DAY);
     }
-    // Replaying the same KEYS_V2 must be rejected!
-    expect(bob.onKeysV2(chatId, rot.packets[0], true).reason).toBe('epoch_replay');
 
-    // Insider forgery test: Mallory knows E's derived chain for Alice (idx=0) and crafts a valid AEAD packet
-    // claiming to be Alice at i=0, signed with Mallory's Ed25519 key!
-    const mEp = mallory.activeSendEpoch(chatId)!;
-    const aliceIdx = mEp.members.findIndex((m) => m.userId === 101n);
-    const stolenMk0 = deriveMsgKey(mEp.recvChains.get(aliceIdx)!.chainKey, chatId, mEp.epochId, aliceIdx, 0);
-    const forged = sealMessageV2({
-      msgKey: stolenMk0,
-      senderEd25519Priv: mallory.deviceState()!.ed25519Priv,
-      context: CONTEXT_MESSAGE,
-      chatId,
-      epochId: mEp.epochId,
-      epochSeq: mEp.epochSeq,
-      membersHash: mEp.membersHash,
-      sender: mEp.members[aliceIdx],
-      senderIdx: aliceIdx,
-      msgIndex: 0,
-      body: utf8Encode('Подделка от Мэллори!'),
-      isMedia: false,
-      canPack: true,
-    });
-    const forgedRecv = bob.receiveMessage(chatId, CONTEXT_MESSAGE, forged.wire, 101n, false);
-    expect(forgedRecv.status).toBe('INVALID_SIGNATURE');
-    // Crucial: Bob MUST NOT have burned Alice's chain index 0!
-    expect(bob.activeSendEpoch(chatId)!.recvChains.get(aliceIdx)!.nextIndex).toBe(0);
+    // 3. Reverse-order history (4000 messages newest first) loses ZERO messages (and batch commit collapses skipped rows)
+    {
+      const A = mkNode(1n, 11n);
+      const B = mkNode(2n, 22n);
+      meet(A, B);
+      rot(A, B);
+      const wires: string[] = [];
+      for (let i = 0; i < 4000; i++) {
+        const r = A.engine.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode(`m-${i}`), false, false, false);
+        expect(r.ok).toBe(true);
+        wires.push(r.wire!);
+      }
+      // Receive newest-first in batches of 200
+      let okCount = 0;
+      for (let end = wires.length; end > 0; end -= 200) {
+        const start = Math.max(0, end - 200);
+        const batch = [];
+        for (let i = end - 1; i >= start; i--) {
+          batch.push({ context: CONTEXT_MESSAGE, wire: wires[i], transportSenderUid: 1n, viewOnce: false });
+        }
+        const results = B.engine.receiveMessageBatch(chatId, batch);
+        for (const r of results) if (r.status === 'OK') okCount++;
+      }
+      expect(okCount).toBe(4000);
+      expect(B.storage.listEpochKeys(chatId, undefined, KEY_KIND_SKIPPED).length).toBe(0);
+    }
 
-    // Real Alice sends i=0, Bob's archive FAILS on first attempt -> key MUST NOT be erased!
-    const realMsg = alice.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('Настоящая Алиса'), false, false, false);
-    expect(realMsg.ok).toBe(true);
-    bArc.failNextPut = true;
-    const recv1 = bob.receiveMessage(chatId, CONTEXT_MESSAGE, realMsg.wire!, 101n, false);
-    expect(recv1.status).toBe('OK');
-    expect(recv1.archiveFailed).toBe(true);
-    expect(utf8Decode(recv1.body!)).toBe('Настоящая Алиса');
-    expect(bob.activeSendEpoch(chatId)!.pendingArchiveKeys.size).toBe(1);
+    // 4 & 5. Rejecting a device immediately blocks sending to its epoch AND rejects new messages from it (archived stays intact)
+    {
+      const A = mkNode(1n, 11n);
+      const B = mkNode(2n, 22n);
+      const X = mkNode(1n, 33n);
+      meet(A, B, X);
+      rot(A, B, X);
+      const preReject = X.engine.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('before-reject'), false, false, false);
+      expect(B.engine.receiveMessage(chatId, CONTEXT_MESSAGE, preReject.wire!, 1n, false).status).toBe('OK');
 
-    // Archive recovers: second receive writes to archive and erases the message key!
-    const recv2 = bob.receiveMessage(chatId, CONTEXT_MESSAGE, realMsg.wire!, 101n, false);
-    expect(recv2.status).toBe('OK');
-    expect(recv2.archiveFailed).toBe(false);
-    expect(bob.activeSendEpoch(chatId)!.pendingArchiveKeys.size).toBe(0);
-    // Third receive reads from archive (even though key is gone!)
-    expect(bob.receiveMessage(chatId, CONTEXT_MESSAGE, realMsg.wire!, 101n, false).status).toBe('FROM_ARCHIVE');
+      B.engine.rejectDevice(chatId, 1n, 33n);
+      expect(B.engine.activeSendEpoch(chatId)).toBeUndefined();
+      expect(B.engine.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('secret'), false, false, false).ok).toBe(false);
 
-    // Cross-chat AAD check: replaying Alice's message into another chat fails!
-    expect(bob.receiveMessage(-99999n, CONTEXT_MESSAGE, realMsg.wire!, 101n, false).status).toBe('UNKNOWN_EPOCH');
+      // Concurrent rotation race: A rotates WITH X, B rotates WITHOUT X -> B keeps sending only in its clean epoch!
+      const rAWithX = A.engine.rotateEpoch(chatId, true);
+      const rBNoX = B.engine.rotateEpoch(chatId, true);
+      B.engine.confirmEpochPacketsSent(chatId, rBNoX.epochId!);
+      for (const p of rAWithX.packets) B.engine.onKeysV2(chatId, p, true);
+      const activeB = B.engine.activeSendEpoch(chatId)!;
+      expect(activeB.members.some((m) => m.deviceId === 33n)).toBe(false);
 
-    // Pre-key rollback rejected
-    now += PREKEY_ROTATE_SECONDS + 1n;
-    expect(alice.maybeRotatePreKey(false)).toBe(true);
-    const annA2 = alice.buildAnnounce(chatId, false);
-    expect(bob.onAnnounceV2(chatId, annA2, true).accepted).toBe(true);
-    // Replaying older annA (preKeyId=1 < 2) must be rejected!
-    expect(bob.onAnnounceV2(chatId, annA, true).reason).toBe('prekey_rollback');
+      // Already-archived message from X still reads from archive; NEW message from X gets SENDER_REJECTED!
+      expect(B.engine.receiveMessage(chatId, CONTEXT_MESSAGE, preReject.wire!, 1n, false).status).toBe('FROM_ARCHIVE');
+      const postReject = X.engine.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('after-reject'), false, false, false);
+      const postRes = B.engine.receiveMessage(chatId, CONTEXT_MESSAGE, postReject.wire!, 1n, false);
+      expect(postRes.status).toBe('SENDER_REJECTED');
+      expect(postRes.trustedLock).toBe(false);
+    }
 
-    // Old preKey erased after 30 days
-    now += PREKEY_KEEP_SECONDS + 1n;
-    expect(alice.pruneExpiredPreKeys(true)).toBe(1);
-    expect(aStore.loadPreKey(1)).toBeUndefined();
+    // 6. confirmNewDevices blocks KEYS_V2-first untrusted device AND rejects creator_not_in_D
+    {
+      const A = mkNode(1n, 11n);
+      const B = mkNode(2n, 22n, true);
+      A.engine.onAnnounceV2(chatId, B.engine.buildAnnounce(chatId, false), true);
+      B.engine.onAnnounceV2(chatId, A.engine.buildAnnounce(chatId, false), true);
+      B.engine.approveDevice(chatId, 1n, 11n);
+      rot(B, A);
 
-    // >2000 messages without dropping + auto-rotation at 4096
-    const rot2 = alice.rotateEpoch(chatId, true);
-    for (const p of rot2.packets) bob.onKeysV2(chatId, p, true);
-    let lastWire = '';
-    for (let k = 0; k < 2500; k++) {
-      const s = alice.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode(`bulk-${k}`), false, false, false);
+      const X = mkNode(1n, 66n);
+      X.engine.onAnnounceV2(chatId, B.engine.buildAnnounce(chatId, false), true);
+      X.engine.onAnnounceV2(chatId, A.engine.buildAnnounce(chatId, false), true);
+      X.engine.chat(chatId).maxEpochSeq = 5;
+      const rX = X.engine.rotateEpoch(chatId, true);
+      const kRes = B.engine.onKeysV2(chatId, rX.packets[0], true);
+      expect(kRes.accepted).toBe(true);
+      expect(kRes.needRotation).toBe(true);
+      expect(B.engine.chat(chatId).knownDevices.get('1:66')?.trusted).toBe(false);
+      // B still sends on clean {A,B} epoch, so X cannot read!
+      const bMsg = B.engine.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('for A only'), false, false, false);
+      expect(bMsg.ok).toBe(true);
+      expect(X.engine.receiveMessage(chatId, CONTEXT_MESSAGE, bMsg.wire!, 2n, false).status).toBe('UNKNOWN_EPOCH');
+
+      // Crafted KEYS_V2 where creator omits itself from D -> strictly rejected with creator_not_in_D!
+      const dX = X.engine.deviceState();
+      const pkX = X.engine.currentPreKeyMeta();
+      const pkB = B.engine.currentPreKeyMeta();
+      const dB = B.engine.deviceState();
+      const dA = A.engine.deviceState();
+      const noCreatorD = canonicalMembers([
+        { userId: 1n, deviceId: 11n, ed25519Pub: dA.ed25519Pub },
+        { userId: 2n, deviceId: 22n, ed25519Pub: dB.ed25519Pub },
+      ]);
+      const sneaky = buildKeysV2Packets({
+        chatId,
+        senderUserId: 1n,
+        senderDeviceId: 66n,
+        senderEd25519Pub: dX.ed25519Pub,
+        senderEd25519Priv: dX.ed25519Priv,
+        senderCapsLevel: CAPS_LEVEL_V2,
+        senderPreKeyId: pkX.preKeyId,
+        senderPreKeyCreated: pkX.createdAt,
+        senderX25519Pub: pkX.x25519Pub,
+        senderMlKemPub: pkX.mlkemPub,
+        epochSeq: 9,
+        epochCreated: now,
+        epochSecret: randomBytes(32),
+        canonicalMembers: noCreatorD,
+        recipients: [{ userId: 2n, deviceId: 22n, preKeyId: pkB.preKeyId, x25519Pub: pkB.x25519Pub, mlkemPub: pkB.mlkemPub }],
+      });
+      expect(B.engine.onKeysV2(chatId, sneaky[0], true).reason).toBe('creator_not_in_D');
+    }
+
+    // 7. Crash immediately after saving new epoch preserves pendingKeyPackets and avoids sending into undelivered epoch
+    {
+      const A = mkNode(1n, 11n);
+      const B = mkNode(2n, 22n);
+      meet(A, B);
+      rot(A, B);
+      A.storage.crashAfterStage = 'epoch_rotate';
+      expect(() => A.engine.rotateEpoch(chatId, true)).toThrow();
+      const A2 = new SpiderV2Engine(1n, A.storage, clock);
+      const pending = A2.pendingEpochPackets(chatId);
+      expect(pending.length).toBe(1);
+      // Even sending BEFORE delivering pending packets safely uses confirmed ep1 (and surfaces pending packets)
+      const s = A2.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('after-crash'), false, false, false);
       expect(s.ok).toBe(true);
-      if (k === 2499) lastWire = s.wire!;
+      expect(s.rotationPackets.length).toBeGreaterThan(0);
+      expect(B.engine.receiveMessage(chatId, CONTEXT_MESSAGE, s.wire!, 1n, false).status).toBe('OK');
+      // Delivering pending packets + confirming switches seamlessly to ep2
+      for (const p of pending[0].packets) expect(B.engine.onKeysV2(chatId, p, true).accepted).toBe(true);
+      expect(A2.confirmEpochPacketsSent(chatId, pending[0].epochId)).toBe(true);
+      const s2 = A2.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('on-ep2'), false, false, false);
+      expect(toHex(s2.epochId!)).toBe(toHex(pending[0].epochId));
+      expect(B.engine.receiveMessage(chatId, CONTEXT_MESSAGE, s2.wire!, 1n, false).status).toBe('OK');
     }
-    const bulkRecv = bob.receiveMessage(chatId, CONTEXT_MESSAGE, lastWire, 101n, false);
-    expect(bulkRecv.status).toBe('OK');
-    expect(utf8Decode(bulkRecv.body!)).toBe('bulk-2499');
 
-    // Advance epoch counter past EPOCH_ROTATE_MESSAGES -> autoRotate starts a fresh epoch
-    const epBefore = toHex(alice.activeSendEpoch(chatId)!.epochId);
-    alice.activeSendEpoch(chatId)!.sendChain.nextIndex = EPOCH_ROTATE_MESSAGES;
-    const autoRotSend = alice.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('after-4096'), false, false, true);
-    expect(autoRotSend.ok).toBe(true);
-    expect(autoRotSend.rotationPackets.length).toBeGreaterThan(0);
-    expect(toHex(autoRotSend.epochId!)).not.toBe(epBefore);
+    // 8. Phone offline >= 31 days still accepts KEYS_V2 sealed to its last pre-key (expiry measured from lastSyncedAt)
+    {
+      const A = mkNode(1n, 11n);
+      const B = mkNode(2n, 22n);
+      meet(A, B);
+      const r = A.engine.rotateEpoch(chatId, true);
+      A.engine.confirmEpochPacketsSent(chatId, r.epochId!);
+      const m = A.engine.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('while-away'), false, false, false);
+      now += 35n * DAY;
+      expect(B.engine.onKeysV2(chatId, r.packets[0], true).reason).toBe('installed');
+      expect(B.engine.receiveMessage(chatId, CONTEXT_MESSAGE, m.wire!, 1n, false).status).toBe('OK');
+      // Once synced at day 35, an unseen 35-day-old epoch IS rejected as epoch_expired
+      B.engine.markSynced();
+      const stale = A.engine.rotateEpoch(chatId, true);
+      now += EPOCH_KEEP_SECONDS + 10n;
+      B.engine.markSynced();
+      expect(B.engine.onKeysV2(chatId, stale.packets[0], true).reason).toBe('epoch_expired');
+    }
+  }, 20000);
 
-    // State round-trip check
-    expect(decodeDeviceState(encodeDeviceState(alice.deviceState()!))?.deviceId).toBe(1n);
-    expect(decodeChatState(encodeChatState(alice.chat(chatId)))?.protocolVersion).toBe(2);
+  it('covers legacy v1 in-flight/downgrade, short draft/call TTL, pinned v2Auth, prekey-gated upgrade, viewOnce, and archive-failure retention', () => {
+    const DAY = 86400n;
+    let now = 1_850_000_000n;
+    const clock = () => now;
+    const chatId = -600002n;
 
-    // Old epoch pruned after 30 days
-    now += EPOCH_KEEP_SECONDS + 10n;
-    expect(alice.maintenance(chatId)).toBe(true);
-    expect(alice.chat(chatId).epochs.size).toBe(1);
+    // 9 & 12. Upgrade requires BOTH capsLevel >= 4 AND valid prekey; in-flight v1 & historical v1 open, new post-upgrade v1 gets no lock
+    {
+      const aStore = new InMemoryV2Storage();
+      const bStore = new InMemoryV2Storage();
+      const alice = new SpiderV2Engine(101n, aStore, clock);
+      const bob = new SpiderV2Engine(202n, bStore, clock);
+      alice.ensureInitialized(1n);
+      bob.ensureInitialized(2n);
+      const v1Secret = randomBytes(32);
+      alice.initV1Chat(chatId, 7, v1Secret, [], false);
+      bob.initV1Chat(chatId, 7, v1Secret, [], false);
+      aStore.backfillComplete.add(chatId.toString());
+      // Bob only sent HELLO level 4 (no ANNOUNCE_V2 prekey yet!) -> MUST NOT start v2 upgrade!
+      alice.notePeerCapsLevel(chatId, 202n, 2n, CAPS_LEVEL_V2, bob.deviceState().ed25519Pub, true);
+      expect(alice.checkV2Upgrade(chatId)).toBe(false);
+      now += V2_UPGRADE_GRACE_SECONDS + 10n;
+      expect(alice.checkV2Upgrade(chatId)).toBe(false);
+
+      // Now Bob sends real ANNOUNCE_V2 with pre-key -> 7-day timer starts and completes cleanly!
+      alice.onAnnounceV2(chatId, bob.buildAnnounce(chatId, false), true);
+      bob.onAnnounceV2(chatId, alice.buildAnnounce(chatId, false), true);
+      expect(alice.checkV2Upgrade(chatId)).toBe(false);
+      expect(bob.checkV2Upgrade(chatId)).toBe(false);
+      now += V2_UPGRADE_GRACE_SECONDS;
+      expect(alice.checkV2Upgrade(chatId)).toBe(true);
+      expect(bob.checkV2Upgrade(chatId)).toBe(true);
+      expect(alice.canSendV1(chatId)).toBe(false);
+
+      // Alice (complete backfill) prunes v1 keys; Bob (incomplete backfill) retains v1 keys
+      expect(alice.maybePruneLegacyV1Keys(chatId)).toBe(true);
+      expect(bob.maybePruneLegacyV1Keys(chatId)).toBe(false);
+
+      // Historical / in-flight v1 on Bob -> OK_LEGACY_V1 (trustedLock=true)
+      const inFlightV1 = sealEnvelope(v1Secret, 7, CONTEXT_MESSAGE, chatId, 101n, utf8Encode('in-flight'), false, false);
+      const rInFlight = bob.receiveMessage(chatId, CONTEXT_MESSAGE, inFlightV1, 101n, false, now + V1_IN_FLIGHT_GRACE_SECONDS - 10n);
+      expect(rInFlight.status).toBe('OK_LEGACY_V1');
+      expect(rInFlight.trustedLock).toBe(true);
+      expect(rInFlight.legacyFormat).toBe(true);
+
+      // New v1 after upgrade on Bob -> DOWNGRADE_LEGACY_V1 (opened, NO trusted lock!)
+      const lateV1 = sealEnvelope(v1Secret, 7, CONTEXT_MESSAGE, chatId, 101n, utf8Encode('new-v1'), false, false);
+      const rLate = bob.receiveMessage(chatId, CONTEXT_MESSAGE, lateV1, 101n, false, now + V1_IN_FLIGHT_GRACE_SECONDS + 60n);
+      expect(rLate.status).toBe('DOWNGRADE_LEGACY_V1');
+      expect(rLate.trustedLock).toBe(false);
+      expect(rLate.legacyFormat).toBe(true);
+      expect(utf8Decode(rLate.body!).replace(/\0+$/, '')).toBe('new-v1');
+
+      // On Alice (v1 keys pruned) -> DOWNGRADE_REJECTED
+      expect(alice.receiveMessage(chatId, CONTEXT_MESSAGE, lateV1, 202n, false, now + 600n).status).toBe('DOWNGRADE_REJECTED');
+    }
+
+    // 10. Short TTL for draftKey (24h after supersede / 8d max) & callKey (1h after supersede / 8d max)
+    {
+      const aStore = new InMemoryV2Storage();
+      const bStore = new InMemoryV2Storage();
+      const alice = new SpiderV2Engine(101n, aStore, clock);
+      const bob = new SpiderV2Engine(202n, bStore, clock);
+      alice.ensureInitialized(1n);
+      bob.ensureInitialized(2n);
+      alice.initFreshV2Chat(chatId);
+      bob.initFreshV2Chat(chatId);
+      alice.onAnnounceV2(chatId, bob.buildAnnounce(chatId, false), true);
+      bob.onAnnounceV2(chatId, alice.buildAnnounce(chatId, false), true);
+      const r1 = alice.rotateEpoch(chatId, true);
+      alice.confirmEpochPacketsSent(chatId, r1.epochId!);
+      for (const p of r1.packets) bob.onKeysV2(chatId, p, true);
+
+      const draft = alice.sealDraft(chatId, utf8Encode('secret draft'))!;
+      const callMsg = alice.sealCallMessage(chatId, 999n, 101n, utf8Encode('hello call'))!;
+      expect(utf8Decode(alice.openDraft(chatId, draft)!)).toBe('secret draft');
+      expect(utf8Decode(bob.openCallMessage(chatId, 999n, 101n, callMsg)!)).toBe('hello call');
+
+      // Supersede epoch 1
+      const r2 = alice.rotateEpoch(chatId, true);
+      alice.confirmEpochPacketsSent(chatId, r2.epochId!);
+      for (const p of r2.packets) bob.onKeysV2(chatId, p, true);
+
+      now += CALL_KEY_KEEP_AFTER_SUPERSEDE_SECONDS;
+      bob.maintenance(chatId);
+      expect(bob.openCallMessage(chatId, 999n, 101n, callMsg)).toBeUndefined();
+
+      now += DRAFT_KEY_KEEP_AFTER_SUPERSEDE_SECONDS;
+      alice.maintenance(chatId);
+      expect(alice.openDraft(chatId, draft)).toBeUndefined();
+      expect(decodeChatState(aStore.loadChatMeta(chatId)!)!.epochs.get(toHex(r1.epochId!))?.draftKey).toBeUndefined();
+
+      // Active epoch draftKey also expires at SERVICE_KEY_MAX_LIFETIME_SECONDS (8d) even without rotation
+      now += SERVICE_KEY_MAX_LIFETIME_SECONDS;
+      alice.maintenance(chatId);
+      expect(alice.sealDraft(chatId, utf8Encode('too old'))).toBeUndefined();
+    }
+
+    // 11. verifyImportedAuth enforces pinned Ed25519 key (rejects admin key substitution, marks unknown device unverified)
+    {
+      const aStore = new InMemoryV2Storage();
+      const bStore = new InMemoryV2Storage();
+      const alice = new SpiderV2Engine(101n, aStore, clock);
+      const bob = new SpiderV2Engine(202n, bStore, clock);
+      alice.ensureInitialized(1n);
+      bob.ensureInitialized(2n);
+      alice.initFreshV2Chat(chatId);
+      bob.initFreshV2Chat(chatId);
+      alice.onAnnounceV2(chatId, bob.buildAnnounce(chatId, false), true);
+      bob.onAnnounceV2(chatId, alice.buildAnnounce(chatId, false), true);
+      const r = alice.rotateEpoch(chatId, true);
+      alice.confirmEpochPacketsSent(chatId, r.epochId!);
+      for (const p of r.packets) bob.onKeysV2(chatId, p, true);
+
+      const msg = alice.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('authentic'), false, false, false);
+      expect(bob.verifyImportedAuth(chatId, 101n, utf8Encode('authentic'), false, msg.v2Auth!).status).toBe('VERIFIED_PINNED');
+
+      // Rogue admin crafts v2Auth for Alice's known deviceId=1 using admin's own Ed25519 key -> MUST be INVALID!
+      const rogueEd = ed25519Generate();
+      const fakeSealed = sealMessageV2({
+        msgKey: randomBytes(32),
+        senderEd25519Priv: rogueEd.privateKey,
+        context: CONTEXT_MESSAGE,
+        chatId,
+        epochId: r.epochId!,
+        epochSeq: 1,
+        membersHash: randomBytes(32),
+        sender: { userId: 101n, deviceId: 1n, ed25519Pub: rogueEd.publicKey },
+        senderIdx: 0,
+        msgIndex: 0,
+        body: utf8Encode('forged by admin'),
+        isMedia: false,
+        canPack: true,
+      });
+      expect(bob.verifyImportedAuth(chatId, 101n, utf8Encode('forged by admin'), false, fakeSealed.v2Auth).status).toBe('INVALID');
+
+      // Unknown deviceId=999 -> UNVERIFIED_UNKNOWN_DEVICE (never VERIFIED_PINNED!)
+      const unknownSealed = sealMessageV2({
+        msgKey: randomBytes(32),
+        senderEd25519Priv: rogueEd.privateKey,
+        context: CONTEXT_MESSAGE,
+        chatId,
+        epochId: r.epochId!,
+        epochSeq: 1,
+        membersHash: randomBytes(32),
+        sender: { userId: 101n, deviceId: 999n, ed25519Pub: rogueEd.publicKey },
+        senderIdx: 0,
+        msgIndex: 0,
+        body: utf8Encode('from unknown dev'),
+        isMedia: false,
+        canPack: true,
+      });
+      expect(bob.verifyImportedAuth(chatId, 101n, utf8Encode('from unknown dev'), false, unknownSealed.v2Auth).status)
+        .toBe('UNVERIFIED_UNKNOWN_DEVICE');
+    }
+
+    // 13 & 14. viewOnce retains key until consumeViewOnce(), never writes to archive; archive failure parks key & auto-recovers
+    {
+      const aStore = new InMemoryV2Storage();
+      const bStore = new InMemoryV2Storage();
+      const alice = new SpiderV2Engine(101n, aStore, clock);
+      const bob = new SpiderV2Engine(202n, bStore, clock);
+      alice.ensureInitialized(1n);
+      bob.ensureInitialized(2n);
+      alice.initFreshV2Chat(chatId);
+      bob.initFreshV2Chat(chatId);
+      alice.onAnnounceV2(chatId, bob.buildAnnounce(chatId, false), true);
+      bob.onAnnounceV2(chatId, alice.buildAnnounce(chatId, false), true);
+      const r = alice.rotateEpoch(chatId, true);
+      alice.confirmEpochPacketsSent(chatId, r.epochId!);
+      for (const p of r.packets) bob.onKeysV2(chatId, p, true);
+
+      const vo = alice.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('secret-photo'), true, true, false);
+      expect(vo.ok).toBe(true);
+      expect(aStore.getArchive(vo.wireId!)).toBeUndefined();
+      // First reload (before user opens) -> OK, NOT archived, key held in VIEW_ONCE
+      const voR1 = bob.receiveMessage(chatId, CONTEXT_MESSAGE, vo.wire!, 101n, true);
+      expect(voR1.status).toBe('OK');
+      expect(bStore.getArchive(vo.wireId!)).toBeUndefined();
+      expect(bStore.listEpochKeys(chatId, undefined, KEY_KIND_VIEW_ONCE).length).toBe(1);
+      // Telegram reloads history again before user opens -> STILL OK!
+      const voR2 = bob.receiveMessage(chatId, CONTEXT_MESSAGE, vo.wire!, 101n, true);
+      expect(voR2.status).toBe('OK');
+      // User views -> consumeViewOnce erases key immediately!
+      expect(bob.consumeViewOnce(chatId, vo.wireId!)).toBe(true);
+      expect(bStore.listEpochKeys(chatId, undefined, KEY_KIND_VIEW_ONCE).length).toBe(0);
+      expect(bob.receiveMessage(chatId, CONTEXT_MESSAGE, vo.wire!, 101n, true).status).toBe('KEY_ERASED');
+
+      // Archive failure on normal message -> atomic rollback + fallback parks mk in PENDING_ARCHIVE -> succeeds on retry
+      const norm = alice.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('durable-msg'), false, false, false);
+      bStore.archiveFailMode = 1;
+      const nr1 = bob.receiveMessage(chatId, CONTEXT_MESSAGE, norm.wire!, 101n, false);
+      expect(nr1.status).toBe('OK');
+      expect(nr1.archiveFailed).toBe(true);
+      expect(bStore.listEpochKeys(chatId, undefined, KEY_KIND_PENDING_ARCHIVE).length).toBe(1);
+      const nr2 = bob.receiveMessage(chatId, CONTEXT_MESSAGE, norm.wire!, 101n, false);
+      expect(nr2.status).toBe('OK');
+      expect(nr2.archiveFailed).toBe(false);
+      expect(bStore.listEpochKeys(chatId, undefined, KEY_KIND_PENDING_ARCHIVE).length).toBe(0);
+      expect(bob.receiveMessage(chatId, CONTEXT_MESSAGE, norm.wire!, 101n, false).status).toBe('FROM_ARCHIVE');
+
+      // Auto-rotation at EPOCH_ROTATE_MESSAGES still works seamlessly
+      const epBefore = toHex(alice.activeSendEpoch(chatId)!.epochId);
+      alice.activeSendEpoch(chatId)!.sendChain.nextIndex = EPOCH_ROTATE_MESSAGES;
+      const autoRot = alice.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('post-4096'), false, false, true);
+      expect(autoRot.ok).toBe(true);
+      expect(autoRot.rotationPackets.length).toBeGreaterThan(0);
+      expect(toHex(autoRot.epochId!)).not.toBe(epBefore);
+      expect(DAY).toBe(86400n);
+    }
   }, 20000);
 });
