@@ -90,25 +90,26 @@ function decodeRecordsList(raw: Uint8Array): SpiderArchiveRecord[] {
   return out;
 }
 
-export function sealHistoryForOwnDevice(
+function sealHistoryInternal(
+  kind: number,
   sender: DeviceIdentity,
   target: DeviceBundle,
   dialogId: bigint,
   records: readonly SpiderArchiveRecord[],
-  createdAt: bigint = BigInt(Math.floor(Date.now() / 1000)),
+  createdAt: bigint,
 ): Uint8Array {
-  if (sender.bundle.userId !== target.userId) {
-    throw new Error('own-device history transfer only allowed for same userId');
-  }
-  if (sender.bundle.deviceId === target.deviceId) {
+  if (sender.bundle.userId === target.userId && sender.bundle.deviceId === target.deviceId) {
     throw new Error('cannot transfer history to self');
+  }
+  if (kind === HISTORY_KIND_OWN_DEVICE && sender.bundle.userId !== target.userId) {
+    throw new Error('own-device history transfer only allowed for same userId');
   }
 
   const nonce = randomBytes(12);
   const hw = new BeWriter(HEADER_BYTES);
   hw.putBytes(HISTORY_TRANSFER_MAGIC);
   hw.putByte(HISTORY_TRANSFER_VERSION);
-  hw.putByte(HISTORY_KIND_OWN_DEVICE);
+  hw.putByte(kind & 0xff);
   hw.putInt64(dialogId);
   hw.putInt64(sender.bundle.userId);
   hw.putInt64(sender.bundle.deviceId);
@@ -146,6 +147,35 @@ export function sealHistoryForOwnDevice(
   );
   const sig = ed25519Sign(sender.ed25519Private, concatBytes(SIG_LABEL, unsignedBytes));
   return concatBytes(unsignedBytes, sig);
+}
+
+export function sealHistoryForOwnDevice(
+  sender: DeviceIdentity,
+  target: DeviceBundle,
+  dialogId: bigint,
+  records: readonly SpiderArchiveRecord[],
+  createdAt: bigint = BigInt(Math.floor(Date.now() / 1000)),
+): Uint8Array {
+  return sealHistoryInternal(HISTORY_KIND_OWN_DEVICE, sender, target, dialogId, records, createdAt);
+}
+
+/**
+ * Seals up to 30 days of group archive records by a group admin for a newly approved participant
+ * device (Release B, explicit click only, never view-once). Byte-identical to Android SpiderHistoryTransfer.java.
+ */
+export function sealHistoryForAdminGroup(
+  sender: DeviceIdentity,
+  target: DeviceBundle,
+  dialogId: bigint,
+  records: readonly SpiderArchiveRecord[],
+  createdAt: bigint = BigInt(Math.floor(Date.now() / 1000)),
+): Uint8Array {
+  if (dialogId >= 0n) {
+    throw new Error('admin group history transfer only allowed for group chats');
+  }
+  const cutoff = Number(createdAt) - 30 * 86400;
+  const filtered = records.filter((r) => r.dialogId === dialogId && r.date >= cutoff);
+  return sealHistoryInternal(HISTORY_KIND_ADMIN_GROUP, sender, target, dialogId, filtered, createdAt);
 }
 
 export function openHistoryTransfer(

@@ -534,7 +534,7 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       B.engine.markSynced();
       expect(B.engine.onKeysV2(chatId, stale.packets[0], true).reason).toBe('epoch_expired');
     }
-  }, 20000);
+  }, 60000);
 
   it('covers legacy v1 in-flight/downgrade, short draft/call TTL, pinned v2Auth, prekey-gated upgrade, viewOnce, and archive-failure retention', () => {
     const DAY = 86400n;

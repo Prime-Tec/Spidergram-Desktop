@@ -4,9 +4,67 @@
  * operator-configured HTTPS resolver (never called automatically).
  * Compatible with Android SpiderMusic.java, SpiderMusicLink.java, SpiderOwnMusic.java (commit 808ec7f3).
  */
+import { openPlaylistMarker, sealPlaylistMarker } from '../core/archiveCodec';
+import { fromBase64UrlNoPad, toBase64UrlNoPad } from '../core/bytes';
 import type { SecureStoreBackend } from '../core/keys';
 
 const MUSIC_SLOT = 'spider_music_v1';
+export const PLAYLIST_MARKER_V1 = 'sppl1:';
+export const PLAYLIST_MARKER_V2 = 'sppl2:';
+
+/** Encodes a playlist share/sync marker in v2 format (`sppl2:` encrypted under per-account archive key). */
+export function encodePlaylistMarkerV2(archiveKey: Uint8Array, ownerUid: bigint, playlist: SpiderMusicPlaylist): string {
+  const plain = new TextEncoder().encode(JSON.stringify(playlist));
+  const sealed = sealPlaylistMarker(archiveKey, ownerUid, plain);
+  return PLAYLIST_MARKER_V2 + toBase64UrlNoPad(sealed);
+}
+
+/** Decodes a playlist marker supporting BOTH v2 (`sppl2:` encrypted) and legacy v1 (`sppl1:`). */
+export function decodePlaylistMarker(
+  raw: string,
+  archiveKey?: Uint8Array,
+  ownerUid?: bigint,
+): SpiderMusicPlaylist | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith(PLAYLIST_MARKER_V2)) {
+    if (!archiveKey || !ownerUid) return undefined;
+    const bytes = fromBase64UrlNoPad(trimmed.slice(PLAYLIST_MARKER_V2.length));
+    if (!bytes) return undefined;
+    const plain = openPlaylistMarker(archiveKey, ownerUid, bytes);
+    if (!plain) return undefined;
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(plain)) as Partial<SpiderMusicPlaylist>;
+      if (parsed && typeof parsed.name === 'string' && Array.isArray(parsed.tracks)) {
+        return {
+          id: typeof parsed.id === 'string' ? parsed.id : `pl_${Date.now()}`,
+          name: parsed.name,
+          tracks: parsed.tracks,
+        };
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+  if (trimmed.startsWith(PLAYLIST_MARKER_V1)) {
+    const bytes = fromBase64UrlNoPad(trimmed.slice(PLAYLIST_MARKER_V1.length));
+    if (!bytes) return undefined;
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(bytes)) as Partial<SpiderMusicPlaylist>;
+      if (parsed && typeof parsed.name === 'string' && Array.isArray(parsed.tracks)) {
+        return {
+          id: typeof parsed.id === 'string' ? parsed.id : `pl_${Date.now()}`,
+          name: parsed.name,
+          tracks: parsed.tracks,
+        };
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
 
 // ---- SpiderMusicLink (verbatim URL key extraction from Android SpiderMusicLink.java) ----
 

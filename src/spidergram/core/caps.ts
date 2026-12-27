@@ -12,13 +12,14 @@ export const CAPS_PACK = 2;
 export const CAPS_NO_COPY = 3;
 export const CAPS_PARTS = 3;
 export const CAPS_EFFECTS = 3;
+export const CAPS_V2 = 4;
 
 /**
- * Honest capability level announced by this Desktop build in TYPE_HELLO.
- * Level 3 requires: SpiderPack + compressed files + v3 relay items (level 2)
- * AND enforcing SpiderNoCopy + joining SpiderParts + reading effects/boards/rich (level 3).
+ * Honest capability level announced by this Desktop build in TYPE_HELLO and ANNOUNCE_V2.
+ * Level 4 requires full v2 per-message forward secrecy, post-quantum pre-keys, Ed25519 author
+ * authentication, atomic commitBatch storage, and seamless v1 -> v2 upgrade.
  */
-export const DESKTOP_CAPS_LEVEL = 3;
+export const DESKTOP_CAPS_LEVEL = 4;
 
 const PATIENCE_SECONDS = 10n * 24n * 3600n;
 const CAPS_SLOT = 'spider_caps_v1';
@@ -78,6 +79,10 @@ export class SpiderCapsStore {
       this.levels.set(k, level);
       await this.persist();
     }
+  }
+
+  levelOf(userId: bigint, deviceId: bigint): number {
+    return this.levels.get(`${userId}:${deviceId}`) ?? 0;
   }
 
   /** May texts and files of this chat be packed with SpiderPack / compressed files (level 2)? */

@@ -45,6 +45,66 @@ export interface BackfillDialogState {
   updatedAt: number;
 }
 
+export interface StoredV2EpochKeyRow {
+  pk: string;
+  chatId: string;
+  epochHex: string;
+  kind: number;
+  senderIdx: number;
+  msgIndex: number;
+  wireHex?: string;
+  createdAt: number;
+  blob?: Uint8Array;
+}
+
+export interface StoredV2SentCacheRow {
+  cacheKey: string;
+  dialogId: string;
+  wireHex: string;
+  epochHex?: string;
+  createdAt: number;
+  blob: Uint8Array;
+}
+
+export interface StoredV2PendingWireRow {
+  pk: string;
+  dialogId: string;
+  msgId: number;
+  wireHex: string;
+  epochHex: string;
+  senderId: string;
+  date: number;
+  viewOnce: boolean;
+  createdAt: number;
+  blob: Uint8Array;
+}
+
+export interface V2AtomicCommitPlan {
+  stage: string;
+  durability: 'FULL' | 'NORMAL';
+  deviceBlob?: Uint8Array;
+  putChats?: Array<{ chatId: string; blob: Uint8Array }>;
+  deleteChats?: string[];
+  putEpochKeys?: StoredV2EpochKeyRow[];
+  deleteEpochKeyPks?: string[];
+  putArchiveRows?: Array<{ row: StoredArchiveRow; replaceSameDialogMsg: boolean; replacesWireHex?: string }>;
+  putSentCache?: StoredV2SentCacheRow[];
+  deleteSentCacheKeys?: string[];
+  putPendingWires?: StoredV2PendingWireRow[];
+  deletePendingWirePks?: string[];
+  putV2Meta?: Array<{ k: string; v: string }>;
+  deleteV2MetaKeys?: string[];
+}
+
+export interface V2AccountSnapshot {
+  deviceBlob?: Uint8Array;
+  chats: Array<{ chatId: string; blob: Uint8Array }>;
+  epochKeys: StoredV2EpochKeyRow[];
+  sentCache: StoredV2SentCacheRow[];
+  pendingWires: StoredV2PendingWireRow[];
+  v2Meta: Array<{ k: string; v: string }>;
+}
+
 export interface ArchiveBackend {
   putRow(ownerUid: bigint, row: StoredArchiveRow, replaceSameDialogMsg: boolean, replacesWireHex?: string): Promise<void>;
   getRow(ownerUid: bigint, wireHex: string): Promise<StoredArchiveRow | undefined>;
@@ -65,17 +125,34 @@ export interface ArchiveBackend {
   deleteMediaBlobs(ownerUid: bigint, wireHexes: string[]): Promise<void>;
   getMeta(ownerUid: bigint, key: string): Promise<string | undefined>;
   setMeta(ownerUid: bigint, key: string, value: string): Promise<void>;
+  loadV2Snapshot(ownerUid: bigint): Promise<V2AccountSnapshot>;
+  commitV2Atomic(ownerUid: bigint, plan: V2AtomicCommitPlan): Promise<void>;
   wipeAccount(ownerUid: bigint): Promise<void>;
 }
 
 // ---- IndexedDB backend (ACID transactional storage inside WebView2 / Chromium) ----------------
 
 const IDB_PREFIX = 'spidergram-archive-';
-const IDB_VERSION = 2;
+const IDB_VERSION = 3;
 const STORE_RECORDS = 'records';
 const STORE_BACKFILL = 'backfill';
 const STORE_META = 'meta';
 const STORE_FILES = 'files';
+const STORE_V2_DEVICE = 'v2_device';
+const STORE_V2_CHATS = 'v2_chats';
+const STORE_V2_EPOCH_KEYS = 'v2_epoch_keys';
+const STORE_V2_SENT_CACHE = 'v2_sent_cache';
+const STORE_V2_PENDING_WIRE = 'v2_pending_wire';
+const STORE_V2_META = 'v2_meta';
+const V2_ALL_STORES = [
+  STORE_RECORDS,
+  STORE_V2_DEVICE,
+  STORE_V2_CHATS,
+  STORE_V2_EPOCH_KEYS,
+  STORE_V2_SENT_CACHE,
+  STORE_V2_PENDING_WIRE,
+  STORE_V2_META,
+] as const;
 
 export class IndexedDbArchiveBackend implements ArchiveBackend {
   private readonly dbs = new Map<string, Promise<IDBDatabase>>();
@@ -103,6 +180,27 @@ export class IndexedDbArchiveBackend implements ArchiveBackend {
         }
         if (!db.objectStoreNames.contains(STORE_FILES)) {
           db.createObjectStore(STORE_FILES, { keyPath: 'wireHex' });
+        }
+        if (!db.objectStoreNames.contains(STORE_V2_DEVICE)) {
+          db.createObjectStore(STORE_V2_DEVICE, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_V2_CHATS)) {
+          db.createObjectStore(STORE_V2_CHATS, { keyPath: 'chatId' });
+        }
+        if (!db.objectStoreNames.contains(STORE_V2_EPOCH_KEYS)) {
+          const ek = db.createObjectStore(STORE_V2_EPOCH_KEYS, { keyPath: 'pk' });
+          ek.createIndex('by_chat', 'chatId', { unique: false });
+          ek.createIndex('by_chat_epoch', ['chatId', 'epochHex'], { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_V2_SENT_CACHE)) {
+          db.createObjectStore(STORE_V2_SENT_CACHE, { keyPath: 'cacheKey' });
+        }
+        if (!db.objectStoreNames.contains(STORE_V2_PENDING_WIRE)) {
+          const pw = db.createObjectStore(STORE_V2_PENDING_WIRE, { keyPath: 'pk' });
+          pw.createIndex('by_dialog_epoch', ['dialogId', 'epochHex'], { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_V2_META)) {
+          db.createObjectStore(STORE_V2_META, { keyPath: 'k' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -409,6 +507,147 @@ export class IndexedDbArchiveBackend implements ArchiveBackend {
     });
   }
 
+  async loadV2Snapshot(ownerUid: bigint): Promise<V2AccountSnapshot> {
+    const db = await this.openDb(ownerUid);
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(
+        [STORE_V2_DEVICE, STORE_V2_CHATS, STORE_V2_EPOCH_KEYS, STORE_V2_SENT_CACHE, STORE_V2_PENDING_WIRE, STORE_V2_META],
+        'readonly',
+      );
+      let deviceBlob: Uint8Array | undefined;
+      let chats: Array<{ chatId: string; blob: Uint8Array }> = [];
+      let epochKeys: StoredV2EpochKeyRow[] = [];
+      let sentCache: StoredV2SentCacheRow[] = [];
+      let pendingWires: StoredV2PendingWireRow[] = [];
+      let v2Meta: Array<{ k: string; v: string }> = [];
+
+      const rDev = tx.objectStore(STORE_V2_DEVICE).get(1);
+      rDev.onsuccess = () => {
+        const res = rDev.result as { id: number; blob: Uint8Array } | undefined;
+        if (res?.blob) deviceBlob = new Uint8Array(res.blob);
+      };
+      const rChats = tx.objectStore(STORE_V2_CHATS).getAll();
+      rChats.onsuccess = () => {
+        chats = ((rChats.result as Array<{ chatId: string; blob: Uint8Array }>) ?? [])
+          .map((c) => ({ chatId: c.chatId, blob: new Uint8Array(c.blob) }));
+      };
+      const rEk = tx.objectStore(STORE_V2_EPOCH_KEYS).getAll();
+      rEk.onsuccess = () => {
+        epochKeys = ((rEk.result as StoredV2EpochKeyRow[]) ?? [])
+          .map((r) => ({ ...r, blob: r.blob ? new Uint8Array(r.blob) : undefined }));
+      };
+      const rSc = tx.objectStore(STORE_V2_SENT_CACHE).getAll();
+      rSc.onsuccess = () => {
+        sentCache = ((rSc.result as StoredV2SentCacheRow[]) ?? [])
+          .map((r) => ({ ...r, blob: new Uint8Array(r.blob) }));
+      };
+      const rPw = tx.objectStore(STORE_V2_PENDING_WIRE).getAll();
+      rPw.onsuccess = () => {
+        pendingWires = ((rPw.result as StoredV2PendingWireRow[]) ?? [])
+          .map((r) => ({ ...r, blob: new Uint8Array(r.blob) }));
+      };
+      const rMeta = tx.objectStore(STORE_V2_META).getAll();
+      rMeta.onsuccess = () => {
+        v2Meta = (rMeta.result as Array<{ k: string; v: string }>) ?? [];
+      };
+
+      tx.oncomplete = () => resolve({ deviceBlob, chats, epochKeys, sentCache, pendingWires, v2Meta });
+      tx.onerror = () => reject(tx.error ?? new Error('idb loadV2Snapshot failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('idb loadV2Snapshot aborted'));
+    });
+  }
+
+  /**
+   * Executes an entire v2 commitBatch (chain step + CONSUMED + archive records + sent cache + meta)
+   * inside ONE single IndexedDB readwrite transaction with ZERO foreign awaits inside the tx.
+   */
+  async commitV2Atomic(ownerUid: bigint, plan: V2AtomicCommitPlan): Promise<void> {
+    const db = await this.openDb(ownerUid);
+    await new Promise<void>((resolve, reject) => {
+      let tx: IDBTransaction;
+      const storeList = Array.from(V2_ALL_STORES);
+      try {
+        tx = db.transaction(storeList, 'readwrite', {
+          durability: plan.durability === 'FULL' ? 'strict' : 'relaxed',
+        } as IDBTransactionOptions);
+      } catch {
+        tx = db.transaction(storeList, 'readwrite');
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error(`idb commitV2Atomic(${plan.stage}) failed`));
+      tx.onabort = () => reject(tx.error ?? new Error(`idb commitV2Atomic(${plan.stage}) aborted`));
+
+      if (plan.deviceBlob) {
+        tx.objectStore(STORE_V2_DEVICE).put({ id: 1, blob: plan.deviceBlob });
+      }
+      if (plan.putChats) {
+        const s = tx.objectStore(STORE_V2_CHATS);
+        for (const c of plan.putChats) s.put(c);
+      }
+      if (plan.deleteChats) {
+        const s = tx.objectStore(STORE_V2_CHATS);
+        for (const cid of plan.deleteChats) s.delete(cid);
+      }
+      if (plan.deleteEpochKeyPks) {
+        const s = tx.objectStore(STORE_V2_EPOCH_KEYS);
+        for (const pk of plan.deleteEpochKeyPks) s.delete(pk);
+      }
+      if (plan.putEpochKeys) {
+        const s = tx.objectStore(STORE_V2_EPOCH_KEYS);
+        for (const row of plan.putEpochKeys) s.put(row);
+      }
+      if (plan.putArchiveRows) {
+        const recStore = tx.objectStore(STORE_RECORDS);
+        for (const item of plan.putArchiveRows) {
+          if (item.replacesWireHex && item.replacesWireHex !== item.row.wireHex) {
+            recStore.delete(item.replacesWireHex);
+          }
+          if (item.replaceSameDialogMsg && item.row.msgId > 0) {
+            const idx = recStore.index('by_dialog_msg');
+            const range = IDBKeyRange.only([item.row.dialogId, item.row.msgId]);
+            const curReq = idx.openCursor(range);
+            curReq.onsuccess = () => {
+              const cursor = curReq.result;
+              if (cursor) {
+                const val = cursor.value as StoredArchiveRow;
+                if (val.wireHex !== item.row.wireHex) cursor.delete();
+                cursor.continue();
+              } else {
+                recStore.put(item.row);
+              }
+            };
+          } else {
+            recStore.put(item.row);
+          }
+        }
+      }
+      if (plan.putSentCache) {
+        const s = tx.objectStore(STORE_V2_SENT_CACHE);
+        for (const row of plan.putSentCache) s.put(row);
+      }
+      if (plan.deleteSentCacheKeys) {
+        const s = tx.objectStore(STORE_V2_SENT_CACHE);
+        for (const k of plan.deleteSentCacheKeys) s.delete(k);
+      }
+      if (plan.putPendingWires) {
+        const s = tx.objectStore(STORE_V2_PENDING_WIRE);
+        for (const row of plan.putPendingWires) s.put(row);
+      }
+      if (plan.deletePendingWirePks) {
+        const s = tx.objectStore(STORE_V2_PENDING_WIRE);
+        for (const pk of plan.deletePendingWirePks) s.delete(pk);
+      }
+      if (plan.putV2Meta) {
+        const s = tx.objectStore(STORE_V2_META);
+        for (const row of plan.putV2Meta) s.put(row);
+      }
+      if (plan.deleteV2MetaKeys) {
+        const s = tx.objectStore(STORE_V2_META);
+        for (const k of plan.deleteV2MetaKeys) s.delete(k);
+      }
+    });
+  }
+
   async wipeAccount(ownerUid: bigint): Promise<void> {
     const key = ownerUid.toString();
     const pending = this.dbs.get(key);
@@ -439,6 +678,12 @@ export class MemoryWalArchiveBackend implements ArchiveBackend {
   private readonly backfill = new Map<string, Map<string, BackfillDialogState>>();
   private readonly meta = new Map<string, Map<string, string>>();
   private readonly files = new Map<string, Map<string, Uint8Array>>();
+  private readonly v2Device = new Map<string, Uint8Array>();
+  private readonly v2Chats = new Map<string, Map<string, Uint8Array>>();
+  private readonly v2EpochKeys = new Map<string, Map<string, StoredV2EpochKeyRow>>();
+  private readonly v2SentCache = new Map<string, Map<string, StoredV2SentCacheRow>>();
+  private readonly v2PendingWires = new Map<string, Map<string, StoredV2PendingWireRow>>();
+  private readonly v2Meta = new Map<string, Map<string, string>>();
   private crashHook?: CrashPointHook;
 
   setCrashHook(hook?: CrashPointHook): void {
@@ -622,12 +867,110 @@ export class MemoryWalArchiveBackend implements ArchiveBackend {
     m.set(key, value);
   }
 
+  async loadV2Snapshot(ownerUid: bigint): Promise<V2AccountSnapshot> {
+    const k = ownerUid.toString();
+    const dev = this.v2Device.get(k);
+    const chatsMap = this.v2Chats.get(k);
+    const ekMap = this.v2EpochKeys.get(k);
+    const scMap = this.v2SentCache.get(k);
+    const pwMap = this.v2PendingWires.get(k);
+    const mMap = this.v2Meta.get(k);
+    return {
+      deviceBlob: dev ? dev.slice() : undefined,
+      chats: chatsMap ? Array.from(chatsMap.entries(), ([chatId, blob]) => ({ chatId, blob: blob.slice() })) : [],
+      epochKeys: ekMap ? Array.from(ekMap.values(), (r) => ({ ...r, blob: r.blob ? r.blob.slice() : undefined })) : [],
+      sentCache: scMap ? Array.from(scMap.values(), (r) => ({ ...r, blob: r.blob.slice() })) : [],
+      pendingWires: pwMap ? Array.from(pwMap.values(), (r) => ({ ...r, blob: r.blob.slice() })) : [],
+      v2Meta: mMap ? Array.from(mMap.entries(), ([mk, v]) => ({ k: mk, v })) : [],
+    };
+  }
+
+  async commitV2Atomic(ownerUid: bigint, plan: V2AtomicCommitPlan): Promise<void> {
+    const k = ownerUid.toString();
+    const nextRows = new Map(this.mapOf(ownerUid));
+    let nextDevice = this.v2Device.get(k);
+    const nextChats = new Map(this.v2Chats.get(k) ?? []);
+    const nextEk = new Map(this.v2EpochKeys.get(k) ?? []);
+    const nextSc = new Map(this.v2SentCache.get(k) ?? []);
+    const nextPw = new Map(this.v2PendingWires.get(k) ?? []);
+    const nextMeta = new Map(this.v2Meta.get(k) ?? []);
+
+    this.hook(`v2_before:${plan.stage}`);
+
+    if (plan.deviceBlob) {
+      nextDevice = plan.deviceBlob.slice();
+    }
+    if (plan.putChats) {
+      for (const c of plan.putChats) nextChats.set(c.chatId, c.blob.slice());
+    }
+    if (plan.deleteChats) {
+      for (const cid of plan.deleteChats) nextChats.delete(cid);
+    }
+    if (plan.deleteEpochKeyPks) {
+      for (const pk of plan.deleteEpochKeyPks) nextEk.delete(pk);
+    }
+    if (plan.putEpochKeys) {
+      for (const row of plan.putEpochKeys) {
+        nextEk.set(row.pk, { ...row, blob: row.blob ? row.blob.slice() : undefined });
+      }
+    }
+    if (plan.putArchiveRows) {
+      for (const item of plan.putArchiveRows) {
+        if (item.replacesWireHex && item.replacesWireHex !== item.row.wireHex) {
+          nextRows.delete(item.replacesWireHex);
+        }
+        if (item.replaceSameDialogMsg && item.row.msgId > 0) {
+          for (const [rk, rv] of nextRows.entries()) {
+            if (rv.dialogId === item.row.dialogId && rv.msgId === item.row.msgId && rk !== item.row.wireHex) {
+              nextRows.delete(rk);
+            }
+          }
+        }
+        nextRows.set(item.row.wireHex, { ...item.row, blob: item.row.blob.slice() });
+      }
+    }
+    if (plan.putSentCache) {
+      for (const row of plan.putSentCache) nextSc.set(row.cacheKey, { ...row, blob: row.blob.slice() });
+    }
+    if (plan.deleteSentCacheKeys) {
+      for (const ck of plan.deleteSentCacheKeys) nextSc.delete(ck);
+    }
+    if (plan.putPendingWires) {
+      for (const row of plan.putPendingWires) nextPw.set(row.pk, { ...row, blob: row.blob.slice() });
+    }
+    if (plan.deletePendingWirePks) {
+      for (const pk of plan.deletePendingWirePks) nextPw.delete(pk);
+    }
+    if (plan.putV2Meta) {
+      for (const row of plan.putV2Meta) nextMeta.set(row.k, row.v);
+    }
+    if (plan.deleteV2MetaKeys) {
+      for (const mk of plan.deleteV2MetaKeys) nextMeta.delete(mk);
+    }
+
+    this.hook(`v2_before_commit:${plan.stage}`);
+    this.durableRows.set(k, nextRows);
+    if (nextDevice) this.v2Device.set(k, nextDevice);
+    this.v2Chats.set(k, nextChats);
+    this.v2EpochKeys.set(k, nextEk);
+    this.v2SentCache.set(k, nextSc);
+    this.v2PendingWires.set(k, nextPw);
+    this.v2Meta.set(k, nextMeta);
+    this.hook(`v2_after:${plan.stage}`);
+  }
+
   async wipeAccount(ownerUid: bigint): Promise<void> {
     const k = ownerUid.toString();
     this.durableRows.delete(k);
     this.backfill.delete(k);
     this.meta.delete(k);
     this.files.delete(k);
+    this.v2Device.delete(k);
+    this.v2Chats.delete(k);
+    this.v2EpochKeys.delete(k);
+    this.v2SentCache.delete(k);
+    this.v2PendingWires.delete(k);
+    this.v2Meta.delete(k);
   }
 }
 
@@ -689,6 +1032,65 @@ export class SpiderArchiveStore {
       }
     });
     return next;
+  }
+
+  /** Exposes underlying backend for atomic v2 transactions sharing the same per-account IndexedDB. */
+  getBackend(): ArchiveBackend {
+    return this.backend;
+  }
+
+  /** Serialises an external storage operation (e.g. v2 commitBatch) onto this account's FIFO queue. */
+  enqueueAccountOp<T>(ownerUid: bigint, task: () => Promise<T>): Promise<T> {
+    return this.enqueueWrite(ownerUid, task);
+  }
+
+  /** Ensures and returns this account's 32-byte DPAPI archive key. */
+  async ensureArchiveKey(ownerUid: bigint): Promise<Uint8Array> {
+    return this.getOrCreateKey(ownerUid);
+  }
+
+  /** Returns the cached archive key synchronously (undefined until loadAccount/ensureArchiveKey runs). */
+  getArchiveKeySync(ownerUid: bigint): Uint8Array | undefined {
+    return this.keyCache.get(ownerUid.toString());
+  }
+
+  /** Applies archive records already committed atomically by SpiderV2Store into the hot RAM cache. */
+  applyCommittedArchiveRecordsSync(
+    ownerUid: bigint,
+    added: ReadonlyArray<{ record: SpiderArchiveRecord; replacesWireHex?: string }>,
+  ): void {
+    const m = this.memOf(ownerUid);
+    for (const { record, replacesWireHex } of added) {
+      const wireHex = toHex(record.wireId);
+      if (replacesWireHex && replacesWireHex !== wireHex) {
+        m.delete(replacesWireHex);
+      }
+      if (record.msgId > 0) {
+        for (const [k, existing] of m.entries()) {
+          if (existing.dialogId === record.dialogId && existing.msgId === record.msgId && k !== wireHex) {
+            if (existing.editDate > record.editDate) {
+              continue;
+            }
+            m.delete(k);
+          }
+        }
+      }
+      m.set(wireHex, record);
+    }
+    this.writeErrors.delete(ownerUid.toString());
+  }
+
+  /** Checks whether a record for (dialogId, msgId) already exists with a strictly newer editDate. */
+  hasNewerEditSync(ownerUid: bigint, dialogId: bigint, msgId: number, incomingEditDate: number): boolean {
+    if (ownerUid === 0n || dialogId === 0n || msgId <= 0) return false;
+    const m = this.memCache.get(ownerUid.toString());
+    if (!m) return false;
+    for (const existing of m.values()) {
+      if (existing.dialogId === dialogId && existing.msgId === msgId && existing.editDate > incomingEditDate) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Waits for all queued writes of this account to finish; returns true if no key/write error is active. */
@@ -840,6 +1242,9 @@ export class SpiderArchiveStore {
     try {
       const key = await this.getOrCreateKey(ownerUid);
       const wireHex = toHex(record.wireId);
+      if (record.msgId > 0 && this.hasNewerEditSync(ownerUid, record.dialogId, record.msgId, record.editDate)) {
+        return;
+      }
       const normReplace = replacesWireHex && replacesWireHex !== wireHex ? replacesWireHex : undefined;
       const blob = sealArchiveRecord(key, ownerUid, record);
       const row: StoredArchiveRow = {

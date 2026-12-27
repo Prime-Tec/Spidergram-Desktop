@@ -7,7 +7,7 @@
  */
 import { fromBase64, toBase64, toHex } from '../core/bytes';
 import { DESKTOP_CAPS_LEVEL, type SpiderCapsStore } from '../core/caps';
-import { randomBytes } from '../core/crypto';
+import { randomBytes, sha256 } from '../core/crypto';
 import type { SecureStoreBackend, SpiderChatKey, SpiderKeyStore } from '../core/keys';
 import {
   deriveRelayDeviceName, hideRelayItem, isHiddenRelayItem, LIVE_NO_TELEGRAM, LIVE_QUIET,
@@ -17,8 +17,10 @@ import {
   type RelayLive, type RelayReaction, sealRelayItem, sealRelayLive, unhideRelayItem,
   unpackRelayReactions, verifyRelayItem, wireIdHex,
 } from '../core/relayCodec';
-import { wrapBytes } from '../core/codec';
+import { SPIDER_CONTROL, unwrapBytes, wrapBytes } from '../core/codec';
 import { relayHttpGetBytes, relayHttpPost, relayHttpPutBytes } from '../desktop/bridge';
+import { TYPE_ANNOUNCE_V2, TYPE_KEYS_V2, TYPE_MEMBERS_V2, TYPE_VOUCH_V2 } from '../v2/codec';
+import type { V2RelayBox } from '../v2/manager';
 import type { SpiderAutoEngine } from './auto';
 
 export const SPIDER_RELAY_URL = 'https://functions.yandexcloud.net/d4e91natrhc78fg4tu0p';
@@ -43,11 +45,54 @@ export const RELAY_CHUNK_MAX = 2 * 1024 * 1024;
 export const RELAY_MAX_FAILURES = 3;
 
 const RELAY_STATE_SLOT = 'spider_relay_v1';
+const RELAY_V2_OUTBOX_SLOT = 'spider_relay_v2_outbox_v1';
+
+/** Unified mailbox target (either a v2 live epoch relay box or a legacy v1 SpiderChatKey). */
+export interface RelayBoxTarget {
+  readonly ownerUid: bigint;
+  readonly dialogId: bigint;
+  readonly boxHex: string;
+  readonly relayKey: Uint8Array;
+  readonly itemKey: Uint8Array;
+  readonly isV2: boolean;
+  readonly epochHex?: string;
+  readonly legacyKey?: SpiderChatKey;
+}
+
+export interface V2RelayBridge {
+  listV2Dialogs(ownerUid: bigint): bigint[];
+  relayBoxesForDialog(ownerUid: bigint, dialogId: bigint): V2RelayBox[];
+  activeSendRelayBox(ownerUid: bigint, dialogId: bigint): V2RelayBox | undefined;
+  getPinnedEd25519(ownerUid: bigint, dialogId: bigint, userId: bigint, deviceId: bigint): Uint8Array | undefined;
+  getOwnIdentityForRelay(ownerUid: bigint): { userId: bigint; deviceId: bigint; ed25519Priv: Uint8Array } | undefined;
+  onControlV2(
+    ownerUid: bigint,
+    dialogId: bigint,
+    senderId: bigint,
+    wire: string,
+    date: number,
+    sourceRelayKey: Uint8Array,
+  ): Promise<void>;
+  onServerTime(serverSec: number): void;
+  onPollFinished(ownerUid: bigint, cleanComplete: boolean): Promise<void>;
+  onPeerCaps?(ownerUid: bigint, dialogId: bigint, userId: bigint, deviceId: bigint, capsLevel: number): void;
+}
+
+interface StoredV2ControlOutboxItem {
+  id: string;
+  ownerUid: string;
+  dialogId: string;
+  relayKeyB64: string;
+  itemKeyB64: string;
+  wire: string;
+  createdAt: number;
+}
 
 export interface RelayDeliveredMessage {
   ownerUid: bigint;
   dialogId: bigint;
-  key: SpiderChatKey;
+  key?: SpiderChatKey;
+  boxTarget: RelayBoxTarget;
   localId: number; // Negative id (< 0) for relay-only messages
   wire: string;
   wireId: string;
@@ -88,7 +133,7 @@ interface StoredRelayState {
 }
 
 export interface RelayHttpClient {
-  post(url: string, bodyJson: string): Promise<{ status: number; body: string }>;
+  post(url: string, bodyJson: string): Promise<{ status: number; body: string; dateUnix?: number }>;
   putBytes(url: string, data: Uint8Array): Promise<number>;
   getBytes(url: string): Promise<Uint8Array>;
 }
@@ -112,6 +157,8 @@ export class SpiderRelayEngine {
   private readonly helloSent = new Set<string>();
   private readonly wireToLocal = new Map<string, number>();
   private readonly handled = new Set<string>();
+  private v2ControlOutbox: StoredV2ControlOutboxItem[] = [];
+  private v2Bridge?: V2RelayBridge;
   private nextLocalId = -1;
 
   private loaded = false;
@@ -150,6 +197,17 @@ export class SpiderRelayEngine {
     this.url = url;
   }
 
+  setV2Bridge(bridge?: V2RelayBridge): void {
+    this.v2Bridge = bridge;
+  }
+
+  wake(): void {
+    this.sweepNow = true;
+    if (this.running) {
+      this.rescheduleSoon();
+    }
+  }
+
   async load(): Promise<void> {
     if (this.loaded) return;
     const raw = await this.backend.load(RELAY_STATE_SLOT);
@@ -172,7 +230,20 @@ export class SpiderRelayEngine {
         // Ignore corrupted relay cursor state
       }
     }
+    const rawOutbox = await this.backend.load(RELAY_V2_OUTBOX_SLOT);
+    if (rawOutbox) {
+      try {
+        const arr = JSON.parse(rawOutbox) as StoredV2ControlOutboxItem[];
+        if (Array.isArray(arr)) this.v2ControlOutbox = arr;
+      } catch {
+        // Ignore corrupted outbox
+      }
+    }
     this.loaded = true;
+  }
+
+  private async persistV2Outbox(): Promise<void> {
+    await this.backend.save(RELAY_V2_OUTBOX_SLOT, JSON.stringify(this.v2ControlOutbox));
   }
 
   private async persist(): Promise<void> {
@@ -239,7 +310,8 @@ export class SpiderRelayEngine {
 
     const hasOpenEncrypted = this.activeOwnerUid !== 0n
       && this.activeDialogId !== 0n
-      && this.keyStore.keysForChat(this.activeOwnerUid, this.activeDialogId).length > 0;
+      && (this.keyStore.keysForChat(this.activeOwnerUid, this.activeDialogId).length > 0
+        || (this.v2Bridge?.relayBoxesForDialog(this.activeOwnerUid, this.activeDialogId).length ?? 0) > 0);
 
     if (!hasOpenEncrypted) {
       return this.telegramConnected ? RELAY_SWEEP_UP_MS : RELAY_SWEEP_DOWN_MS;
@@ -292,12 +364,53 @@ export class SpiderRelayEngine {
     }
   }
 
-  /** Posts a v3 hidden relay item for the given chat key. */
-  async sendItem(key: SpiderChatKey, item: RelayItem, ttlDays?: number): Promise<number | undefined> {
-    await this.load();
-    const id = this.autoEngine.getIdentity(key.ownerUid);
+  /** Resolves the active sending mailbox (prefers live v2 send epoch box, falls back to newest v1 key). */
+  activeSendTarget(ownerUid: bigint, dialogId: bigint): RelayBoxTarget | undefined {
+    const v2Box = this.v2Bridge?.activeSendRelayBox(ownerUid, dialogId);
+    if (v2Box) {
+      return v2BoxToTarget(ownerUid, dialogId, v2Box);
+    }
+    const v1 = this.keyStore.keysForChat(ownerUid, dialogId)[0];
+    return v1 ? v1KeyToTarget(v1) : undefined;
+  }
+
+  /** Lists ALL mailboxes (v2 live epochs + legacy v1 keys) for one dialog, optionally excluding one epochHex. */
+  allTargetsForDialog(ownerUid: bigint, dialogId: bigint, excludeEpochHex?: string): RelayBoxTarget[] {
+    const out: RelayBoxTarget[] = [];
+    const seen = new Set<string>();
+    const v2Boxes = this.v2Bridge?.relayBoxesForDialog(ownerUid, dialogId) ?? [];
+    for (const b of v2Boxes) {
+      if (excludeEpochHex && b.epochHex === excludeEpochHex) continue;
+      const t = v2BoxToTarget(ownerUid, dialogId, b);
+      if (!seen.has(t.boxHex)) {
+        seen.add(t.boxHex);
+        out.push(t);
+      }
+    }
+    for (const k of this.keyStore.keysForChat(ownerUid, dialogId)) {
+      const t = v1KeyToTarget(k);
+      if (!seen.has(t.boxHex)) {
+        seen.add(t.boxHex);
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
+  private resolveOwnRelaySigner(ownerUid: bigint): { userId: bigint; deviceId: bigint; ed25519Priv: Uint8Array } | undefined {
+    const v2Id = this.v2Bridge?.getOwnIdentityForRelay(ownerUid);
+    if (v2Id) return v2Id;
+    const id = this.autoEngine.getIdentity(ownerUid);
     if (!id) return undefined;
-    const v2 = sealRelayItem(item, key.relayKey, id.ed25519Private);
+    return { userId: id.bundle.userId, deviceId: id.bundle.deviceId, ed25519Priv: id.ed25519Private };
+  }
+
+  /** Posts a v3 hidden relay item for either a v2 RelayBoxTarget or legacy SpiderChatKey. */
+  async sendItem(key: SpiderChatKey | RelayBoxTarget, item: RelayItem, ttlDays?: number): Promise<number | undefined> {
+    await this.load();
+    const signer = this.resolveOwnRelaySigner(key.ownerUid);
+    if (!signer) return undefined;
+    const v2 = sealRelayItem(item, key.relayKey, signer.ed25519Priv);
     const v3 = hideRelayItem(v2, key.relayKey, key.itemKey);
     const payload: Record<string, unknown> = {
       op: 'send',
@@ -306,6 +419,7 @@ export class SpiderRelayEngine {
     };
     if (ttlDays !== undefined) payload.ttl = ttlDays;
     const res = await this.http.post(this.url, JSON.stringify(payload));
+    if (res.dateUnix) this.v2Bridge?.onServerTime(res.dateUnix);
     if (res.status !== 200) {
       throw new Error(`relay send HTTP ${res.status}`);
     }
@@ -314,18 +428,180 @@ export class SpiderRelayEngine {
     return json.seq;
   }
 
-  /** Sends TYPE_HELLO announcing our honest DESKTOP_CAPS_LEVEL once per chat key. */
-  async sendHelloIfNeeded(key: SpiderChatKey): Promise<void> {
+  /**
+   * Durably enqueues a v2 control packet (MEMBERS_V2 / KEYS_V2) to ALL prior known mailboxes
+   * (strictly excluding `excludeEpochHex` so recipients without the new epoch can receive it!),
+   * persisted via DPAPI BEFORE returning `true`.
+   */
+  async postV2ControlDurable(
+    ownerUid: bigint,
+    dialogId: bigint,
+    wire: string,
+    extraRelayKeys: Uint8Array[] | undefined,
+    excludeEpochHex: string,
+  ): Promise<boolean> {
+    await this.load();
+    const targets = this.allTargetsForDialog(ownerUid, dialogId, excludeEpochHex);
+    const extraBoxes: Array<{ relayKey: Uint8Array; itemKey: Uint8Array }> = [];
+    const seenHex = new Set(targets.map((t) => toHex(t.relayKey)));
+    if (extraRelayKeys) {
+      for (const rk of extraRelayKeys) {
+        const rkHex = toHex(rk);
+        if (seenHex.has(rkHex)) continue;
+        // Look up matching itemKey from any known box (v2 or v1)
+        const allAll = this.allTargetsForDialog(ownerUid, dialogId);
+        const match = allAll.find((t) => toHex(t.relayKey) === rkHex);
+        if (match) {
+          seenHex.add(rkHex);
+          extraBoxes.push({ relayKey: match.relayKey, itemKey: match.itemKey });
+        }
+      }
+    }
+
+    const finalTargets: Array<{ relayKey: Uint8Array; itemKey: Uint8Array }> = [
+      ...targets.map((t) => ({ relayKey: t.relayKey, itemKey: t.itemKey })),
+      ...extraBoxes,
+    ];
+    if (finalTargets.length === 0) return false;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const wid = wireIdHex(wire);
+    let added = false;
+    for (const ft of finalTargets) {
+      const boxId = `${ownerUid}:${dialogId}:${toHex(sha256(ft.relayKey)).slice(0, 16)}:${wid}`;
+      if (!this.v2ControlOutbox.some((x) => x.id === boxId)) {
+        this.v2ControlOutbox.push({
+          id: boxId,
+          ownerUid: ownerUid.toString(),
+          dialogId: dialogId.toString(),
+          relayKeyB64: toBase64(ft.relayKey),
+          itemKeyB64: toBase64(ft.itemKey),
+          wire,
+          createdAt: nowSec,
+        });
+        added = true;
+      }
+    }
+    if (added) {
+      await this.persistV2Outbox();
+    }
+    // Kick off best-effort immediate delivery (already durably saved in DPAPI outbox!)
+    void this.flushV2ControlOutbox();
+    return true;
+  }
+
+  /** Best-effort send of ANNOUNCE_V2 / VOUCH_V2 over current mailboxes. */
+  async postV2Control(
+    ownerUid: bigint,
+    dialogId: bigint,
+    wire: string,
+    extraRelayKeys?: Uint8Array[],
+  ): Promise<void> {
+    await this.load();
+    const signer = this.resolveOwnRelaySigner(ownerUid);
+    if (!signer) return;
+    const raw = unwrapBytes(wire);
+    if (!raw) return;
+    const targets = this.allTargetsForDialog(ownerUid, dialogId);
+    const extraMatched: RelayBoxTarget[] = [];
+    if (extraRelayKeys) {
+      for (const rk of extraRelayKeys) {
+        const rkHex = toHex(rk);
+        if (!targets.some((t) => toHex(t.relayKey) === rkHex)) {
+          const all = this.allTargetsForDialog(ownerUid, dialogId);
+          const m = all.find((t) => toHex(t.relayKey) === rkHex);
+          if (m) extraMatched.push(m);
+        }
+      }
+    }
+    for (const t of [...targets, ...extraMatched]) {
+      await this.sendItem(t, {
+        type: RELAY_TYPE_CONTROL,
+        flags: 0,
+        userId: signer.userId,
+        deviceId: signer.deviceId,
+        date: BigInt(Math.floor(Date.now() / 1000)),
+        topicId: 0n,
+        replyTo: 0,
+        envelope: raw,
+      }).catch(() => undefined);
+    }
+  }
+
+  /** Flushes persisted v2 control outbox items over HTTP. */
+  async flushV2ControlOutbox(): Promise<void> {
+    if (this.v2ControlOutbox.length === 0) return;
+    const remaining: StoredV2ControlOutboxItem[] = [];
+    let changed = false;
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const item of this.v2ControlOutbox) {
+      if (nowSec - item.createdAt > 14 * 86400) {
+        changed = true;
+        continue;
+      }
+      const ownerUid = BigInt(item.ownerUid);
+      const dialogId = BigInt(item.dialogId);
+      const signer = this.resolveOwnRelaySigner(ownerUid);
+      const raw = unwrapBytes(item.wire);
+      if (!signer || !raw) {
+        changed = true;
+        continue;
+      }
+      const relayKey = fromBase64(item.relayKeyB64);
+      const itemKey = fromBase64(item.itemKeyB64);
+      const target: RelayBoxTarget = {
+        ownerUid,
+        dialogId,
+        boxHex: toHex(sha256(relayKey)).slice(0, 16),
+        relayKey,
+        itemKey,
+        isV2: true,
+      };
+      try {
+        await this.sendItem(target, {
+          type: RELAY_TYPE_CONTROL,
+          flags: 0,
+          userId: signer.userId,
+          deviceId: signer.deviceId,
+          date: BigInt(nowSec),
+          topicId: 0n,
+          replyTo: 0,
+          envelope: raw,
+        });
+        changed = true;
+      } catch {
+        remaining.push(item);
+      }
+    }
+    if (changed) {
+      this.v2ControlOutbox = remaining;
+      await this.persistV2Outbox();
+    }
+  }
+
+  /** Immediate on-demand poll of ALL mailboxes (v2 + v1) for one dialog (used by UNKNOWN_EPOCH). */
+  async pollDialogForKeys(ownerUid: bigint, dialogId: bigint): Promise<void> {
+    await this.load();
+    const targets = this.allTargetsForDialog(ownerUid, dialogId);
+    if (targets.length === 0) return;
+    for (let i = 0; i < targets.length; i += RELAY_MAX_BOXES) {
+      const batch = targets.slice(i, i + RELAY_MAX_BOXES);
+      await this.pollBatch(batch).catch(() => undefined);
+    }
+  }
+
+  /** Sends TYPE_HELLO announcing our honest DESKTOP_CAPS_LEVEL once per mailbox. */
+  async sendHelloIfNeeded(key: SpiderChatKey | RelayBoxTarget): Promise<void> {
     const hk = `${key.ownerUid}:${key.boxHex}:${DESKTOP_CAPS_LEVEL}`;
     if (this.helloSent.has(hk)) return;
-    const id = this.autoEngine.getIdentity(key.ownerUid);
-    if (!id) return;
+    const signer = this.resolveOwnRelaySigner(key.ownerUid);
+    if (!signer) return;
     try {
       await this.sendItem(key, {
         type: RELAY_TYPE_HELLO,
         flags: 0,
-        userId: id.bundle.userId,
-        deviceId: id.bundle.deviceId,
+        userId: signer.userId,
+        deviceId: signer.deviceId,
         date: BigInt(Math.floor(Date.now() / 1000)),
         topicId: 0n,
         replyTo: 0,
@@ -339,42 +615,43 @@ export class SpiderRelayEngine {
   }
 
   /** Sends a live typing/presence packet (unlogged, 90s TTL). */
-  async sendLive(key: SpiderChatKey, action: number, topicId: bigint, quiet = false): Promise<void> {
-    const id = this.autoEngine.getIdentity(key.ownerUid);
-    if (!id) return;
+  async sendLive(key: SpiderChatKey | RelayBoxTarget, action: number, topicId: bigint, quiet = false): Promise<void> {
+    const signer = this.resolveOwnRelaySigner(key.ownerUid);
+    if (!signer) return;
     let flags = 0;
     if (!this.telegramConnected) flags |= LIVE_NO_TELEGRAM;
     if (quiet) flags |= LIVE_QUIET;
     const raw = sealRelayLive({
-      userId: id.bundle.userId,
-      deviceId: id.bundle.deviceId,
+      userId: signer.userId,
+      deviceId: signer.deviceId,
       flags,
       action,
       topicId,
     }, key.relayKey, key.itemKey);
-    const dev = deriveRelayDeviceName(id.bundle.deviceId, key.relayKey);
-    await this.http.post(this.url, JSON.stringify({
+    const dev = deriveRelayDeviceName(signer.deviceId, key.relayKey);
+    const res = await this.http.post(this.url, JSON.stringify({
       op: 'live',
       k: toBase64(key.relayKey),
       dev,
       d: toBase64(raw),
     }));
+    if (res.dateUnix) this.v2Bridge?.onServerTime(res.dateUnix);
   }
 
   /** Sends encrypted reactions over the backup channel. */
   async sendReactions(
-    key: SpiderChatKey,
+    key: SpiderChatKey | RelayBoxTarget,
     topicId: bigint,
     replyWire: Uint8Array,
     reactions: readonly RelayReaction[],
   ): Promise<void> {
-    const id = this.autoEngine.getIdentity(key.ownerUid);
-    if (!id) return;
+    const signer = this.resolveOwnRelaySigner(key.ownerUid);
+    if (!signer) return;
     await this.sendItem(key, {
       type: RELAY_TYPE_REACTION,
       flags: 0,
-      userId: id.bundle.userId,
-      deviceId: id.bundle.deviceId,
+      userId: signer.userId,
+      deviceId: signer.deviceId,
       date: BigInt(Math.floor(Date.now() / 1000)),
       topicId,
       replyTo: 0,
@@ -385,20 +662,20 @@ export class SpiderRelayEngine {
 
   /** Sends TYPE_READ acknowledgement for relay messages. */
   async sendRead(
-    key: SpiderChatKey,
+    key: SpiderChatKey | RelayBoxTarget,
     topicId: bigint,
     wireIds: readonly Uint8Array[],
     contentRead = false,
   ): Promise<void> {
-    const id = this.autoEngine.getIdentity(key.ownerUid);
-    if (!id || wireIds.length === 0) return;
+    const signer = this.resolveOwnRelaySigner(key.ownerUid);
+    if (!signer || wireIds.length === 0) return;
     const flat = new Uint8Array(wireIds.length * 16);
     wireIds.forEach((w, i) => flat.set(w.subarray(0, 16), i * 16));
     await this.sendItem(key, {
       type: RELAY_TYPE_READ,
       flags: contentRead ? RELAY_FLAG_CONTENT : 0,
-      userId: id.bundle.userId,
-      deviceId: id.bundle.deviceId,
+      userId: signer.userId,
+      deviceId: signer.deviceId,
       date: BigInt(Math.floor(Date.now() / 1000)),
       topicId,
       replyTo: 0,
@@ -443,41 +720,54 @@ export class SpiderRelayEngine {
   }
 
   /** Executes one batched poll tick (up to 24 mailboxes per HTTP call). */
-  async pollTick(): Promise<void> {
+  async pollTick(forceFullSweep = false): Promise<void> {
     if (this.pollInFlight) return;
     const nowMs = Date.now();
-    if (nowMs - this.lastPollMs < RELAY_MIN_GAP_MS) {
+    if (!forceFullSweep && nowMs - this.lastPollMs < RELAY_MIN_GAP_MS) {
       this.schedule(this.computeNextDelayMs(nowMs));
       return;
     }
     await this.load();
     this.pollInFlight = true;
     this.lastPollMs = nowMs;
+    const ownerAtStart = this.activeOwnerUid;
     try {
-      const keysToPoll = this.selectBoxesToPoll(nowMs);
-      if (keysToPoll.length === 0) {
+      await this.flushV2ControlOutbox().catch(() => undefined);
+      const { targets: boxesToPoll, fullSweep } = this.selectBoxesToPoll(nowMs, forceFullSweep);
+      if (boxesToPoll.length === 0) {
+        if (ownerAtStart !== 0n && fullSweep) {
+          await this.v2Bridge?.onPollFinished(ownerAtStart, true);
+        }
         return;
       }
 
-      // Send TYPE_HELLO once per active key
-      for (const k of keysToPoll) {
+      // Send TYPE_HELLO once per active box
+      for (const k of boxesToPoll) {
         if (k.dialogId === this.activeDialogId) {
           void this.sendHelloIfNeeded(k);
         }
       }
 
-      for (let i = 0; i < keysToPoll.length; i += RELAY_MAX_BOXES) {
-        const batch = keysToPoll.slice(i, i + RELAY_MAX_BOXES);
-        await this.pollBatch(batch);
+      let anyMore = false;
+      for (let i = 0; i < boxesToPoll.length; i += RELAY_MAX_BOXES) {
+        const batch = boxesToPoll.slice(i, i + RELAY_MAX_BOXES);
+        const batchMore = await this.pollBatch(batch);
+        if (batchMore) anyMore = true;
       }
       this.failures = 0;
       this.lastAnswerUnix = Math.floor(Date.now() / 1000);
       this.lastError = undefined;
       this.callbacks.onStatusChanged?.(this.getStatus());
+      if (ownerAtStart !== 0n && fullSweep) {
+        await this.v2Bridge?.onPollFinished(ownerAtStart, !anyMore);
+      }
     } catch (err) {
       this.failures++;
       this.lastError = err instanceof Error ? err.message : String(err);
       this.callbacks.onStatusChanged?.(this.getStatus());
+      if (ownerAtStart !== 0n) {
+        await this.v2Bridge?.onPollFinished(ownerAtStart, false);
+      }
     } finally {
       this.pollInFlight = false;
       if (this.running) {
@@ -486,39 +776,58 @@ export class SpiderRelayEngine {
     }
   }
 
-  private selectBoxesToPoll(nowMs: number): SpiderChatKey[] {
-    if (this.activeOwnerUid === 0n) return [];
+  private selectBoxesToPoll(nowMs: number, forceFullSweep = false): { targets: RelayBoxTarget[]; fullSweep: boolean } {
+    if (this.activeOwnerUid === 0n) return { targets: [], fullSweep: false };
     const sweepInterval = this.telegramConnected ? RELAY_SWEEP_UP_MS : RELAY_SWEEP_DOWN_MS;
-    const doSweep = this.sweepNow || (nowMs - this.lastSweepMs >= sweepInterval);
+    const doSweep = forceFullSweep || this.sweepNow || (nowMs - this.lastSweepMs >= sweepInterval);
     this.pollCount++;
-    const includeOld = (this.pollCount % RELAY_OLD_BOX_EVERY) === 0;
+    const includeOld = forceFullSweep || doSweep || (this.pollCount % RELAY_OLD_BOX_EVERY) === 0;
 
-    const chats = doSweep
-      ? this.keyStore.listChats(this.activeOwnerUid)
-      : (this.activeDialogId !== 0n ? [this.activeDialogId] : []);
-
+    let chats: bigint[];
     if (doSweep) {
+      const chatSet = new Set<bigint>(this.keyStore.listChats(this.activeOwnerUid));
+      for (const d of this.v2Bridge?.listV2Dialogs(this.activeOwnerUid) ?? []) {
+        chatSet.add(d);
+      }
+      chats = Array.from(chatSet);
       this.sweepNow = false;
       this.lastSweepMs = nowMs;
+    } else {
+      chats = this.activeDialogId !== 0n ? [this.activeDialogId] : [];
     }
 
-    const out: SpiderChatKey[] = [];
+    const out: RelayBoxTarget[] = [];
+    const seen = new Set<string>();
     for (const did of chats) {
+      const v2Boxes = this.v2Bridge?.relayBoxesForDialog(this.activeOwnerUid, did) ?? [];
+      const v2Limit = includeOld ? v2Boxes.length : Math.min(1, v2Boxes.length);
+      for (let i = 0; i < v2Limit; i++) {
+        const t = v2BoxToTarget(this.activeOwnerUid, did, v2Boxes[i]);
+        if (!seen.has(t.boxHex)) {
+          seen.add(t.boxHex);
+          out.push(t);
+        }
+      }
       const keys = this.keyStore.keysForChat(this.activeOwnerUid, did);
       const limit = includeOld ? Math.min(RELAY_KEYS_PER_CHAT, keys.length) : Math.min(1, keys.length);
       for (let i = 0; i < limit; i++) {
-        out.push(keys[i]);
+        const t = v1KeyToTarget(keys[i]);
+        if (!seen.has(t.boxHex)) {
+          seen.add(t.boxHex);
+          out.push(t);
+        }
       }
     }
-    return out;
+    return { targets: out, fullSweep: doSweep };
   }
 
-  private async pollBatch(batch: readonly SpiderChatKey[]): Promise<void> {
+  private async pollBatch(batch: readonly RelayBoxTarget[]): Promise<boolean> {
     const reqBoxes = batch.map((k) => ({
       k: toBase64(k.relayKey),
       after: this.cursors.get(`${k.ownerUid}:${k.boxHex}`) ?? 0,
     }));
     const res = await this.http.post(this.url, JSON.stringify({ op: 'poll', boxes: reqBoxes }));
+    if (res.dateUnix) this.v2Bridge?.onServerTime(res.dateUnix);
     if (res.status !== 200) {
       throw new Error(`relay poll HTTP ${res.status}`);
     }
@@ -526,16 +835,19 @@ export class SpiderRelayEngine {
       boxes?: Array<{
         last?: number;
         upto?: number;
+        more?: boolean;
         items?: Array<{ s: number; d: string }>;
         live?: Array<[number, string]>;
       }>;
     };
     const respBoxes = body.boxes ?? [];
     let cursorsChanged = false;
+    let anyMore = false;
 
     for (let i = 0; i < batch.length && i < respBoxes.length; i++) {
       const key = batch[i];
       const boxResp = respBoxes[i];
+      if (boxResp.more) anyMore = true;
       const cKey = `${key.ownerUid}:${key.boxHex}`;
       let cursor = this.cursors.get(cKey) ?? 0;
 
@@ -563,10 +875,10 @@ export class SpiderRelayEngine {
       this.cursors.set(cKey, cursor);
 
       if (boxResp.live && boxResp.live.length > 0) {
-        const selfId = this.autoEngine.getIdentity(key.ownerUid);
+        const selfSigner = this.resolveOwnRelaySigner(key.ownerUid);
         for (const [age, b64] of boxResp.live) {
           const live = openRelayLive(fromBase64(b64), key.relayKey, key.itemKey);
-          if (live && (!selfId || live.deviceId !== selfId.bundle.deviceId)) {
+          if (live && (!selfSigner || live.deviceId !== selfSigner.deviceId)) {
             this.callbacks.onRelayLive?.({
               ownerUid: key.ownerUid,
               dialogId: key.dialogId,
@@ -581,9 +893,10 @@ export class SpiderRelayEngine {
     if (cursorsChanged) {
       await this.persist();
     }
+    return anyMore;
   }
 
-  private async handleRawItem(key: SpiderChatKey, seq: number, raw: Uint8Array): Promise<void> {
+  private async handleRawItem(key: RelayBoxTarget, seq: number, raw: Uint8Array): Promise<void> {
     const hKey = `${key.ownerUid}:${key.boxHex}:${seq}`;
     if (this.handled.has(hKey)) return;
     this.handled.add(hKey);
@@ -597,23 +910,37 @@ export class SpiderRelayEngine {
     const item = parseRelayItem(v2);
     if (!item) return;
 
-    // Verify Ed25519 signature against pinned device key
+    // Verify Ed25519 signature against pinned device key (checking both v2 store and v1 autoEngine)
     const senderDk = `${item.userId}:${item.deviceId}`;
-    const pinned = this.autoEngine.getPinnedDevice(senderDk);
-    if (!pinned || !verifyRelayItem(v2, key.relayKey, pinned.ed25519)) {
+    const pinnedEd = this.v2Bridge?.getPinnedEd25519(key.ownerUid, key.dialogId, item.userId, item.deviceId)
+      ?? this.autoEngine.getPinnedDevice(senderDk)?.ed25519;
+    if (!pinnedEd || !verifyRelayItem(v2, key.relayKey, pinnedEd)) {
       return;
     }
 
     if (item.type === RELAY_TYPE_HELLO) {
       if (item.envelope.length >= 1) {
         await this.capsStore.note(item.userId, item.deviceId, item.envelope[0]);
+        this.v2Bridge?.onPeerCaps?.(key.ownerUid, key.dialogId, item.userId, item.deviceId, item.envelope[0]);
       }
       return;
     }
 
     if (item.type === RELAY_TYPE_CONTROL) {
       const wire = wrapBytes(item.envelope);
-      await this.autoEngine.onControlMessage(key.ownerUid, key.dialogId, item.userId, wire, item.date);
+      if (
+        item.envelope.length >= 2
+        && item.envelope[0] === SPIDER_CONTROL
+        && (item.envelope[1] === TYPE_ANNOUNCE_V2
+          || item.envelope[1] === TYPE_KEYS_V2
+          || item.envelope[1] === TYPE_VOUCH_V2
+          || item.envelope[1] === TYPE_MEMBERS_V2)
+        && this.v2Bridge
+      ) {
+        await this.v2Bridge.onControlV2(key.ownerUid, key.dialogId, item.userId, wire, Number(item.date), key.relayKey);
+      } else {
+        await this.autoEngine.onControlMessage(key.ownerUid, key.dialogId, item.userId, wire, item.date);
+      }
       return;
     }
 
@@ -624,7 +951,8 @@ export class SpiderRelayEngine {
       this.callbacks.onRelayMessage?.({
         ownerUid: key.ownerUid,
         dialogId: key.dialogId,
-        key,
+        key: key.legacyKey,
+        boxTarget: key,
         localId,
         wire,
         wireId: wid,
@@ -670,6 +998,30 @@ export class SpiderRelayEngine {
       this.callbacks.onRelayBoard?.(key.ownerUid, key.dialogId, item.userId, Number(item.date), item.envelope);
     }
   }
+}
+
+function v2BoxToTarget(ownerUid: bigint, dialogId: bigint, b: V2RelayBox): RelayBoxTarget {
+  return {
+    ownerUid,
+    dialogId,
+    boxHex: toHex(sha256(b.relayKey)).slice(0, 16),
+    relayKey: b.relayKey,
+    itemKey: b.relayItemKey,
+    isV2: true,
+    epochHex: b.epochHex,
+  };
+}
+
+function v1KeyToTarget(k: SpiderChatKey): RelayBoxTarget {
+  return {
+    ownerUid: k.ownerUid,
+    dialogId: k.dialogId,
+    boxHex: k.boxHex,
+    relayKey: k.relayKey,
+    itemKey: k.itemKey,
+    isV2: false,
+    legacyKey: k,
+  };
 }
 
 function splitWireIds(buf: Uint8Array): string[] {

@@ -23,9 +23,16 @@ import { computeTrust, ownerHasOtherTrusted, type TrustResult, userOfDeviceKey }
 import { unwrapBytes } from '../core/codec';
 import { type SpiderArchiveRecord } from '../core/archiveCodec';
 import {
-  type OpenedHistoryTransfer, openHistoryTransfer, sealHistoryForOwnDevice,
+  HISTORY_KIND_ADMIN_GROUP,
+  HISTORY_KIND_OWN_DEVICE,
+  type OpenedHistoryTransfer,
+  openHistoryTransfer,
+  sealHistoryForAdminGroup,
+  sealHistoryForOwnDevice,
 } from '../core/historyTransfer';
 import { BeReader } from '../core/bytes';
+import { v2FullSafetyCode24, v2SafetyCode16 } from '../v2/codec';
+import type { V2PeerDevice } from '../v2/engine';
 import type { SpiderSecurityPrefsStore } from './securityPrefs';
 
 export const ROTATE_AFTER_SECONDS = 7n * 24n * 3600n;
@@ -72,6 +79,10 @@ interface ChatAutoState {
   rotatedForUnconfirmed: Set<string>;
   peerOutdatedConfirmWarning: boolean;
   historyOffers: Set<string>;
+  /** Temporary plaintext consent while waiting for first key (cleared permanently once v2 epoch arrives). */
+  plainOk: boolean;
+  /** v2 epochSeq observed when plainOk was recorded (-1 = legacy state saved before Release B). */
+  plainOkV2Seq: number;
 }
 
 export interface DeviceInfoView {
@@ -127,6 +138,8 @@ interface SerializedChatAuto {
   rotUnc?: string[];
   peerOldConf?: boolean;
   histOff?: string[];
+  pOk?: boolean;
+  pOkSeq?: number;
 }
 
 interface SerializedAutoStore {
@@ -173,6 +186,7 @@ export class SpiderAutoEngine {
   private readonly chats = new Map<string, ChatAutoState>();
   private readonly optedOut = new Set<string>();
   private readonly cachedAdmins = new Map<string, Set<bigint>>();
+  private v2ChatGuard?: (ownerUid: bigint, dialogId: bigint) => boolean;
   private loaded = false;
 
   constructor(
@@ -189,6 +203,14 @@ export class SpiderAutoEngine {
     this.transport = transport;
     this.nowFn = nowFn;
     this.securityPrefs = securityPrefs;
+  }
+
+  setV2ChatGuard(guard?: (ownerUid: bigint, dialogId: bigint) => boolean): void {
+    this.v2ChatGuard = guard;
+  }
+
+  private isV2Chat(ownerUid: bigint, dialogId: bigint): boolean {
+    return Boolean(this.v2ChatGuard?.(ownerUid, dialogId));
   }
 
   async load(): Promise<void> {
@@ -244,6 +266,8 @@ export class SpiderAutoEngine {
               rotatedForUnconfirmed: new Set(c.rotUnc || []),
               peerOutdatedConfirmWarning: Boolean(c.peerOldConf),
               historyOffers: new Set(c.histOff || []),
+              plainOk: Boolean(c.pOk),
+              plainOkV2Seq: typeof c.pOkSeq === 'number' ? c.pOkSeq : (c.pOk ? -1 : 0),
               heldKeys: (c.hk || []).map((h) => ({
                 senderKey: h.sk,
                 senderUid: BigInt(h.su),
@@ -299,6 +323,8 @@ export class SpiderAutoEngine {
         rotUnc: c.rotatedForUnconfirmed.size > 0 ? Array.from(c.rotatedForUnconfirmed) : undefined,
         peerOldConf: c.peerOutdatedConfirmWarning || undefined,
         histOff: c.historyOffers.size > 0 ? Array.from(c.historyOffers) : undefined,
+        pOk: c.plainOk || undefined,
+        pOkSeq: c.plainOk ? c.plainOkV2Seq : undefined,
         hk: c.heldKeys.map((h) => ({
           sk: h.senderKey,
           su: h.senderUid.toString(),
@@ -354,6 +380,8 @@ export class SpiderAutoEngine {
         rotatedForUnconfirmed: new Set(),
         peerOutdatedConfirmWarning: false,
         historyOffers: new Set(),
+        plainOk: false,
+        plainOkV2Seq: 0,
       };
       this.chats.set(ck, state);
     }
@@ -480,7 +508,7 @@ export class SpiderAutoEngine {
     if (state.enabledAt === 0n) state.enabledAt = now;
     state.members.add(bundleKey(id.bundle));
 
-    if (createNewKey && this.keyStore.keysForChat(ownerUid, dialogId).length === 0) {
+    if (createNewKey && !this.isV2Chat(ownerUid, dialogId) && this.keyStore.keysForChat(ownerUid, dialogId).length === 0) {
       await this.keyStore.generate(ownerUid, dialogId, now);
     }
     await this.announceIfNeeded(ownerUid, dialogId, true);
@@ -725,10 +753,14 @@ export class SpiderAutoEngine {
     if (markReadOnly) {
       await this.keyStore.markReadOnlyForSending(ownerUid, key.keyId);
     }
+    if (state.plainOk) {
+      state.plainOk = false;
+      state.plainOkV2Seq = 0;
+    }
     if (added) {
       this.transport.onNewKeyReceived?.(ownerUid, dialogId, key);
     }
-    if (needCleanRotate) {
+    if (needCleanRotate && !this.isV2Chat(ownerUid, dialogId)) {
       await this.rotateKey(ownerUid, dialogId);
     }
     return true;
@@ -764,6 +796,7 @@ export class SpiderAutoEngine {
     const id = this.identities.get(ownerUid);
     const state = this.chats.get(chatMapKey(ownerUid, dialogId));
     if (!id || !state || !state.enabled) return;
+    if (this.isV2Chat(ownerUid, dialogId)) return;
 
     const now = this.nowFn();
     if (now - announceCreated > ANSWER_WINDOW_SECONDS) {
@@ -839,50 +872,56 @@ export class SpiderAutoEngine {
     }
   }
 
-  /** Approves a pending device (or marks a DM device's safety code verified) and sends KEYS. */
-  async approveDevice(ownerUid: bigint, dialogId: bigint, targetKey: string): Promise<boolean> {
+  /** Approves a pending device (or marks a DM device's safety code verified) and sends KEYS (or delegates v2 to SpiderV2Manager). */
+  async approveDevice(ownerUid: bigint, dialogId: bigint, targetKey: string, opts?: { isV2Chat?: boolean }): Promise<boolean> {
     await this.load();
     const id = await this.ensureIdentity(ownerUid);
     const target = this.devices.get(targetKey);
     const state = this.chats.get(chatMapKey(ownerUid, dialogId));
     if (!target || !state) return false;
 
+    const onV2 = Boolean(opts?.isV2Chat || this.isV2Chat(ownerUid, dialogId));
     const now = this.nowFn();
     const vouchWire = createVouch(id, wireChatId(ownerUid, dialogId), target, VERDICT_APPROVE, now);
     const parsed = parseVouch(unwrapBytes(vouchWire));
     if (parsed) state.vouches.set(vouchId(parsed), parsed);
     state.verified.add(targetKey);
+    state.localTrust.add(targetKey);
     state.localRejected.delete(targetKey);
 
-    await this.transport.sendControlMessage(ownerUid, dialogId, vouchWire);
-    await this.drainHeldKeys(ownerUid, dialogId);
+    if (!onV2) {
+      await this.transport.sendControlMessage(ownerUid, dialogId, vouchWire);
+      await this.drainHeldKeys(ownerUid, dialogId);
 
-    const keys = this.keyStore.keysForChat(ownerUid, dialogId);
-    if (keys.length > 0) {
-      if (dialogId > 0n) {
-        // A2: confirmed new DM device receives a freshly rotated key, never past epochs.
-        if (target.userId === ownerUid) {
-          state.historyOffers.add(targetKey);
-        }
-        if (!state.rotatedForDevice.has(targetKey)) {
-          state.rotatedForDevice.add(targetKey);
-          await this.rotateKey(ownerUid, dialogId);
-        } else {
-          const sendable = keys.find((k) => !this.keyStore.isReadOnlyForSending(ownerUid, k.keyId));
-          if (sendable) {
-            await this.sendKeyToRecipients(id, dialogId, sendable, [target]);
+      const keys = this.keyStore.keysForChat(ownerUid, dialogId);
+      if (keys.length > 0) {
+        if (dialogId > 0n) {
+          // A2: confirmed new DM device receives a freshly rotated key, never past epochs.
+          if (target.userId === ownerUid) {
+            state.historyOffers.add(targetKey);
           }
+          if (!state.rotatedForDevice.has(targetKey)) {
+            state.rotatedForDevice.add(targetKey);
+            await this.rotateKey(ownerUid, dialogId);
+          } else {
+            const sendable = keys.find((k) => !this.keyStore.isReadOnlyForSending(ownerUid, k.keyId));
+            if (sendable) {
+              await this.sendKeyToRecipients(id, dialogId, sendable, [target]);
+            }
+          }
+          state.served.set(targetKey, now);
+        } else {
+          const epochs = keys
+            .filter((k) => !this.keyStore.isReadOnlyForSending(ownerUid, k.keyId))
+            .filter((k, i) => i === 0 || (i < SERVE_MAX_EPOCHS && now - k.created <= SERVE_HISTORY_SECONDS));
+          for (const epoch of epochs) {
+            await this.sendKeyToRecipients(id, dialogId, epoch, [target]);
+          }
+          state.served.set(targetKey, now);
         }
-        state.served.set(targetKey, now);
-      } else {
-        const epochs = keys
-          .filter((k) => !this.keyStore.isReadOnlyForSending(ownerUid, k.keyId))
-          .filter((k, i) => i === 0 || (i < SERVE_MAX_EPOCHS && now - k.created <= SERVE_HISTORY_SECONDS));
-        for (const epoch of epochs) {
-          await this.sendKeyToRecipients(id, dialogId, epoch, [target]);
-        }
-        state.served.set(targetKey, now);
       }
+    } else if (dialogId > 0n && target.userId === ownerUid) {
+      state.historyOffers.add(targetKey);
     }
     await this.persist();
     this.transport.onStateChanged?.(ownerUid, dialogId);
@@ -890,13 +929,14 @@ export class SpiderAutoEngine {
   }
 
   /** Rejects a device (broadcasts VOUCH REJECT) and immediately rotates the chat key for remaining trusted devices. */
-  async rejectDevice(ownerUid: bigint, dialogId: bigint, targetKey: string): Promise<boolean> {
+  async rejectDevice(ownerUid: bigint, dialogId: bigint, targetKey: string, opts?: { isV2Chat?: boolean }): Promise<boolean> {
     await this.load();
     const id = await this.ensureIdentity(ownerUid);
     const target = this.devices.get(targetKey);
     const state = this.chats.get(chatMapKey(ownerUid, dialogId));
     if (!target || !state || targetKey === bundleKey(id.bundle)) return false;
 
+    const onV2 = Boolean(opts?.isV2Chat || this.isV2Chat(ownerUid, dialogId));
     const beforeTrust = this.computeChatTrust(ownerUid, dialogId);
     const wasTrusted = Boolean(beforeTrust?.trusted.has(targetKey));
 
@@ -908,14 +948,31 @@ export class SpiderAutoEngine {
     state.localRejected.add(targetKey);
     state.verified.delete(targetKey);
 
-    await this.transport.sendControlMessage(ownerUid, dialogId, vouchWire);
-
-    if (wasTrusted) {
-      await this.rotateKey(ownerUid, dialogId);
+    if (!onV2) {
+      await this.transport.sendControlMessage(ownerUid, dialogId, vouchWire);
+      if (wasTrusted) {
+        await this.rotateKey(ownerUid, dialogId);
+      } else {
+        await this.persist();
+        this.transport.onStateChanged?.(ownerUid, dialogId);
+      }
     } else {
       await this.persist();
       this.transport.onStateChanged?.(ownerUid, dialogId);
     }
+    return true;
+  }
+
+  /** B5: Disables a silent (>10d) device holding back v1 -> v2 upgrade locally without breaking v1 keys. */
+  async disableSilentDevice(ownerUid: bigint, dialogId: bigint, targetKey: string): Promise<boolean> {
+    await this.load();
+    const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+    if (!state) return false;
+    state.localTrust.delete(targetKey);
+    state.localRejected.add(targetKey);
+    state.verified.delete(targetKey);
+    await this.persist();
+    this.transport.onStateChanged?.(ownerUid, dialogId);
     return true;
   }
 
@@ -981,8 +1038,8 @@ export class SpiderAutoEngine {
         deviceKey: dk,
         userId: b.userId,
         deviceId: b.deviceId,
-        code: bundleCode(b),
-        fullCode: bundleFullCode(b),
+        code: v2SafetyCode16(b.ed25519),
+        fullCode: v2FullSafetyCode24(b.ed25519),
         isSelf,
         state: st,
         approvedBy: trust.approvedBy.get(dk),
@@ -1022,8 +1079,8 @@ export class SpiderAutoEngine {
         deviceKey: dk,
         userId: b.userId,
         deviceId: b.deviceId,
-        code: bundleCode(b),
-        fullCode: bundleFullCode(b),
+        code: v2SafetyCode16(b.ed25519),
+        fullCode: v2FullSafetyCode24(b.ed25519),
         isSelf: false,
         state: DEVICE_STATE_TRUSTED,
         approvedBy: trust.approvedBy.get(dk),
@@ -1071,6 +1128,192 @@ export class SpiderAutoEngine {
   }
 
   /**
+   * Release B: Seals up to 30 days of group archive records by an admin for a newly approved
+   * participant device (explicit click only, never view-once).
+   */
+  async sealAdminGroupHistory30d(
+    ownerUid: bigint,
+    dialogId: bigint,
+    targetKey: string,
+    records: readonly SpiderArchiveRecord[],
+    targetBundleOverride?: DeviceBundle,
+  ): Promise<Uint8Array> {
+    await this.load();
+    const id = await this.ensureIdentity(ownerUid);
+    const target = targetBundleOverride ?? this.devices.get(targetKey);
+    if (!target || dialogId >= 0n) {
+      throw new Error('admin group history transfer requires a valid group target device');
+    }
+    const trust = this.computeChatTrust(ownerUid, dialogId);
+    if (trust?.rejected.has(targetKey)) {
+      throw new Error('target device is rejected');
+    }
+    return sealHistoryForAdminGroup(id, target, dialogId, records, this.nowFn());
+  }
+
+  /**
+   * Opens either an own-device (A2) or admin-group (Release B 30-day) SPHT packet, trying v2
+   * pre-keys via optional `v2OpenFn` first and falling back to legacy static v1 identity.
+   */
+  openAnyHistoryTransfer(
+    ownerUid: bigint,
+    packet: Uint8Array,
+    v2OpenFn?: (senderBundle: DeviceBundle, legacyIdentity: DeviceIdentity) => OpenedHistoryTransfer | undefined,
+  ): OpenedHistoryTransfer | undefined {
+    if (ownerUid === 0n || packet.length < 66) return undefined;
+    const id = this.identities.get(ownerUid);
+    if (!id) return undefined;
+    const rd = new BeReader(packet);
+    const m0 = rd.getByte(); const m1 = rd.getByte(); const m2 = rd.getByte(); const m3 = rd.getByte();
+    if (m0 !== 0x53 || m1 !== 0x50 || m2 !== 0x48 || m3 !== 0x54) return undefined;
+    rd.getByte(); // version
+    const kind = rd.getByte();
+    const dialogId = rd.getInt64();
+    const senderUid = rd.getInt64();
+    const senderDeviceId = rd.getInt64();
+    if (kind === HISTORY_KIND_OWN_DEVICE && senderUid !== ownerUid) return undefined;
+    if (kind !== HISTORY_KIND_OWN_DEVICE && kind !== HISTORY_KIND_ADMIN_GROUP) return undefined;
+    const senderKey = deviceKey(senderUid, senderDeviceId);
+    const senderBundle = this.devices.get(senderKey);
+    if (!senderBundle) return undefined;
+    if (dialogId !== 0n) {
+      const trust = this.computeChatTrust(ownerUid, dialogId);
+      if (trust?.rejected.has(senderKey)) return undefined;
+    }
+    const opened = v2OpenFn
+      ? v2OpenFn(senderBundle, id)
+      : openHistoryTransfer(packet, id, senderBundle);
+    if (!opened) return undefined;
+    if (opened.kind === HISTORY_KIND_OWN_DEVICE && opened.senderUid !== ownerUid) return undefined;
+    return opened;
+  }
+
+  /** Step 0 fix #2: Temporary plaintext consent while waiting for a key. */
+  async agreePlain(ownerUid: bigint, dialogId: bigint, v2EpochSeq = 0): Promise<void> {
+    if (ownerUid === 0n || dialogId === 0n) return;
+    await this.load();
+    const st = this.getOrCreateChat(ownerUid, dialogId);
+    st.plainOk = true;
+    st.plainOkV2Seq = v2EpochSeq;
+    await this.persist();
+  }
+
+  /** Step 0 fix #2: Permanently clears temporary plaintext consent once a v2/v1 sendable key arrives. */
+  async clearPlainOk(ownerUid: bigint, dialogId: bigint): Promise<void> {
+    if (ownerUid === 0n || dialogId === 0n) return;
+    const st = this.chats.get(chatMapKey(ownerUid, dialogId));
+    if (!st || (!st.plainOk && st.plainOkV2Seq === 0)) return;
+    st.plainOk = false;
+    st.plainOkV2Seq = 0;
+    await this.persist();
+  }
+
+  /** Step 0 fix #2: Checks whether temporary plaintext consent is still valid (never valid once v2 epoch existed). */
+  hasAgreedPlain(
+    ownerUid: bigint,
+    dialogId: bigint,
+    isInvalidatedByV2?: (plainOkV2Seq: number) => boolean,
+  ): boolean {
+    if (ownerUid === 0n || dialogId === 0n) return false;
+    const st = this.chats.get(chatMapKey(ownerUid, dialogId));
+    if (!st || !st.plainOk) return false;
+    if (isInvalidatedByV2 && isInvalidatedByV2(st.plainOkV2Seq)) {
+      st.plainOk = false;
+      st.plainOkV2Seq = 0;
+      void this.persist();
+      return false;
+    }
+    return true;
+  }
+
+  /** Exports known v1 peers for seamless one-time migration into SpiderV2Engine. */
+  exportV1PeersForMigration(ownerUid: bigint, dialogId: bigint): V2PeerDevice[] {
+    const id = this.identities.get(ownerUid);
+    const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+    if (!id || !state) return [];
+    const trust = this.computeChatTrust(ownerUid, dialogId);
+    const selfKey = bundleKey(id.bundle);
+    const out: V2PeerDevice[] = [];
+    for (const dk of state.members) {
+      if (dk === selfKey) continue;
+      const b = this.devices.get(dk);
+      if (!b) continue;
+      const trusted = Boolean(trust?.trusted.has(dk));
+      const rejected = Boolean(trust?.rejected.has(dk));
+      const caps = this.capsStore.levelOf(b.userId, b.deviceId);
+      out.push({
+        userId: b.userId,
+        deviceId: b.deviceId,
+        ed25519Pub: b.ed25519.slice(),
+        trusted,
+        rejected,
+        rejectedAt: rejected ? this.nowFn() : 0n,
+        verified: state.verified.has(dk) || Boolean(trust?.approvedBy.has(dk)),
+        capsLevel: caps,
+        highestPreKeyId: 0,
+        preKeyCreated: 0n,
+        ackedMyPreKeyId: 0,
+        firstSeenAt: state.firstSeen.get(dk) ?? this.nowFn(),
+      });
+    }
+    return out;
+  }
+
+  /** Records a v2 peer device discovered via ANNOUNCE_V2 so UI device lists and history transfer know about it. */
+  async noteV2PeerDevice(
+    ownerUid: bigint,
+    dialogId: bigint,
+    userId: bigint,
+    deviceId: bigint,
+    ed25519Pub: Uint8Array,
+    x25519Pub: Uint8Array,
+    mlkemPub: Uint8Array,
+    capsLevel: number,
+  ): Promise<void> {
+    await this.load();
+    const bundle: DeviceBundle = {
+      userId,
+      deviceId,
+      ed25519: ed25519Pub.slice(),
+      x25519: x25519Pub.slice(),
+      mlkem: mlkemPub.slice(),
+    };
+    const dk = bundleKey(bundle);
+    const existing = this.devices.get(dk);
+    if (existing && !constantTimeEquals(existing.ed25519, ed25519Pub)) {
+      return; // Ed25519 pin mismatch!
+    }
+    this.devices.set(dk, bundle);
+    const st = this.getOrCreateChat(ownerUid, dialogId);
+    st.members.add(dk);
+    this.recordFirstSeen(st, dk, this.nowFn());
+    if (!st.enabled && !this.optedOut.has(chatMapKey(ownerUid, dialogId))) {
+      st.enabled = true;
+      if (st.enabledAt === 0n) st.enabledAt = this.nowFn();
+    }
+    await this.capsStore.note(userId, deviceId, capsLevel);
+    await this.persist();
+  }
+
+  /** Erases static legacy v1 X25519/ML-KEM private keys after all chats upgraded to v2 + 14d grace (keeps Ed25519!). */
+  async eraseLegacyV1StaticKemPair(ownerUid: bigint): Promise<void> {
+    const id = this.identities.get(ownerUid);
+    if (!id) return;
+    let changed = false;
+    if (id.x25519Private.some((b) => b !== 0)) {
+      id.x25519Private.fill(0);
+      changed = true;
+    }
+    if (id.mlkemPrivate.some((b) => b !== 0)) {
+      id.mlkemPrivate.fill(0);
+      changed = true;
+    }
+    if (changed) {
+      await this.persist();
+    }
+  }
+
+  /**
    * Verifies and opens an incoming SPHT own-device history transfer packet.
    * Enforces senderUid === ownerUid and Ed25519 signature by a known non-rejected own device.
    */
@@ -1110,12 +1353,21 @@ export class SpiderAutoEngine {
     return out;
   }
 
-  /** True if encryption is enabled/announced in this chat, not opted out, and no key is stored yet. */
-  waitsForKey(ownerUid: bigint, dialogId: bigint): boolean {
+  /** True if encryption is enabled/announced in this chat, not opted out, and no sendable key is present yet. */
+  waitsForKey(
+    ownerUid: bigint,
+    dialogId: bigint,
+    hasSendableKeyOverride?: boolean,
+    isPlainInvalidatedByV2?: (plainOkV2Seq: number) => boolean,
+  ): boolean {
     if (ownerUid === 0n || dialogId === 0n) return false;
     const k = chatMapKey(ownerUid, dialogId);
     if (this.optedOut.has(k)) return false;
-    if (this.keyStore.keysForChat(ownerUid, dialogId).length > 0) return false;
+    const hasKey = hasSendableKeyOverride !== undefined
+      ? hasSendableKeyOverride
+      : this.keyStore.keysForChat(ownerUid, dialogId).length > 0;
+    if (hasKey) return false;
+    if (this.hasAgreedPlain(ownerUid, dialogId, isPlainInvalidatedByV2)) return false;
     const st = this.chats.get(k);
     if (!st) return false;
     return st.enabled || st.announcedAt > 0n || st.heldKeys.length > 0 || st.members.size > 0;

@@ -62,12 +62,47 @@ export function createDpapiSecureStore(): SecureStoreBackend {
       }
       memoryFallback.delete(slot);
     },
+    async listPrefix(prefix: string): Promise<string[]> {
+      if (isTauriRuntime()) {
+        return tauriInvoke<string[]>('spider_store_list_prefix', { prefix });
+      }
+      const out: string[] = [];
+      for (const k of memoryFallback.keys()) {
+        if (k.startsWith(prefix)) out.push(k);
+      }
+      return out;
+    },
   };
+}
+
+export async function acquireAccountProcessLock(ownerUid: bigint, instanceId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  try {
+    return await tauriInvoke<boolean>('spider_account_lock_acquire', {
+      ownerUid: ownerUid.toString(),
+      instanceId,
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function releaseAccountProcessLock(ownerUid: bigint, instanceId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await tauriInvoke<void>('spider_account_lock_release', {
+      ownerUid: ownerUid.toString(),
+      instanceId,
+    });
+  } catch {
+    // Best-effort release
+  }
 }
 
 export interface RelayHttpResult {
   status: number;
   body: string;
+  dateUnix?: number;
 }
 
 export async function relayHttpPost(url: string, bodyJson: string): Promise<RelayHttpResult> {
@@ -79,7 +114,10 @@ export async function relayHttpPost(url: string, bodyJson: string): Promise<Rela
     headers: { 'Content-Type': 'application/json' },
     body: bodyJson,
   });
-  return { status: resp.status, body: await resp.text() };
+  const dateHeader = resp.headers.get('date');
+  const parsedMs = dateHeader ? Date.parse(dateHeader) : NaN;
+  const dateUnix = Number.isFinite(parsedMs) ? Math.floor(parsedMs / 1000) : undefined;
+  return { status: resp.status, body: await resp.text(), dateUnix };
 }
 
 export async function relayHttpPutBytes(url: string, data: Uint8Array): Promise<number> {

@@ -29,6 +29,7 @@ export interface SecureStoreBackend {
   load(slot: string): Promise<string | undefined>;
   save(slot: string, value: string): Promise<void>;
   remove(slot: string): Promise<void>;
+  listPrefix?(prefix: string): Promise<string[]>;
 }
 
 export function createMemorySecureStore(): SecureStoreBackend {
@@ -42,6 +43,13 @@ export function createMemorySecureStore(): SecureStoreBackend {
     },
     async remove(slot) {
       map.delete(slot);
+    },
+    async listPrefix(prefix) {
+      const out: string[] = [];
+      for (const k of map.keys()) {
+        if (k.startsWith(prefix)) out.push(k);
+      }
+      return out;
     },
   };
 }
@@ -400,6 +408,47 @@ export class SpiderKeyStore {
       rec.chats.delete(dialogId);
     }
     rec.plainTopics.delete(dialogId);
+    await this.persist();
+  }
+
+  /** Removes legacy v1 keys of a chat once it has upgraded to v2 and archive backfill is complete, keeping send/topic prefs. */
+  async pruneAllForV2Chat(ownerUid: bigint, dialogId: bigint): Promise<boolean> {
+    const rec = this.accounts.get(ownerUid);
+    if (!rec) return false;
+    const chat = rec.chats.get(dialogId);
+    if (!chat || chat.keys.length === 0) return false;
+    for (const k of chat.keys) {
+      rec.byId.delete(k.keyId);
+      rec.readOnly.delete(k.keyId);
+      rec.pruned.add(k.keyId);
+    }
+    chat.keys = [];
+    await this.persist();
+    return true;
+  }
+
+  /** True if the user explicitly turned off sending in this chat via the lock button. */
+  isSendExplicitlyDisabled(ownerUid: bigint, dialogId: bigint): boolean {
+    const chat = this.accounts.get(ownerUid)?.chats.get(dialogId);
+    return Boolean(chat && !chat.send);
+  }
+
+  /** True if sending is enabled (or not explicitly disabled) for this chat. */
+  isSendEnabled(ownerUid: bigint, dialogId: bigint): boolean {
+    const chat = this.accounts.get(ownerUid)?.chats.get(dialogId);
+    return chat ? chat.send : true;
+  }
+
+  /** Records the user's send toggle even when all legacy v1 keys were pruned (v2 chats). */
+  async setSendEnabledForV2(ownerUid: bigint, dialogId: bigint, send: boolean): Promise<void> {
+    if (ownerUid === 0n || dialogId === 0n) return;
+    const rec = this.getOrCreateAccount(ownerUid);
+    const chat = rec.chats.get(dialogId);
+    if (chat) {
+      chat.send = send;
+    } else {
+      rec.chats.set(dialogId, { send, keys: [] });
+    }
     await this.persist();
   }
 

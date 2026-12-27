@@ -320,7 +320,7 @@ export function callApi<T extends keyof Methods>(fnName: T, ...args: MethodArgs<
       return pre.response;
     }
     const res = await callApiDirect(fnName, ...pre.args);
-    spidergramRuntime.afterCallApi(fnName, pre.args, res);
+    await spidergramRuntime.afterCallApi(fnName, pre.args, res);
     pre.afterSend?.(res);
     return res;
   })();

@@ -2468,6 +2468,13 @@ export class SpiderV2Engine {
     return this.selectSendEpoch(this.chat(chatId), this.clock(), true);
   }
 
+  /** True if this v2 chat currently has a clean epoch that is sendable now or awaiting key confirmation. */
+  hasSendableOrPendingCleanEpoch(chatId: bigint): boolean {
+    const st = this.chat(chatId);
+    if (st.protocolVersion < 2) return false;
+    return this.selectSendEpoch(st, this.clock(), false) !== undefined;
+  }
+
   // ---- Internal helpers -----------------------------------------------------------------------
 
   private selectSendEpoch(st: V2ChatState, now: bigint, requireConfirmedKeys: boolean): V2EpochState | undefined {

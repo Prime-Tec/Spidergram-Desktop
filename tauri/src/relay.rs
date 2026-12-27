@@ -29,9 +29,48 @@ static PROXY_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 });
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RelayHttpResult {
   pub status: u16,
   pub body: String,
+  pub date_unix: Option<i64>,
+}
+
+/// Parses RFC 7231 IMF-fixdate ("Sun, 27 Dec 2026 18:10:00 GMT") into Unix seconds.
+fn parse_http_date_unix(raw: &str) -> Option<i64> {
+  let s = raw.trim();
+  let rest = s.split_once(',')?.1.trim();
+  let parts: Vec<&str> = rest.split_whitespace().collect();
+  if parts.len() < 5 {
+    return None;
+  }
+  let day: i64 = parts[0].parse().ok()?;
+  let month: i64 = match parts[1] {
+    "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
+    "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8,
+    "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+    _ => return None,
+  };
+  let year: i64 = parts[2].parse().ok()?;
+  let hms: Vec<&str> = parts[3].split(':').collect();
+  if hms.len() != 3 {
+    return None;
+  }
+  let hour: i64 = hms[0].parse().ok()?;
+  let min: i64 = hms[1].parse().ok()?;
+  let sec: i64 = hms[2].parse().ok()?;
+  if !(1..=31).contains(&day) || year < 1970 || hour > 23 || min > 59 || sec > 60 {
+    return None;
+  }
+  // Howard Hinnant civil-from-days inverse (UTC days since 1970-01-01)
+  let y = year - if month <= 2 { 1 } else { 0 };
+  let era = if y >= 0 { y } else { y - 399 } / 400;
+  let yoe = y - era * 400;
+  let m_adj = if month > 2 { month - 3 } else { month + 9 };
+  let doy = (153 * m_adj + 2) / 5 + day - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  let days = era * 146097 + doe - 719468;
+  Some(days * 86400 + hour * 3600 + min * 60 + sec.min(59))
 }
 
 fn validate_relay_url(raw: &str) -> Result<Url, String> {
@@ -69,8 +108,13 @@ pub async fn spider_relay_post(url: String, body_json: String) -> Result<RelayHt
   })
   .await?;
   let status = resp.status().as_u16();
+  let date_unix = resp
+    .headers()
+    .get("date")
+    .and_then(|v| v.to_str().ok())
+    .and_then(parse_http_date_unix);
   let body = resp.text().await.map_err(|e| format!("read body: {e}"))?;
-  Ok(RelayHttpResult { status, body })
+  Ok(RelayHttpResult { status, body, date_unix })
 }
 
 /// Uploads one attachment chunk (<= 2 MiB) via POST ?op=put&o=<32hex>&n=<chunk>.

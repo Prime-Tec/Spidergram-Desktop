@@ -1,0 +1,977 @@
+/**
+ * SpiderV2Store for Desktop: unified transactional persistence over the per-account IndexedDB
+ * (`spidergram-archive-<ownerUid>` v3) + per-prekey Windows DPAPI slots (`v2_pk_<uid>_<id>`).
+ *
+ * Key guarantees:
+ * 1. All engine mutations (`SaveChatMeta` + `PutEpochKey`/`DeleteEpochKey` + `PutArchive` into
+ *    `records` + `v2_sent_cache`) execute in ONE single IndexedDB `readwrite` transaction with
+ *    ZERO foreign `await` inside the transaction (`durability: 'strict'` for `FULL`).
+ * 2. All blobs are encrypted synchronously via `@noble/ciphers` AES-256-GCM BEFORE the IDB
+ *    transaction opens.
+ * 3. Pre-key private material is stored exclusively in separate DPAPI slots (`v2_pk_<uid>_<id>`)
+ *    and physically zeroed & unlinked on `deletePreKey`, never written into IndexedDB LevelDB.
+ * 4. Callers serialize operations through `withCommit()` so NO wire ever leaves to network before
+ *    `tx.oncomplete` finishes, and any aborted/failed tx rolls back RAM cache immediately.
+ */
+import {
+  ARCHIVE_FLAG_ADMIN_TRANSFERRED,
+  ARCHIVE_FLAG_CHANNEL_KNOWN,
+  ARCHIVE_FLAG_FORWARDED,
+  ARCHIVE_FLAG_IS_CHANNEL,
+  ARCHIVE_FLAG_IS_MEDIA,
+  ARCHIVE_FLAG_LEGACY_FORMAT,
+  ARCHIVE_FLAG_OUT,
+  ARCHIVE_FLAG_RELAY_ONLY,
+  ARCHIVE_FLAG_UNTRUSTED_LOCK,
+  ARCHIVE_LOCK_FORWARDED,
+  ARCHIVE_LOCK_RELAY_ONLY,
+  ARCHIVE_LOCK_TELEGRAM,
+  ARCHIVE_LOCK_V2_VERIFIED,
+  openStoreBlob,
+  recordChannelState,
+  sealArchiveRecord,
+  sealStoreBlob,
+  type SpiderArchiveRecord,
+} from '../core/archiveCodec';
+import { be32, be64, concatBytes, fromBase64, fromHex, toBase64, toHex } from '../core/bytes';
+import type { SecureStoreBackend } from '../core/keys';
+import { wireIdHex } from '../core/relayCodec';
+import {
+  type SpiderArchiveStore,
+  type StoredArchiveRow,
+  type StoredV2EpochKeyRow,
+  type StoredV2PendingWireRow,
+  type StoredV2SentCacheRow,
+  type V2AtomicCommitPlan,
+} from '../engine/archive';
+import { EPOCH_ID_BYTES, extractV2AuthDeviceId } from './codec';
+import type {
+  V2ArchiveEntry,
+  V2Durability,
+  V2EpochKeyRow,
+  V2Storage,
+  V2WriteOp,
+} from './engine';
+
+export interface V2ArchiveWriteContext {
+  dialogId: bigint;
+  topicId?: bigint;
+  msgId?: number;
+  date?: number;
+  editDate?: number;
+  replyToMsgId?: number;
+  groupedId?: bigint;
+  replyWire?: Uint8Array;
+  relayObjectId?: Uint8Array;
+  relayObjectSize?: bigint;
+  out?: boolean;
+  forwarded?: boolean;
+  relayOnly?: boolean;
+  /** 1 = channel/supergroup, 0 = DM/basic group, -1 = unknown */
+  channelState?: 1 | 0 | -1;
+  replacesWireHex?: string;
+  sentCacheKey?: string;
+  sentWire?: string;
+  sentEpochHex?: string;
+  adminTransferred?: boolean;
+}
+
+export interface V2PendingWire {
+  dialogId: bigint;
+  msgId: number;
+  wireHex: string;
+  epochHex: string;
+  senderId: bigint;
+  date: number;
+  viewOnce: boolean;
+  createdAt: number;
+  wire: string;
+}
+
+export type V2StoreCrashHook = (stage: string, afterCommit: boolean) => void;
+
+interface PendingBatchRecord {
+  plan: V2AtomicCommitPlan;
+  preKeySaves: Array<{ preKeyId: number; data: Uint8Array }>;
+  preKeyDeletes: number[];
+  archiveAdded: Array<{ record: SpiderArchiveRecord; replacesWireHex?: string }>;
+  onApplied: () => void;
+  onRollback: () => void;
+}
+
+function epochKeyPk(chatId: bigint, epochHex: string, kind: number, senderIdx: number, msgIndex: number): string {
+  return `${chatId.toString()}:${epochHex}:${kind}:${senderIdx}:${msgIndex}`;
+}
+
+function epochKeyScope(chatId: bigint, epochId: Uint8Array, kind: number, senderIdx: number, msgIndex: number): Uint8Array {
+  return concatBytes(be64(chatId), epochId, new Uint8Array([kind & 0xff]), be32(senderIdx), be32(msgIndex));
+}
+
+function preKeySlotName(ownerUid: bigint, preKeyId: number): string {
+  return `v2_pk_${ownerUid.toString()}_${preKeyId}`;
+}
+
+function preKeySlotPrefix(ownerUid: bigint): string {
+  return `v2_pk_${ownerUid.toString()}_`;
+}
+
+export class SpiderV2Store implements V2Storage {
+  private archiveKey?: Uint8Array;
+  private loaded = false;
+
+  // Committed hot RAM mirrors (loaded once from IndexedDB + DPAPI on init)
+  private deviceMeta?: Uint8Array;
+  private readonly preKeys = new Map<number, Uint8Array>();
+  private readonly chats = new Map<string, Uint8Array>();
+  private readonly epochKeys = new Map<string, V2EpochKeyRow>();
+  private readonly sentCache = new Map<string, { dialogId: bigint; wire: string; epochHex?: string; createdAt: number }>();
+  private readonly pendingWires = new Map<string, V2PendingWire>();
+  private readonly meta = new Map<string, string>();
+
+  // Per-call archive context + pending sync->async commit batches
+  private singleContext?: V2ArchiveWriteContext;
+  private readonly batchContexts = new Map<string, V2ArchiveWriteContext>();
+  private readonly pendingBatches: PendingBatchRecord[] = [];
+  private crashHook?: V2StoreCrashHook;
+  private forceArchiveFail = false;
+
+  constructor(
+    readonly ownerUid: bigint,
+    private readonly archive: SpiderArchiveStore,
+    private readonly secureStore: SecureStoreBackend,
+    private readonly wireChatIdOf: (ownerUid: bigint, dialogId: bigint) => bigint,
+  ) {}
+
+  setCrashHook(hook?: V2StoreCrashHook): void {
+    this.crashHook = hook;
+  }
+
+  /** Test-only fault injection to exercise pre_send_archive_fallback & recv_archive_fallback. */
+  setForceArchiveFailForTest(fail: boolean): void {
+    this.forceArchiveFail = fail;
+  }
+
+  setSingleArchiveContext(ctx?: V2ArchiveWriteContext): void {
+    this.singleContext = ctx;
+  }
+
+  putBatchArchiveContext(wireHex: string, ctx: V2ArchiveWriteContext): void {
+    this.batchContexts.set(wireHex, ctx);
+  }
+
+  clearBatchArchiveContexts(): void {
+    this.batchContexts.clear();
+  }
+
+  isLoaded(): boolean {
+    return this.loaded;
+  }
+
+  /** Loads archive records, v2 snapshot from IndexedDB, and all DPAPI pre-key slots into RAM. */
+  async load(): Promise<void> {
+    if (this.loaded) return;
+    await this.archive.loadAccount(this.ownerUid);
+    this.archiveKey = await this.archive.ensureArchiveKey(this.ownerUid);
+    await this.reloadFromDisk();
+    this.loaded = true;
+  }
+
+  /** Reloads all v2 state cleanly from IndexedDB + DPAPI (used on startup, rollback, and leadership takeover). */
+  async reloadFromDisk(): Promise<void> {
+    this.archiveKey = await this.archive.ensureArchiveKey(this.ownerUid);
+    const key = this.archiveKey;
+    const snap = await this.archive.getBackend().loadV2Snapshot(this.ownerUid);
+
+    this.deviceMeta = undefined;
+    this.preKeys.clear();
+    this.chats.clear();
+    this.epochKeys.clear();
+    this.sentCache.clear();
+    this.pendingWires.clear();
+    this.meta.clear();
+
+    if (snap.deviceBlob) {
+      const plain = openStoreBlob(key, 'device', this.ownerUid, undefined, snap.deviceBlob);
+      if (plain) this.deviceMeta = plain;
+    }
+
+    for (const c of snap.chats) {
+      try {
+        const cid = BigInt(c.chatId);
+        const plain = openStoreBlob(key, 'chat', this.ownerUid, be64(cid), c.blob);
+        if (plain) this.chats.set(c.chatId, plain);
+      } catch {
+        // Ignore corrupt chat id
+      }
+    }
+
+    for (const r of snap.epochKeys) {
+      try {
+        const cid = BigInt(r.chatId);
+        const epId = fromHex(r.epochHex);
+        if (!epId || epId.length !== EPOCH_ID_BYTES) continue;
+        let msgKey: Uint8Array | undefined;
+        if (r.blob && r.blob.length > 0) {
+          const scope = epochKeyScope(cid, epId, r.kind, r.senderIdx, r.msgIndex);
+          msgKey = openStoreBlob(key, 'ek', this.ownerUid, scope, r.blob);
+          if (!msgKey) continue;
+        }
+        const wireId = r.wireHex ? fromHex(r.wireHex) : undefined;
+        this.epochKeys.set(r.pk, {
+          chatId: cid,
+          epochId: epId,
+          kind: r.kind,
+          senderIdx: r.senderIdx,
+          msgIndex: r.msgIndex,
+          msgKey,
+          wireId,
+          createdAt: BigInt(r.createdAt),
+        });
+      } catch {
+        // Ignore corrupt row
+      }
+    }
+
+    const dec = new TextDecoder();
+    for (const sc of snap.sentCache) {
+      const scope = new TextEncoder().encode(sc.cacheKey);
+      const plain = openStoreBlob(key, 'sent_cache', this.ownerUid, scope, sc.blob);
+      if (plain) {
+        this.sentCache.set(sc.cacheKey, {
+          dialogId: BigInt(sc.dialogId),
+          wire: dec.decode(plain),
+          epochHex: sc.epochHex,
+          createdAt: sc.createdAt,
+        });
+      }
+    }
+
+    for (const pw of snap.pendingWires) {
+      const scope = new TextEncoder().encode(`${pw.dialogId}:${pw.wireHex}`);
+      const plain = openStoreBlob(key, 'pending_wire', this.ownerUid, scope, pw.blob);
+      if (plain) {
+        this.pendingWires.set(pw.pk, {
+          dialogId: BigInt(pw.dialogId),
+          msgId: pw.msgId,
+          wireHex: pw.wireHex,
+          epochHex: pw.epochHex,
+          senderId: BigInt(pw.senderId),
+          date: pw.date,
+          viewOnce: pw.viewOnce,
+          createdAt: pw.createdAt,
+          wire: dec.decode(plain),
+        });
+      }
+    }
+
+    for (const m of snap.v2Meta) {
+      this.meta.set(m.k, m.v);
+    }
+
+    // Load all per-prekey DPAPI slots for this account
+    const prefix = preKeySlotPrefix(this.ownerUid);
+    if (this.secureStore.listPrefix) {
+      const slots = await this.secureStore.listPrefix(prefix);
+      for (const slot of slots) {
+        const idNum = Number(slot.slice(prefix.length));
+        if (!Number.isInteger(idNum) || idNum <= 0) continue;
+        const raw = await this.secureStore.load(slot);
+        if (raw) {
+          this.preKeys.set(idNum, fromBase64(raw));
+        }
+      }
+    }
+  }
+
+  /**
+   * Flushes all staged `commitBatch` plans durably to DPAPI + ONE single IndexedDB readwrite
+   * transaction per batch. Throws if crash hook or IDB transaction fails (rolling back RAM!).
+   */
+  async flushPendingCommits(): Promise<void> {
+    while (this.pendingBatches.length > 0) {
+      const batch = this.pendingBatches.shift()!;
+      try {
+        // Step 1: Write new DPAPI pre-key files FIRST (atomic .tmp -> rename).
+        // If crash happens before IDB commit, orphan DPAPI file is unreferenced and swept later.
+        for (const pk of batch.preKeySaves) {
+          await this.secureStore.save(preKeySlotName(this.ownerUid, pk.preKeyId), toBase64(pk.data));
+        }
+
+        // Step 2: Crash hook BEFORE single IDB commit
+        this.crashHook?.(batch.plan.stage, false);
+
+        // Step 3: Commit ALL IDB writes in ONE single transaction (ZERO awaits inside tx!)
+        await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+          await this.archive.getBackend().commitV2Atomic(this.ownerUid, batch.plan);
+        });
+
+        // Step 4: Promote archive records into SpiderArchiveStore hot cache
+        if (batch.archiveAdded.length > 0) {
+          this.archive.applyCommittedArchiveRecordsSync(this.ownerUid, batch.archiveAdded);
+        }
+        batch.onApplied();
+
+        // Step 5: Physically zero & delete removed DPAPI pre-key slots AFTER IDB commit
+        for (const delId of batch.preKeyDeletes) {
+          await this.secureStore.remove(preKeySlotName(this.ownerUid, delId));
+        }
+
+        // Step 6: Crash hook AFTER durable commit
+        this.crashHook?.(batch.plan.stage, true);
+      } catch (err) {
+        batch.onRollback();
+        // Roll back any remaining queued batches too
+        while (this.pendingBatches.length > 0) {
+          this.pendingBatches.shift()!.onRollback();
+        }
+        throw err;
+      }
+    }
+  }
+
+  /** Wipes all in-memory state and all DPAPI pre-key slots of this account (IDB wiped by SpiderArchiveStore.forgetAccount). */
+  async wipePreKeysAndMemory(): Promise<void> {
+    for (const buf of this.preKeys.values()) buf.fill(0);
+    this.preKeys.clear();
+    if (this.deviceMeta) this.deviceMeta.fill(0);
+    this.deviceMeta = undefined;
+    for (const buf of this.chats.values()) buf.fill(0);
+    this.chats.clear();
+    for (const row of this.epochKeys.values()) row.msgKey?.fill(0);
+    this.epochKeys.clear();
+    this.sentCache.clear();
+    this.pendingWires.clear();
+    this.meta.clear();
+    this.pendingBatches.length = 0;
+    this.loaded = false;
+
+    const prefix = preKeySlotPrefix(this.ownerUid);
+    if (this.secureStore.listPrefix) {
+      const slots = await this.secureStore.listPrefix(prefix);
+      for (const s of slots) {
+        await this.secureStore.remove(s).catch(() => undefined);
+      }
+    }
+  }
+
+  // ---- V2Storage synchronous contract (backed by hot RAM cache + staged atomic IDB commit) ----
+
+  loadDeviceMeta(): Uint8Array | undefined {
+    return this.deviceMeta ? this.deviceMeta.slice() : undefined;
+  }
+
+  loadPreKey(preKeyId: number): Uint8Array | undefined {
+    const b = this.preKeys.get(preKeyId);
+    return b ? b.slice() : undefined;
+  }
+
+  loadChatMeta(chatId: bigint): Uint8Array | undefined {
+    const b = this.chats.get(chatId.toString());
+    return b ? b.slice() : undefined;
+  }
+
+  listChatIds(): bigint[] {
+    const out: bigint[] = [];
+    for (const k of this.chats.keys()) {
+      try {
+        out.push(BigInt(k));
+      } catch {
+        // Skip invalid
+      }
+    }
+    return out;
+  }
+
+  getEpochKey(chatId: bigint, epochId: Uint8Array, kind: number, senderIdx: number, msgIndex: number): V2EpochKeyRow | undefined {
+    const pk = epochKeyPk(chatId, toHex(epochId), kind, senderIdx, msgIndex);
+    const r = this.epochKeys.get(pk);
+    return r ? cloneEpochKeyRow(r) : undefined;
+  }
+
+  findEpochKeyByWireId(chatId: bigint, kind: number, wireId: Uint8Array): V2EpochKeyRow | undefined {
+    const wantHex = toHex(wireId);
+    for (const r of this.epochKeys.values()) {
+      if (r.chatId === chatId && r.kind === kind && r.wireId && toHex(r.wireId) === wantHex) {
+        return cloneEpochKeyRow(r);
+      }
+    }
+    return undefined;
+  }
+
+  listEpochKeys(chatId: bigint, epochId?: Uint8Array, kind?: number): V2EpochKeyRow[] {
+    const wantEpHex = epochId ? toHex(epochId) : undefined;
+    const out: V2EpochKeyRow[] = [];
+    for (const r of this.epochKeys.values()) {
+      if (r.chatId !== chatId) continue;
+      if (wantEpHex && toHex(r.epochId) !== wantEpHex) continue;
+      if (kind !== undefined && kind > 0 && r.kind !== kind) continue;
+      out.push(cloneEpochKeyRow(r));
+    }
+    return out;
+  }
+
+  getArchive(wireId: Uint8Array): V2ArchiveEntry | undefined {
+    const rec = this.archive.getSync(this.ownerUid, toHex(wireId));
+    if (!rec) return undefined;
+    const wChat = this.wireChatIdOf(this.ownerUid, rec.dialogId);
+    const devId = rec.v2Auth ? (extractV2AuthDeviceId(rec.v2Auth) ?? 0n) : 0n;
+    return {
+      wireId: rec.wireId.slice(),
+      chatId: wChat,
+      senderUserId: rec.senderId,
+      senderDeviceId: devId,
+      date: BigInt(rec.date),
+      body: rec.body.slice(),
+      isMedia: (rec.flags & ARCHIVE_FLAG_IS_MEDIA) !== 0,
+      v2Auth: rec.v2Auth ? rec.v2Auth.slice() : undefined,
+      legacyFormat: (rec.flags & ARCHIVE_FLAG_LEGACY_FORMAT) !== 0,
+      trustedLock: (rec.flags & ARCHIVE_FLAG_UNTRUSTED_LOCK) === 0,
+    };
+  }
+
+  isDialogBackfillComplete(chatId: bigint): boolean {
+    const dialogId = this.resolveDialogIdForWireChat(chatId);
+    return dialogId !== 0n && this.archive.isDialogBackfillCompleteSync(this.ownerUid, dialogId);
+  }
+
+  commitBatch(stage: string, durability: V2Durability, ops: readonly V2WriteOp[]): boolean {
+    if (ops.length === 0) return true;
+    const key = this.archiveKey ?? this.archive.getArchiveKeySync(this.ownerUid);
+    if (!key || this.archive.hasKeyError(this.ownerUid)) {
+      return false;
+    }
+
+    if (this.forceArchiveFail && ops.some((op) => op.type === 'putArchive')) {
+      return false;
+    }
+
+    const plan: V2AtomicCommitPlan = {
+      stage,
+      durability,
+      putChats: [],
+      putEpochKeys: [],
+      deleteEpochKeyPks: [],
+      putArchiveRows: [],
+      putSentCache: [],
+    };
+    const preKeySaves: Array<{ preKeyId: number; data: Uint8Array }> = [];
+    const preKeyDeletes: number[] = [];
+    const archiveAdded: Array<{ record: SpiderArchiveRecord; replacesWireHex?: string }> = [];
+
+    // Save rollback snapshots for optimistic RAM updates
+    const prevDevice = this.deviceMeta;
+    const prevChats = new Map<string, Uint8Array | undefined>();
+    const prevPreKeys = new Map<number, Uint8Array | undefined>();
+    const prevEks = new Map<string, V2EpochKeyRow | undefined>();
+    const prevSent = new Map<string, { dialogId: bigint; wire: string; epochHex?: string; createdAt: number } | undefined>();
+
+    const savePrevChat = (cidStr: string) => {
+      if (!prevChats.has(cidStr)) prevChats.set(cidStr, this.chats.get(cidStr));
+    };
+    const savePrevPk = (id: number) => {
+      if (!prevPreKeys.has(id)) prevPreKeys.set(id, this.preKeys.get(id));
+    };
+    const savePrevEk = (pk: string) => {
+      if (!prevEks.has(pk)) prevEks.set(pk, this.epochKeys.get(pk));
+    };
+
+    const singleCtx = this.singleContext;
+    try {
+      for (const op of ops) {
+        switch (op.type) {
+          case 'saveDeviceMeta': {
+            plan.deviceBlob = sealStoreBlob(key, 'device', this.ownerUid, undefined, op.data);
+            this.deviceMeta = op.data.slice();
+            break;
+          }
+          case 'savePreKey': {
+            savePrevPk(op.preKeyId);
+            const copy = op.blob.slice();
+            preKeySaves.push({ preKeyId: op.preKeyId, data: copy });
+            this.preKeys.set(op.preKeyId, copy);
+            break;
+          }
+          case 'deletePreKey': {
+            savePrevPk(op.preKeyId);
+            preKeyDeletes.push(op.preKeyId);
+            const old = this.preKeys.get(op.preKeyId);
+            old?.fill(0);
+            this.preKeys.delete(op.preKeyId);
+            break;
+          }
+          case 'saveChatMeta': {
+            const cidStr = op.chatId.toString();
+            savePrevChat(cidStr);
+            const blob = sealStoreBlob(key, 'chat', this.ownerUid, be64(op.chatId), op.data);
+            plan.putChats!.push({ chatId: cidStr, blob });
+            this.chats.set(cidStr, op.data.slice());
+            break;
+          }
+          case 'putEpochKey': {
+            const row = op.row;
+            const epHex = toHex(row.epochId);
+            const pk = epochKeyPk(row.chatId, epHex, row.kind, row.senderIdx, row.msgIndex);
+            savePrevEk(pk);
+            let blob: Uint8Array | undefined;
+            if (row.msgKey && row.msgKey.length > 0) {
+              const scope = epochKeyScope(row.chatId, row.epochId, row.kind, row.senderIdx, row.msgIndex);
+              blob = sealStoreBlob(key, 'ek', this.ownerUid, scope, row.msgKey);
+            }
+            plan.putEpochKeys!.push({
+              pk,
+              chatId: row.chatId.toString(),
+              epochHex: epHex,
+              kind: row.kind,
+              senderIdx: row.senderIdx,
+              msgIndex: row.msgIndex,
+              wireHex: row.wireId ? toHex(row.wireId) : undefined,
+              createdAt: Number(row.createdAt),
+              blob,
+            });
+            this.epochKeys.set(pk, cloneEpochKeyRow(row));
+            break;
+          }
+          case 'deleteEpochKey': {
+            const epHex = toHex(op.epochId);
+            const pk = epochKeyPk(op.chatId, epHex, op.kind, op.senderIdx, op.msgIndex);
+            savePrevEk(pk);
+            plan.deleteEpochKeyPks!.push(pk);
+            this.epochKeys.delete(pk);
+            break;
+          }
+          case 'deleteAllEpochKeys': {
+            const epHex = toHex(op.epochId);
+            const prefix = `${op.chatId.toString()}:${epHex}:`;
+            for (const pk of Array.from(this.epochKeys.keys())) {
+              if (pk.startsWith(prefix)) {
+                savePrevEk(pk);
+                plan.deleteEpochKeyPks!.push(pk);
+                this.epochKeys.delete(pk);
+              }
+            }
+            break;
+          }
+          case 'putArchive': {
+            const e = op.entry;
+            const wireHex = toHex(e.wireId);
+            const ctx = this.batchContexts.get(wireHex) ?? singleCtx;
+            const rec = this.buildArchiveRecord(e, ctx);
+            if (rec.msgId > 0 && this.archive.hasNewerEditSync(this.ownerUid, rec.dialogId, rec.msgId, rec.editDate)) {
+              break;
+            }
+            const blob = sealArchiveRecord(key, this.ownerUid, rec);
+            const storedRow: StoredArchiveRow = {
+              wireHex,
+              dialogId: rec.dialogId.toString(),
+              isChannel: recordChannelState(rec),
+              topicId: rec.topicId.toString(),
+              msgId: rec.msgId,
+              senderId: rec.senderId.toString(),
+              date: rec.date,
+              flags: rec.flags,
+              blob,
+            };
+            const replacesWireHex = ctx?.replacesWireHex && ctx.replacesWireHex !== wireHex
+              ? ctx.replacesWireHex
+              : undefined;
+            plan.putArchiveRows!.push({
+              row: storedRow,
+              replaceSameDialogMsg: rec.msgId > 0,
+              replacesWireHex,
+            });
+            archiveAdded.push({ record: rec, replacesWireHex });
+            break;
+          }
+        }
+      }
+
+      // Atomically persist outgoing wire cache inside pre_send_commit FULL transaction
+      if (
+        singleCtx?.sentCacheKey
+        && singleCtx.sentWire
+        && (stage === 'pre_send_commit' || stage === 'pre_send_archive_fallback')
+      ) {
+        const ck = singleCtx.sentCacheKey;
+        prevSent.set(ck, this.sentCache.get(ck));
+        const wireBytes = new TextEncoder().encode(singleCtx.sentWire);
+        const scope = new TextEncoder().encode(ck);
+        const blob = sealStoreBlob(key, 'sent_cache', this.ownerUid, scope, wireBytes);
+        const nowSec = Math.floor(Date.now() / 1000);
+        plan.putSentCache!.push({
+          cacheKey: ck,
+          dialogId: singleCtx.dialogId.toString(),
+          wireHex: wireIdHex(singleCtx.sentWire),
+          epochHex: singleCtx.sentEpochHex,
+          createdAt: nowSec,
+          blob,
+        });
+        this.sentCache.set(ck, {
+          dialogId: singleCtx.dialogId,
+          wire: singleCtx.sentWire,
+          epochHex: singleCtx.sentEpochHex,
+          createdAt: nowSec,
+        });
+      }
+    } catch {
+      // Restore RAM synchronously on pre-commit serialization failure
+      this.deviceMeta = prevDevice;
+      for (const [k, v] of prevChats) {
+        if (v === undefined) this.chats.delete(k); else this.chats.set(k, v);
+      }
+      for (const [k, v] of prevPreKeys) {
+        if (v === undefined) this.preKeys.delete(k); else this.preKeys.set(k, v);
+      }
+      for (const [k, v] of prevEks) {
+        if (v === undefined) this.epochKeys.delete(k); else this.epochKeys.set(k, v);
+      }
+      for (const [k, v] of prevSent) {
+        if (v === undefined) this.sentCache.delete(k); else this.sentCache.set(k, v);
+      }
+      return false;
+    }
+
+    this.pendingBatches.push({
+      plan,
+      preKeySaves,
+      preKeyDeletes,
+      archiveAdded,
+      onApplied: () => undefined,
+      onRollback: () => {
+        this.deviceMeta = prevDevice;
+        for (const [k, v] of prevChats) {
+          if (v === undefined) this.chats.delete(k); else this.chats.set(k, v);
+        }
+        for (const [k, v] of prevPreKeys) {
+          if (v === undefined) this.preKeys.delete(k); else this.preKeys.set(k, v);
+        }
+        for (const [k, v] of prevEks) {
+          if (v === undefined) this.epochKeys.delete(k); else this.epochKeys.set(k, v);
+        }
+        for (const [k, v] of prevSent) {
+          if (v === undefined) this.sentCache.delete(k); else this.sentCache.set(k, v);
+        }
+      },
+    });
+    return true;
+  }
+
+  /**
+   * Injects a `v2_sent_cache` row into the most recently staged pending batch (`pre_send_commit`
+   * or `pre_send_archive_fallback`) so sendChain + CONSUMED + archive + sent_cache all commit
+   * in ONE single FULL IndexedDB transaction with zero extra round-trips.
+   */
+  attachSentCacheToLastPendingBatch(
+    cacheKey: string,
+    dialogId: bigint,
+    wire: string,
+    epochHex: string | undefined,
+    nowSec: number,
+  ): void {
+    const last = this.pendingBatches[this.pendingBatches.length - 1];
+    const key = this.archiveKey ?? this.archive.getArchiveKeySync(this.ownerUid);
+    if (!last || !key) return;
+    const prevVal = this.sentCache.get(cacheKey);
+    const blob = sealStoreBlob(key, 'sent_cache', this.ownerUid, new TextEncoder().encode(cacheKey), new TextEncoder().encode(wire));
+    last.plan.putSentCache = last.plan.putSentCache ?? [];
+    last.plan.putSentCache.push({
+      cacheKey,
+      dialogId: dialogId.toString(),
+      wireHex: wireIdHex(wire),
+      epochHex,
+      createdAt: nowSec,
+      blob,
+    });
+    this.sentCache.set(cacheKey, { dialogId, wire, epochHex, createdAt: nowSec });
+    const origRollback = last.onRollback;
+    last.onRollback = () => {
+      origRollback();
+      if (prevVal === undefined) this.sentCache.delete(cacheKey);
+      else this.sentCache.set(cacheKey, prevVal);
+    };
+  }
+
+  // ---- Sent cache, pending wires, metadata & dialogId <-> wireChatId mapping ------------------
+
+  getSentCache(cacheKey: string): string | undefined {
+    return this.sentCache.get(cacheKey)?.wire;
+  }
+
+  async putSentCache(cacheKey: string, dialogId: bigint, wire: string, epochHex?: string, nowSec = Math.floor(Date.now() / 1000)): Promise<void> {
+    const key = this.archiveKey ?? await this.archive.ensureArchiveKey(this.ownerUid);
+    const blob = sealStoreBlob(key, 'sent_cache', this.ownerUid, new TextEncoder().encode(cacheKey), new TextEncoder().encode(wire));
+    const row: StoredV2SentCacheRow = {
+      cacheKey,
+      dialogId: dialogId.toString(),
+      wireHex: wireIdHex(wire),
+      epochHex,
+      createdAt: nowSec,
+      blob,
+    };
+    await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
+        stage: 'put_sent_cache',
+        durability: 'NORMAL',
+        putSentCache: [row],
+      });
+    });
+    this.sentCache.set(cacheKey, { dialogId, wire, epochHex, createdAt: nowSec });
+  }
+
+  async removeSentCache(cacheKey: string): Promise<void> {
+    if (!this.sentCache.has(cacheKey)) return;
+    this.sentCache.delete(cacheKey);
+    await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
+        stage: 'remove_sent_cache',
+        durability: 'NORMAL',
+        deleteSentCacheKeys: [cacheKey],
+      });
+    });
+  }
+
+  async pruneSentCache(olderThanUnix: number): Promise<void> {
+    const toDel: string[] = [];
+    for (const [k, v] of this.sentCache.entries()) {
+      if (v.createdAt < olderThanUnix) toDel.push(k);
+    }
+    if (toDel.length === 0) return;
+    for (const k of toDel) this.sentCache.delete(k);
+    await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
+        stage: 'prune_sent_cache',
+        durability: 'NORMAL',
+        deleteSentCacheKeys: toDel,
+      });
+    });
+  }
+
+  async putPendingWire(entry: V2PendingWire): Promise<void> {
+    const key = this.archiveKey ?? await this.archive.ensureArchiveKey(this.ownerUid);
+    const pk = `${entry.dialogId.toString()}:${entry.wireHex}`;
+    const scope = new TextEncoder().encode(pk);
+    const blob = sealStoreBlob(key, 'pending_wire', this.ownerUid, scope, new TextEncoder().encode(entry.wire));
+    const row: StoredV2PendingWireRow = {
+      pk,
+      dialogId: entry.dialogId.toString(),
+      msgId: entry.msgId,
+      wireHex: entry.wireHex,
+      epochHex: entry.epochHex,
+      senderId: entry.senderId.toString(),
+      date: entry.date,
+      viewOnce: entry.viewOnce,
+      createdAt: entry.createdAt,
+      blob,
+    };
+    await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
+        stage: 'put_pending_wire',
+        durability: 'NORMAL',
+        putPendingWires: [row],
+      });
+    });
+    this.pendingWires.set(pk, entry);
+  }
+
+  async takePendingWiresForEpoch(dialogId: bigint, epochHex: string): Promise<V2PendingWire[]> {
+    const out: V2PendingWire[] = [];
+    const pks: string[] = [];
+    for (const [pk, pw] of this.pendingWires.entries()) {
+      if (pw.dialogId === dialogId && pw.epochHex === epochHex) {
+        out.push(pw);
+        pks.push(pk);
+      }
+    }
+    if (pks.length === 0) return [];
+    out.sort((a, b) => a.date - b.date || a.msgId - b.msgId);
+    for (const pk of pks) this.pendingWires.delete(pk);
+    await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
+        stage: 'take_pending_wires',
+        durability: 'NORMAL',
+        deletePendingWirePks: pks,
+      });
+    });
+    return out;
+  }
+
+  async prunePendingWires(olderThanUnix: number): Promise<void> {
+    const pks: string[] = [];
+    for (const [pk, pw] of this.pendingWires.entries()) {
+      if (pw.createdAt < olderThanUnix) pks.push(pk);
+    }
+    if (pks.length === 0) return;
+    for (const pk of pks) this.pendingWires.delete(pk);
+    await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
+        stage: 'prune_pending_wires',
+        durability: 'NORMAL',
+        deletePendingWirePks: pks,
+      });
+    });
+  }
+
+  getMeta(k: string): string | undefined {
+    return this.meta.get(k);
+  }
+
+  listMetaByPrefix(prefix: string): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const [k, v] of this.meta.entries()) {
+      if (k.startsWith(prefix)) out.set(k, v);
+    }
+    return out;
+  }
+
+  async putMeta(k: string, v: string): Promise<void> {
+    if (this.meta.get(k) === v) return;
+    this.meta.set(k, v);
+    await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
+        stage: 'put_v2_meta',
+        durability: 'NORMAL',
+        putV2Meta: [{ k, v }],
+      });
+    });
+  }
+
+  async deleteMeta(k: string): Promise<void> {
+    if (!this.meta.has(k)) return;
+    this.meta.delete(k);
+    await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
+        stage: 'delete_v2_meta',
+        durability: 'NORMAL',
+        deleteV2MetaKeys: [k],
+      });
+    });
+  }
+
+  async rememberDialogMapping(wireChatId: bigint, dialogId: bigint): Promise<void> {
+    if (wireChatId === 0n || dialogId === 0n) return;
+    const k = `dlg:${wireChatId.toString()}`;
+    const v = dialogId.toString();
+    if (this.meta.get(k) !== v) {
+      await this.putMeta(k, v);
+    }
+  }
+
+  resolveDialogIdForWireChat(wireChatId: bigint): bigint {
+    if (wireChatId === 0n) return 0n;
+    const v = this.meta.get(`dlg:${wireChatId.toString()}`);
+    if (v) {
+      try {
+        return BigInt(v);
+      } catch {
+        // Ignore
+      }
+    }
+    return wireChatId < 0n ? wireChatId : 0n;
+  }
+
+  listMappedDialogIds(): bigint[] {
+    const set = new Set<bigint>();
+    for (const [k, v] of this.meta.entries()) {
+      if (k.startsWith('dlg:')) {
+        try {
+          const d = BigInt(v);
+          if (d !== 0n) set.add(d);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    for (const cid of this.listChatIds()) {
+      if (cid < 0n) set.add(cid);
+    }
+    return Array.from(set);
+  }
+
+  async deleteChatCompletely(wireChatId: bigint, dialogId: bigint): Promise<void> {
+    const cidStr = wireChatId.toString();
+    const ekPks: string[] = [];
+    for (const pk of this.epochKeys.keys()) {
+      if (pk.startsWith(`${cidStr}:`)) ekPks.push(pk);
+    }
+    this.chats.delete(cidStr);
+    for (const pk of ekPks) this.epochKeys.delete(pk);
+    const metaDel = [
+      `dlg:${cidStr}`,
+      `catchup_cur:${dialogId.toString()}`,
+      `v2_sendable_seq:${cidStr}`,
+      `ann_v2:${cidStr}`,
+    ];
+    for (const mk of metaDel) this.meta.delete(mk);
+    await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
+        stage: 'delete_chat_v2',
+        durability: 'FULL',
+        deleteChats: [cidStr],
+        deleteEpochKeyPks: ekPks,
+        deleteV2MetaKeys: metaDel,
+      });
+    });
+  }
+
+  private buildArchiveRecord(e: V2ArchiveEntry, ctx?: V2ArchiveWriteContext): SpiderArchiveRecord {
+    const dialogId = ctx?.dialogId && ctx.dialogId !== 0n
+      ? ctx.dialogId
+      : this.resolveDialogIdForWireChat(e.chatId);
+    const msgId = ctx?.msgId && ctx.msgId > 0 ? ctx.msgId : 0;
+    const date = ctx?.date && ctx.date > 0 ? ctx.date : Number(e.date);
+    const editDate = ctx?.editDate ?? 0;
+
+    let flags = 0;
+    if (ctx?.out) flags |= ARCHIVE_FLAG_OUT;
+    if (ctx?.forwarded) flags |= ARCHIVE_FLAG_FORWARDED;
+    if (e.isMedia) flags |= ARCHIVE_FLAG_IS_MEDIA;
+    if (ctx?.relayOnly || (ctx?.relayObjectId && msgId === 0)) flags |= ARCHIVE_FLAG_RELAY_ONLY;
+    if (e.legacyFormat) flags |= ARCHIVE_FLAG_LEGACY_FORMAT;
+    if (e.trustedLock === false) flags |= ARCHIVE_FLAG_UNTRUSTED_LOCK;
+    if (ctx?.adminTransferred) flags |= ARCHIVE_FLAG_ADMIN_TRANSFERRED;
+
+    const chState = ctx?.channelState ?? (dialogId > 0n ? 0 : -1);
+    if (chState === 1) flags |= ARCHIVE_FLAG_CHANNEL_KNOWN | ARCHIVE_FLAG_IS_CHANNEL;
+    else if (chState === 0) flags |= ARCHIVE_FLAG_CHANNEL_KNOWN;
+
+    let lockKind = ARCHIVE_LOCK_TELEGRAM;
+    if (ctx?.forwarded) {
+      lockKind = ARCHIVE_LOCK_FORWARDED;
+    } else if (ctx?.relayOnly) {
+      lockKind = ARCHIVE_LOCK_RELAY_ONLY;
+    } else if (e.v2Auth && e.v2Auth.length > 0 && e.trustedLock !== false) {
+      lockKind = ARCHIVE_LOCK_V2_VERIFIED;
+    }
+
+    return {
+      wireId: e.wireId.slice(),
+      dialogId,
+      topicId: ctx?.topicId ?? 0n,
+      msgId,
+      senderId: e.senderUserId,
+      date,
+      editDate,
+      replyToMsgId: ctx?.replyToMsgId ?? 0,
+      groupedId: ctx?.groupedId ?? 0n,
+      replyWire: ctx?.replyWire ? ctx.replyWire.slice() : undefined,
+      relayObjectId: ctx?.relayObjectId ? ctx.relayObjectId.slice() : undefined,
+      relayObjectSize: ctx?.relayObjectSize,
+      lockKind,
+      flags,
+      body: e.body.slice(),
+      v2Auth: e.v2Auth ? e.v2Auth.slice() : undefined,
+    };
+  }
+}
+
+function cloneEpochKeyRow(r: V2EpochKeyRow): V2EpochKeyRow {
+  return {
+    chatId: r.chatId,
+    epochId: r.epochId.slice(),
+    kind: r.kind,
+    senderIdx: r.senderIdx,
+    msgIndex: r.msgIndex,
+    msgKey: r.msgKey ? r.msgKey.slice() : undefined,
+    wireId: r.wireId ? r.wireId.slice() : undefined,
+    createdAt: r.createdAt,
+  };
+}

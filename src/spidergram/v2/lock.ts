@@ -1,0 +1,279 @@
+/**
+ * Single-core-per-account ownership lock for Spidergram Desktop (v2).
+ *
+ * Ensures strictly ONE active SpiderV2Engine instance per Telegram account across:
+ *   1. Multiple OS processes (via Tauri Rust exclusive Windows file lock `share_mode(0)`),
+ *   2. Multiple Tauri windows / browser tabs in the same WebView2 profile (via Web Locks API
+ *      `navigator.locks` + `BroadcastChannel` leadership handover).
+ *
+ * When a primary window closes or crashes:
+ *   - Windows immediately frees the exclusive file handle;
+ *   - Chromium/WebView2 immediately frees the `navigator.locks` lock;
+ *   - A standby window waiting on the lock wakes up, invokes `onBecameLeader`, reloads fresh
+ *     state from IndexedDB, and takes over seamlessly.
+ */
+import { acquireAccountProcessLock, releaseAccountProcessLock } from '../desktop/bridge';
+
+export interface AccountLockProvider {
+  acquireProcessLock(ownerUid: bigint, instanceId: string): Promise<boolean>;
+  releaseProcessLock(ownerUid: bigint, instanceId: string): Promise<void>;
+  /** Acquires a cross-tab exclusive lock; returns a release fn once held, or undefined if immediately unavailable (when ifAvailable=true). */
+  acquireWebLock(name: string, ifAvailable: boolean): Promise<(() => void) | undefined>;
+}
+
+function defaultWebLockProvider(): AccountLockProvider['acquireWebLock'] {
+  return async (name: string, ifAvailable: boolean) => {
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+    if (!locks || typeof locks.request !== 'function') {
+      return () => undefined;
+    }
+    return new Promise<(() => void) | undefined>((resolve) => {
+      let resolved = false;
+      void locks.request(
+        name,
+        ifAvailable ? { mode: 'exclusive', ifAvailable: true } : { mode: 'exclusive' },
+        (lock) => {
+          if (!lock) {
+            if (!resolved) {
+              resolved = true;
+              resolve(undefined);
+            }
+            return Promise.resolve();
+          }
+          return new Promise<void>((releaseLock) => {
+            if (!resolved) {
+              resolved = true;
+              resolve(releaseLock);
+            }
+          });
+        },
+      ).catch(() => {
+        if (!resolved) {
+          resolved = true;
+          resolve(() => undefined);
+        }
+      });
+    });
+  };
+}
+
+export const defaultAccountLockProvider: AccountLockProvider = {
+  acquireProcessLock: acquireAccountProcessLock,
+  releaseProcessLock: releaseAccountProcessLock,
+  acquireWebLock: defaultWebLockProvider(),
+};
+
+/** In-memory deterministic lock provider for unit & multi-window handover tests. */
+export function createMemoryAccountLockProvider(): AccountLockProvider {
+  const heldProcess = new Map<string, string>();
+  const heldWeb = new Map<string, { waiters: Array<() => void> }>();
+  return {
+    async acquireProcessLock(ownerUid: bigint, instanceId: string): Promise<boolean> {
+      const k = ownerUid.toString();
+      const cur = heldProcess.get(k);
+      if (cur && cur !== instanceId) return false;
+      heldProcess.set(k, instanceId);
+      return true;
+    },
+    async releaseProcessLock(ownerUid: bigint, instanceId: string): Promise<void> {
+      const k = ownerUid.toString();
+      if (heldProcess.get(k) === instanceId) {
+        heldProcess.delete(k);
+      }
+    },
+    async acquireWebLock(name: string, ifAvailable: boolean): Promise<(() => void) | undefined> {
+      const makeRelease = () => {
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          const entry = heldWeb.get(name);
+          if (!entry) return;
+          const next = entry.waiters.shift();
+          if (next) {
+            next();
+          } else {
+            heldWeb.delete(name);
+          }
+        };
+      };
+      const cur = heldWeb.get(name);
+      if (!cur) {
+        heldWeb.set(name, { waiters: [] });
+        return makeRelease();
+      }
+      if (ifAvailable) {
+        return undefined;
+      }
+      await new Promise<void>((resolve) => {
+        cur.waiters.push(resolve);
+      });
+      return makeRelease();
+    },
+  };
+}
+
+export class AccountCoreLock {
+  readonly instanceId: string;
+  private held = false;
+  private closed = false;
+  private releaseWebLock?: () => void;
+  private channel?: BroadcastChannel;
+  private unloadHandler?: () => void;
+  private standbyRetryTimer?: ReturnType<typeof setInterval>;
+
+  constructor(
+    readonly ownerUid: bigint,
+    private readonly provider: AccountLockProvider = defaultAccountLockProvider,
+    private readonly onLeadershipChanged?: (isLeader: boolean) => void,
+    instanceId?: string,
+  ) {
+    this.instanceId = instanceId ?? `win_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  isLeader(): boolean {
+    return this.held && !this.closed;
+  }
+
+  /**
+   * Attempts immediate acquisition. If another window/process currently owns this account's core,
+   * returns `false` and automatically enters standby takeover mode so leadership transfers the
+   * moment the current leader closes or crashes.
+   */
+  async acquireOrStandby(): Promise<boolean> {
+    if (this.closed) return false;
+    if (this.held) return true;
+
+    const webName = `spidergram-v2-core-${this.ownerUid.toString()}`;
+    const releaseWeb = await this.provider.acquireWebLock(webName, true);
+    if (releaseWeb) {
+      const procOk = await this.provider.acquireProcessLock(this.ownerUid, this.instanceId);
+      if (procOk) {
+        this.releaseWebLock = releaseWeb;
+        this.held = true;
+        this.attachLifecycleListeners();
+        this.onLeadershipChanged?.(true);
+        return true;
+      }
+      releaseWeb();
+    }
+
+    // Another window or process currently owns the v2 core: start passive takeover watcher
+    this.startStandbyTakeover(webName);
+    this.onLeadershipChanged?.(false);
+    return false;
+  }
+
+  private startStandbyTakeover(webName: string): void {
+    if (this.closed) return;
+    // 1. Wait on blocking Web Lock so takeover is instant when sibling tab/window closes
+    void this.provider.acquireWebLock(webName, false).then(async (releaseWeb) => {
+      if (this.closed || !releaseWeb) {
+        releaseWeb?.();
+        return;
+      }
+      const procOk = await this.provider.acquireProcessLock(this.ownerUid, this.instanceId);
+      if (procOk && !this.closed) {
+        this.clearStandbyTimer();
+        this.releaseWebLock = releaseWeb;
+        this.held = true;
+        this.attachLifecycleListeners();
+        this.onLeadershipChanged?.(true);
+      } else {
+        releaseWeb();
+        this.ensureStandbyPoll(webName);
+      }
+    });
+    // 2. Also listen on BroadcastChannel for explicit release notifications
+    if (typeof BroadcastChannel !== 'undefined' && !this.channel) {
+      try {
+        this.channel = new BroadcastChannel(`spidergram-v2-leader-${this.ownerUid.toString()}`);
+        this.channel.onmessage = (ev) => {
+          if (ev.data?.type === 'released' && !this.held && !this.closed) {
+            void this.acquireOrStandby();
+          }
+        };
+      } catch {
+        // BroadcastChannel optional
+      }
+    }
+    this.ensureStandbyPoll(webName);
+  }
+
+  private ensureStandbyPoll(webName: string): void {
+    if (this.standbyRetryTimer || this.closed || this.held) return;
+    this.standbyRetryTimer = setInterval(() => {
+      if (this.closed || this.held) {
+        this.clearStandbyTimer();
+        return;
+      }
+      void this.provider.acquireWebLock(webName, true).then(async (releaseWeb) => {
+        if (!releaseWeb || this.closed || this.held) {
+          releaseWeb?.();
+          return;
+        }
+        const procOk = await this.provider.acquireProcessLock(this.ownerUid, this.instanceId);
+        if (procOk && !this.closed) {
+          this.clearStandbyTimer();
+          this.releaseWebLock = releaseWeb;
+          this.held = true;
+          this.attachLifecycleListeners();
+          this.onLeadershipChanged?.(true);
+        } else {
+          releaseWeb();
+        }
+      });
+    }, 2000);
+  }
+
+  private clearStandbyTimer(): void {
+    if (this.standbyRetryTimer) {
+      clearInterval(this.standbyRetryTimer);
+      this.standbyRetryTimer = undefined;
+    }
+  }
+
+  private attachLifecycleListeners(): void {
+    if (typeof window === 'undefined' || this.unloadHandler) return;
+    this.unloadHandler = () => {
+      void this.release();
+    };
+    window.addEventListener('beforeunload', this.unloadHandler);
+    window.addEventListener('pagehide', this.unloadHandler);
+  }
+
+  async release(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.clearStandbyTimer();
+    if (typeof window !== 'undefined' && this.unloadHandler) {
+      window.removeEventListener('beforeunload', this.unloadHandler);
+      window.removeEventListener('pagehide', this.unloadHandler);
+      this.unloadHandler = undefined;
+    }
+    const wasLeader = this.held;
+    this.held = false;
+    try {
+      this.releaseWebLock?.();
+    } finally {
+      this.releaseWebLock = undefined;
+    }
+    await this.provider.releaseProcessLock(this.ownerUid, this.instanceId).catch(() => undefined);
+    if (wasLeader && typeof BroadcastChannel !== 'undefined') {
+      try {
+        const ch = this.channel ?? new BroadcastChannel(`spidergram-v2-leader-${this.ownerUid.toString()}`);
+        ch.postMessage({ type: 'released', instanceId: this.instanceId });
+        if (!this.channel) ch.close();
+      } catch {
+        // Ignore broadcast errors on shutdown
+      }
+    }
+    if (this.channel) {
+      this.channel.close();
+      this.channel = undefined;
+    }
+    if (wasLeader) {
+      this.onLeadershipChanged?.(false);
+    }
+  }
+}

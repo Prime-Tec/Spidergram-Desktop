@@ -24,6 +24,12 @@ export const ARCHIVE_FLAG_IS_MEDIA = 1 << 3;
 export const ARCHIVE_FLAG_IS_CHANNEL = 1 << 4;
 /** Set when channel vs DM/basic-group classification was known for certain at write time. */
 export const ARCHIVE_FLAG_CHANNEL_KNOWN = 1 << 5;
+/** v2 chat received a legacy v1 envelope after upgrade (shown as «старый формат», no trusted lock). */
+export const ARCHIVE_FLAG_LEGACY_FORMAT = 1 << 6;
+/** Author not verified / untrusted lock (never shows the normal trusted E2E lock). */
+export const ARCHIVE_FLAG_UNTRUSTED_LOCK = 1 << 7;
+/** Imported via admin 30-day history transfer without verified original v2Auth (shown as «передано админом»). */
+export const ARCHIVE_FLAG_ADMIN_TRANSFERRED = 1 << 8;
 
 export const ARCHIVE_LOCK_TELEGRAM = 1;
 export const ARCHIVE_LOCK_RELAY_ONLY = 2;
@@ -40,6 +46,75 @@ export const ARCHIVE_MAX_V2_AUTH_BYTES = 1024;
 
 const AAD_PREFIX = asciiBytes('spidergram/archive/1');
 const MEDIA_AAD_PREFIX = asciiBytes('spidergram/archive-media/1');
+const STORE_AAD_PREFIX = asciiBytes('spidergram/v2-store/1');
+const PLAYLIST_AAD_PREFIX = asciiBytes('spidergram/playlist/2');
+
+/**
+ * Synchronous AES-256-GCM sealing for v2 store blobs (device, chat, epoch key, sent cache, pending wire).
+ * Synchronous so callers can encrypt BEFORE opening an IndexedDB readwrite transaction (zero await inside tx).
+ */
+export function sealStoreBlob(
+  archiveKey: Uint8Array,
+  kind: string,
+  ownerUid: bigint,
+  scope: Uint8Array | undefined,
+  plain: Uint8Array,
+): Uint8Array {
+  if (archiveKey.length !== ARCHIVE_KEY_BYTES) throw new Error('bad archive key');
+  const nonce = randomBytes(ARCHIVE_NONCE_BYTES);
+  const aad = scope && scope.length > 0
+    ? concatBytes(STORE_AAD_PREFIX, asciiBytes(kind), be64(ownerUid), scope)
+    : concatBytes(STORE_AAD_PREFIX, asciiBytes(kind), be64(ownerUid));
+  const ct = gcm(archiveKey, nonce, aad).encrypt(plain);
+  return concatBytes(nonce, ct);
+}
+
+/** Synchronous AES-256-GCM opening for v2 store blobs. */
+export function openStoreBlob(
+  archiveKey: Uint8Array,
+  kind: string,
+  ownerUid: bigint,
+  scope: Uint8Array | undefined,
+  sealed: Uint8Array,
+): Uint8Array | undefined {
+  if (archiveKey.length !== ARCHIVE_KEY_BYTES || sealed.length < ARCHIVE_NONCE_BYTES + ARCHIVE_TAG_BYTES) {
+    return undefined;
+  }
+  try {
+    const nonce = sealed.subarray(0, ARCHIVE_NONCE_BYTES);
+    const ct = sealed.subarray(ARCHIVE_NONCE_BYTES);
+    const aad = scope && scope.length > 0
+      ? concatBytes(STORE_AAD_PREFIX, asciiBytes(kind), be64(ownerUid), scope)
+      : concatBytes(STORE_AAD_PREFIX, asciiBytes(kind), be64(ownerUid));
+    return gcm(archiveKey, nonce, aad).decrypt(ct);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Seals a playlist marker payload (`sppl2:`) under the per-account archive key (v2 — replaces legacy v1 `sppl1:`). */
+export function sealPlaylistMarker(archiveKey: Uint8Array, ownerUid: bigint, plain: Uint8Array): Uint8Array {
+  if (archiveKey.length !== ARCHIVE_KEY_BYTES) throw new Error('bad archive key');
+  const nonce = randomBytes(ARCHIVE_NONCE_BYTES);
+  const aad = concatBytes(PLAYLIST_AAD_PREFIX, be64(ownerUid));
+  const ct = gcm(archiveKey, nonce, aad).encrypt(plain);
+  return concatBytes(nonce, ct);
+}
+
+/** Opens a v2 playlist marker payload (`sppl2:`). */
+export function openPlaylistMarker(archiveKey: Uint8Array, ownerUid: bigint, sealed: Uint8Array): Uint8Array | undefined {
+  if (archiveKey.length !== ARCHIVE_KEY_BYTES || sealed.length < ARCHIVE_NONCE_BYTES + ARCHIVE_TAG_BYTES) {
+    return undefined;
+  }
+  try {
+    const nonce = sealed.subarray(0, ARCHIVE_NONCE_BYTES);
+    const ct = sealed.subarray(ARCHIVE_NONCE_BYTES);
+    const aad = concatBytes(PLAYLIST_AAD_PREFIX, be64(ownerUid));
+    return gcm(archiveKey, nonce, aad).decrypt(ct);
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Tri-state channel classification matching Android SpiderArchiveCodec.Record.channelState():
