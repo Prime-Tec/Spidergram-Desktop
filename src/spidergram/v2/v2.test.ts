@@ -761,5 +761,64 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       expect(aliceRestarted.openDraft(chatId, draftWire!)).toBeUndefined();
       expect(DAY).toBe(86400n);
     }
+
+    // 9. Incoming KEYS_V2 cannot upgrade a v1 chat prematurely (untrusted, newcomer, or legacy peer present)
+    {
+      const c2 = -600009n;
+      const v1Sec = randomBytes(32);
+      const makeRaw = (uid: bigint, did: bigint) => {
+        const storage = new InMemoryV2Storage();
+        const engine = new SpiderV2Engine(uid, storage, clock);
+        engine.ensureInitialized(did);
+        return { storage, engine, uid, did };
+      };
+      const alice = makeRaw(101n, 1n);
+      const bob = makeRaw(202n, 2n);
+      const legacy = makeRaw(303n, 3n);
+      const stranger = makeRaw(404n, 4n);
+      alice.engine.initV1Chat(c2, 1, v1Sec, undefined, false);
+      alice.engine.onAnnounceV2(c2, bob.engine.buildAnnounce(c2, false), true);
+      alice.engine.notePeerCapsLevel(c2, 303n, 3n, 3, legacy.engine.deviceState().ed25519Pub, true);
+
+      // Untrusted newcomer with confirmNewDevices=true -> stays v1
+      alice.engine.setConfirmNewDevices(c2, true);
+      stranger.engine.initFreshV2Chat(c2, false);
+      stranger.engine.onAnnounceV2(c2, alice.engine.buildAnnounce(c2, false), true);
+      const rS = stranger.engine.rotateEpoch(c2, true);
+      alice.engine.onKeysV2(c2, rS.packets[0], true);
+      expect(alice.engine.chat(c2).protocolVersion).toBe(1);
+
+      // Newly joined device with confirmNewDevices=false -> stays v1
+      alice.engine.setConfirmNewDevices(c2, false);
+      const newcomer = makeRaw(505n, 5n);
+      newcomer.engine.initFreshV2Chat(c2, false);
+      newcomer.engine.onAnnounceV2(c2, alice.engine.buildAnnounce(c2, false), true);
+      const rN = newcomer.engine.rotateEpoch(c2, true);
+      alice.engine.onKeysV2(c2, rN.packets[0], true);
+      expect(alice.engine.chat(c2).protocolVersion).toBe(1);
+
+      // Trusted peer while legacy v1 peer (caps=3) is active -> stays v1
+      bob.engine.initFreshV2Chat(c2, false);
+      bob.engine.onAnnounceV2(c2, alice.engine.buildAnnounce(c2, false), true);
+      const rB1 = bob.engine.rotateEpoch(c2, true);
+      alice.engine.onKeysV2(c2, rB1.packets[0], true);
+      expect(alice.engine.chat(c2).protocolVersion).toBe(1);
+
+      // After removing/rejecting legacy & newcomers -> trusted peer's KEYS_V2 upgrades to v2
+      alice.engine.rejectDevice(c2, 303n, 3n);
+      alice.engine.rejectDevice(c2, 404n, 4n);
+      alice.engine.rejectDevice(c2, 505n, 5n);
+      const rB2 = bob.engine.rotateEpoch(c2, true);
+      alice.engine.onKeysV2(c2, rB2.packets[0], true);
+      expect(alice.engine.chat(c2).protocolVersion).toBe(2);
+
+      // Preserving existing Ed25519 identity on migration
+      const edExisting = ed25519Generate();
+      const migStore = new InMemoryV2Storage();
+      const migEng = new SpiderV2Engine(707n, migStore, clock);
+      const ds = migEng.ensureInitialized(77n, edExisting);
+      expect(ds.deviceId).toBe(77n);
+      expect(toHex(ds.ed25519Pub)).toBe(toHex(edExisting.publicKey));
+    }
   }, 20000);
 });

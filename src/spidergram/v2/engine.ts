@@ -564,7 +564,10 @@ export class SpiderV2Engine {
 
   // ---- Device identity & pre-key lifecycle ----------------------------------------------------
 
-  ensureInitialized(explicitDeviceId?: bigint): V2DeviceState {
+  ensureInitialized(
+    explicitDeviceId?: bigint,
+    existingEd25519?: { readonly publicKey: Uint8Array; readonly privateKey: Uint8Array },
+  ): V2DeviceState {
     if (this.device) return this.device;
     const raw = this.storage.loadDeviceMeta();
     if (raw) {
@@ -575,7 +578,11 @@ export class SpiderV2Engine {
       }
     }
     const devId = explicitDeviceId && explicitDeviceId > 0n ? explicitDeviceId : randomPositiveInt64();
-    const ed = ed25519Generate();
+    const ed = existingEd25519
+      && existingEd25519.publicKey.length === ED25519_PUBLIC_BYTES
+      && existingEd25519.privateKey.length === 32
+      ? { publicKey: existingEd25519.publicKey.slice(), privateKey: existingEd25519.privateKey.slice() }
+      : ed25519Generate();
     const x = x25519Generate();
     const kem = mlKemGenerate();
     const now = this.clock();
@@ -813,13 +820,27 @@ export class SpiderV2Engine {
   ): void {
     this.ensureInitialized();
     const st = this.chat(chatId);
-    st.protocolVersion = 1;
-    st.v2UpgradedAt = 0n;
+    if (st.protocolVersion < 2) {
+      st.protocolVersion = 1;
+      st.v2UpgradedAt = 0n;
+    }
     st.confirmNewDevices = confirmNewDevices;
-    st.legacyV1Keys.set(v1KeyId, v1Secret.slice());
+    if (v1Secret.length === KEY_BYTES) {
+      st.legacyV1Keys.set(v1KeyId, v1Secret.slice());
+    }
     if (existingPeers) {
       for (const p of existingPeers) {
-        st.knownDevices.set(`${p.userId}:${p.deviceId}`, p);
+        const pk = `${p.userId}:${p.deviceId}`;
+        const cur = st.knownDevices.get(pk);
+        if (!cur) {
+          st.knownDevices.set(pk, { ...p });
+        } else if (bytesEqual(cur.ed25519Pub, p.ed25519Pub)) {
+          cur.trusted = p.trusted;
+          cur.rejected = p.rejected;
+          if (p.rejected && cur.rejectedAt === 0n) cur.rejectedAt = p.rejectedAt;
+          cur.verified = cur.verified || p.verified;
+          cur.capsLevel = Math.max(cur.capsLevel, p.capsLevel);
+        }
       }
     }
     this.commitOrClearChat(chatId, 'chat_init_v1', 'NORMAL', [
@@ -1326,6 +1347,17 @@ export class SpiderV2Engine {
       return { accepted: false, reason: 'creator_not_in_D', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
     }
 
+    const creatorWasPreviouslyTrusted = isSelfSender
+      || Boolean(senderPeer && senderPeer.trusted && !senderPeer.rejected);
+    const hadLegacyV1 = st.legacyV1Keys.size > 0;
+    let hadOtherTrustedBefore = false;
+    for (const p of st.knownDevices.values()) {
+      if (p.trusted && !p.rejected) {
+        hadOtherTrustedBefore = true;
+        break;
+      }
+    }
+
     // Validate member pins BEFORE mutating st.knownDevices
     for (const m of members) {
       if (m.userId === d.ownerUid && m.deviceId === d.deviceId) continue;
@@ -1387,9 +1419,26 @@ export class SpiderV2Engine {
     );
     pkt.epochSecretForMe.fill(0);
 
-    if (st.protocolVersion < 2) {
-      st.protocolVersion = 2;
-      st.v2UpgradedAt = now;
+    if (st.protocolVersion < 2 && creatorTrusted && !hasUnconfirmed) {
+      let canUpgrade = creatorWasPreviouslyTrusted || (!hadLegacyV1 && !hadOtherTrustedBefore);
+      if (canUpgrade) {
+        const memberKeySet = new Set<string>();
+        for (const m of members) {
+          memberKeySet.add(`${m.userId}:${m.deviceId}`);
+        }
+        for (const p of st.knownDevices.values()) {
+          if (!p.trusted || p.rejected) continue;
+          const hasValidPreKey = p.highestPreKeyId > 0 && Boolean(p.x25519Pub) && Boolean(p.mlkemPub);
+          if (p.capsLevel < CAPS_LEVEL_V2 || (!hasValidPreKey && !memberKeySet.has(`${p.userId}:${p.deviceId}`))) {
+            canUpgrade = false;
+            break;
+          }
+        }
+      }
+      if (canUpgrade) {
+        st.protocolVersion = 2;
+        st.v2UpgradedAt = now;
+      }
     }
     installEpochLocked(st, ep, now);
     st.pendingMembers.delete(toHex(pkt.membersHash));
