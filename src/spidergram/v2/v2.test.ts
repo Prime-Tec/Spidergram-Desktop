@@ -361,6 +361,13 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       expect(D.storage.loadPreKey(1)).toBeUndefined();
       expect(PREKEY_MAX_LIFETIME_SECONDS).toBe(14n * DAY);
       expect(PREKEY_ACK_GRACE_SECONDS).toBe(DAY);
+
+      // Regression (sim seed=501): markSynced() after >14d automatically rotates & prunes stale pre-key!
+      const E = mkNode(5n, 55n);
+      now += 18n * DAY;
+      expect(E.engine.markSynced()).toBe(1);
+      expect(E.storage.loadPreKey(1)).toBeUndefined();
+      expect(E.engine.deviceState().currentPreKeyId).toBe(2);
     }
 
     // 3. Reverse-order history (4000 messages newest first) loses ZERO messages (and batch commit collapses skipped rows)
@@ -418,6 +425,18 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       const postRes = B.engine.receiveMessage(chatId, CONTEXT_MESSAGE, postReject.wire!, 1n, false);
       expect(postRes.status).toBe('SENDER_REJECTED');
       expect(postRes.trustedLock).toBe(false);
+
+      // Regression (sim seed=251): rejecting a late joiner MUST NOT roll back sending to a superseded older epoch!
+      const A2 = mkNode(11n, 111n);
+      const B2 = mkNode(22n, 222n);
+      meet(A2, B2);
+      rot(A2, B2); // epoch 1: {A2, B2}
+      const Late = mkNode(33n, 333n);
+      meet(A2, B2, Late);
+      rot(A2, B2, Late); // epoch 2: {A2, B2, Late}
+      A2.engine.rejectDevice(chatId, 33n, 333n);
+      expect(A2.engine.activeSendEpoch(chatId)).toBeUndefined();
+      expect(A2.engine.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('no-rollback'), false, false, false).ok).toBe(false);
     }
 
     // 6. confirmNewDevices blocks KEYS_V2-first untrusted device AND rejects creator_not_in_D
@@ -609,10 +628,11 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       expect(alice.openDraft(chatId, draft)).toBeUndefined();
       expect(decodeChatState(aStore.loadChatMeta(chatId)!)!.epochs.get(toHex(r1.epochId!))?.draftKey).toBeUndefined();
 
-      // Active epoch draftKey also expires at SERVICE_KEY_MAX_LIFETIME_SECONDS (8d) even without rotation
+      // Active epoch draftKey also expires at SERVICE_KEY_MAX_LIFETIME_SECONDS (8d) via markSynced() even without explicit maintenance
       now += SERVICE_KEY_MAX_LIFETIME_SECONDS;
-      alice.maintenance(chatId);
+      alice.markSynced();
       expect(alice.sealDraft(chatId, utf8Encode('too old'))).toBeUndefined();
+      expect(decodeChatState(aStore.loadChatMeta(chatId)!)!.epochs.get(toHex(r2.epochId!))?.draftKey).toBeUndefined();
     }
 
     // 11. verifyImportedAuth enforces pinned Ed25519 key (rejects admin key substitution, marks unknown device unverified)

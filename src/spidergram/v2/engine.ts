@@ -614,7 +614,11 @@ export class SpiderV2Engine {
     return pk;
   }
 
-  /** Marks that this device finished catching up with network history and updates lastSyncedAt. */
+  /**
+   * Marks that this device finished catching up with network history:
+   * updates lastSyncedAt, rotates the active pre-key if >= PREKEY_ROTATE_SECONDS old,
+   * and immediately prunes superseded pre-keys past their <=7d/<=14d/ACK retention limits.
+   */
   markSynced(): number {
     const d = this.ensureInitialized();
     const now = this.clock();
@@ -624,7 +628,12 @@ export class SpiderV2Engine {
         { type: 'saveDeviceMeta', data: encodeDeviceState(d) },
       ]);
     }
-    return this.pruneExpiredPreKeys(true);
+    this.maybeRotatePreKey(false);
+    const pruned = this.pruneExpiredPreKeys(true);
+    for (const st of Array.from(this.chats.values())) {
+      this.maintenance(st.chatId);
+    }
+    return pruned;
   }
 
   maybeRotatePreKey(force = false): boolean {
@@ -1395,6 +1404,7 @@ export class SpiderV2Engine {
       return sendFail('chat_not_on_v2', false);
     }
     const now = this.clock();
+    scrubExpiredServiceKeys(st, now);
     let ep = this.selectSendEpoch(st, now, true);
     let rotPackets: string[] = [];
 
@@ -2390,8 +2400,16 @@ export class SpiderV2Engine {
 
   private selectSendEpoch(st: V2ChatState, now: bigint, requireConfirmedKeys: boolean): V2EpochState | undefined {
     const d = this.ensureInitialized();
+    // Never roll back sending to an older superseded epoch once a higher non-readOnly epoch was confirmed!
+    let maxConfirmedSeq = 0;
+    for (const ep of st.epochs.values()) {
+      if (!ep.readOnly && ep.pendingKeyPackets.length === 0 && ep.epochSeq > maxConfirmedSeq) {
+        maxConfirmedSeq = ep.epochSeq;
+      }
+    }
     let best: V2EpochState | undefined;
     for (const ep of st.epochs.values()) {
+      if (ep.epochSeq < maxConfirmedSeq) continue;
       if (!isEpochSendable(st, ep, d.ownerUid, d.deviceId, now, requireConfirmedKeys)) continue;
       if (!best || compareEpochPrecedence(ep, best, now) > 0) {
         best = ep;
@@ -2515,6 +2533,23 @@ function isCallKeyExpired(ep: V2EpochState, now: bigint): boolean {
   if (now - ep.createdAt >= SERVICE_KEY_MAX_LIFETIME_SECONDS) return true;
   if (ep.supersededAt > 0n && now - ep.supersededAt >= CALL_KEY_KEEP_AFTER_SUPERSEDE_SECONDS) return true;
   return false;
+}
+
+function scrubExpiredServiceKeys(st: V2ChatState, now: bigint): boolean {
+  let changed = false;
+  for (const ep of st.epochs.values()) {
+    if (ep.draftKey && isDraftKeyExpired(ep, now)) {
+      ep.draftKey.fill(0);
+      ep.draftKey = undefined;
+      changed = true;
+    }
+    if (ep.callKey && isCallKeyExpired(ep, now)) {
+      ep.callKey.fill(0);
+      ep.callKey = undefined;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 function isEpochSendable(
