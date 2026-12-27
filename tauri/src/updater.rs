@@ -460,12 +460,14 @@ pub async fn spider_check_update() -> Result<RelayHttpResult, String> {
     return Ok(RelayHttpResult {
       status: 404,
       body: String::new(),
+      date_unix: None,
     });
   }
   if json_status != 200 {
     return Ok(RelayHttpResult {
       status: json_status,
       body: String::new(),
+      date_unix: None,
     });
   }
   let (sig_status, sig_bytes) = fetch_bounded_https(LATEST_SIG_URL, MAX_SIG_BYTES, None).await?;
@@ -473,6 +475,7 @@ pub async fn spider_check_update() -> Result<RelayHttpResult, String> {
     return Ok(RelayHttpResult {
       status: 403,
       body: "{\"error\":\"signature_invalid\"}".to_string(),
+      date_unix: None,
     });
   }
   let manifest: SignedUpdateManifest = serde_json::from_slice(&json_bytes)
@@ -482,6 +485,7 @@ pub async fn spider_check_update() -> Result<RelayHttpResult, String> {
     return Ok(RelayHttpResult {
       status: 403,
       body: "{\"error\":\"invalid_tag\"}".to_string(),
+      date_unix: None,
     });
   }
   let html_url = manifest
@@ -497,7 +501,7 @@ pub async fn spider_check_update() -> Result<RelayHttpResult, String> {
     "assets": manifest.assets,
   })
   .to_string();
-  Ok(RelayHttpResult { status: 200, body })
+  Ok(RelayHttpResult { status: 200, body, date_unix: None })
 }
 
 #[tauri::command]

@@ -1785,6 +1785,7 @@ export class SpidergramDesktopRuntime {
     archiveError: string;
     backupFoundInSavedMessages: boolean;
     myFullCode: string;
+    showCodeFormatNotice: boolean;
   } {
     const uid = this.currentUserId;
     const chats = this.listEnabledWebChats();
@@ -1836,6 +1837,7 @@ export class SpidergramDesktopRuntime {
       archiveError,
       backupFoundInSavedMessages,
       myFullCode,
+      showCodeFormatNotice: uid !== 0n && this.v2.hasCodeFormatNoticeSync(uid),
     };
   }
 

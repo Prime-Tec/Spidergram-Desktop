@@ -44,10 +44,14 @@ const SpiderLockButton = ({ chatId, threadId, peer }: OwnProps) => {
   };
 
   const title = state.isSendingEncrypted
-    ? 'Шифрование включено (ПКМ — Защита чата)'
-    : state.hasKey
-      ? 'Шифрование на паузе (ПКМ — Защита чата)'
-      : 'Защита чата';
+    ? (state.isV2
+      ? 'Усиленная защита включена (ПКМ — Защита чата)'
+      : 'Шифрование включено (ПКМ — Защита чата)')
+    : state.waitsForKey
+      ? 'Ожидание ключа шифрования… (ПКМ — Защита чата)'
+      : state.hasKey
+        ? 'Шифрование на паузе (ПКМ — Защита чата)'
+        : 'Защита чата';
 
   const btnClass = [
     'spider-lock-btn',

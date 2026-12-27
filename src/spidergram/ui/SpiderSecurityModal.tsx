@@ -328,6 +328,11 @@ const SpiderSecurityModal = ({ onClose }: OwnProps) => {
               Копировать
             </button>
           </div>
+          {summary.showCodeFormatNotice && (
+            <div className="spider-hint">
+              Код устройства обновился, прежние сверки сохранены.
+            </div>
+          )}
         </div>
 
         {/* 7. Encrypted chats */}
