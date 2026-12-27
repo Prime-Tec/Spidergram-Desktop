@@ -36,7 +36,7 @@ describe('A3 Runtime Archive Integration', () => {
     };
     expect(spidergramRuntime.decryptApiMessageInPlace(msg1)).toBe(true);
     expect(msg1.content.text?.text).toBe('Секретный текст переживёт удаление ключа');
-    await new Promise((r) => setTimeout(r, 20));
+    await spidergramRuntime.archive.flush(uid);
     expect(spidergramRuntime.archive.hasSync(uid, wireIdHex(wire))).toBe(true);
 
     // Delete chat key (simulates 90-day key expiry / v2 ephemeral key wipe)
@@ -71,7 +71,7 @@ describe('A3 Runtime Archive Integration', () => {
       content: { text: { text: wireOnce }, ttlSeconds: 2147483647 },
     };
     expect(spidergramRuntime.decryptApiMessageInPlace(msgOnce)).toBe(true);
-    await new Promise((r) => setTimeout(r, 20));
+    await spidergramRuntime.archive.flush(uid);
     expect(spidergramRuntime.archive.hasSync(uid, wireIdHex(wireOnce))).toBe(false);
 
     // Server deleteMessages update removes msg 501 from archive
@@ -80,7 +80,7 @@ describe('A3 Runtime Archive Integration', () => {
       chatId,
       ids: [501],
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await spidergramRuntime.archive.flush(uid);
     expect(spidergramRuntime.archive.hasSync(uid, wireIdHex(wire))).toBe(false);
     expect(wireIdBytes(wire).length).toBe(16);
 
