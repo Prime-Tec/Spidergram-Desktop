@@ -745,6 +745,20 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       expect(autoRot.ok).toBe(true);
       expect(autoRot.rotationPackets.length).toBeGreaterThan(0);
       expect(toHex(autoRot.epochId!)).not.toBe(epBefore);
+
+      // Post-restart markSynced() iterates storage.listChatIds() and scrubs expired draftKey/callKey in unopened chats
+      const draftWire = alice.sealDraft(chatId, utf8Encode('temp-draft'));
+      expect(draftWire).toBeDefined();
+      now += SERVICE_KEY_MAX_LIFETIME_SECONDS + 10n;
+      const aliceRestarted = new SpiderV2Engine(101n, aStore, clock);
+      aliceRestarted.ensureInitialized(1n);
+      aliceRestarted.markSynced();
+      const reloadedMeta = decodeChatState(aStore.loadChatMeta(chatId)!)!;
+      for (const ep of reloadedMeta.epochs.values()) {
+        expect(ep.draftKey).toBeUndefined();
+        expect(ep.callKey).toBeUndefined();
+      }
+      expect(aliceRestarted.openDraft(chatId, draftWire!)).toBeUndefined();
       expect(DAY).toBe(86400n);
     }
   }, 20000);

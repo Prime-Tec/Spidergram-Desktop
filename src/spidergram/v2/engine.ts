@@ -182,6 +182,7 @@ export interface V2Storage {
   loadDeviceMeta(): Uint8Array | undefined;
   loadPreKey(preKeyId: number): Uint8Array | undefined;
   loadChatMeta(chatId: bigint): Uint8Array | undefined;
+  listChatIds(): bigint[];
   getEpochKey(chatId: bigint, epochId: Uint8Array, kind: number, senderIdx: number, msgIndex: number): V2EpochKeyRow | undefined;
   findEpochKeyByWireId(chatId: bigint, kind: number, wireId: Uint8Array): V2EpochKeyRow | undefined;
   listEpochKeys(chatId: bigint, epochId?: Uint8Array, kind?: number): V2EpochKeyRow[];
@@ -419,6 +420,10 @@ export class InMemoryV2Storage implements V2Storage {
     return b ? b.slice() : undefined;
   }
 
+  listChatIds(): bigint[] {
+    return Array.from(this.chatMetas.keys(), (k) => BigInt(k));
+  }
+
   getEpochKey(chatId: bigint, epochId: Uint8Array, kind: number, senderIdx: number, msgIndex: number): V2EpochKeyRow | undefined {
     const row = this.epochKeys.get(epochKeyMapId(chatId, toHex(epochId), kind, senderIdx, msgIndex));
     return row ? cloneKeyRow(row) : undefined;
@@ -629,11 +634,13 @@ export class SpiderV2Engine {
       ]);
     }
     this.maybeRotatePreKey(false);
-    const pruned = this.pruneExpiredPreKeys(true);
-    for (const st of Array.from(this.chats.values())) {
-      this.maintenance(st.chatId);
+    const allChatIds = new Set<string>();
+    for (const cid of this.storage.listChatIds()) allChatIds.add(cid.toString());
+    for (const cid of this.chats.keys()) allChatIds.add(cid);
+    for (const cidStr of allChatIds) {
+      this.maintenance(BigInt(cidStr));
     }
-    return pruned;
+    return this.pruneExpiredPreKeys(true);
   }
 
   maybeRotatePreKey(force = false): boolean {
@@ -715,7 +722,11 @@ export class SpiderV2Engine {
 
   private allActiveTrustedPeersAckedPreKey(targetPreKeyId: number): boolean {
     let sawAnyPeer = false;
-    for (const st of this.chats.values()) {
+    const seen = new Set<string>();
+    for (const cid of this.storage.listChatIds()) seen.add(cid.toString());
+    for (const cid of this.chats.keys()) seen.add(cid);
+    for (const cidStr of seen) {
+      const st = this.chat(BigInt(cidStr));
       if (st.protocolVersion < 2) continue;
       for (const p of st.knownDevices.values()) {
         if (!p.trusted || p.rejected) continue;
@@ -2473,6 +2484,14 @@ export class SpiderV2Engine {
     const myIdx = findMemberIndex(members, d.ownerUid, d.deviceId, d.ed25519Pub);
     if (myIdx < 0) throw new Error('self missing in epoch members');
     const svc = deriveServiceKeys(epochSecret, chatId, epochId);
+    let draftKey: Uint8Array | undefined = svc.draftKey;
+    let callKey: Uint8Array | undefined = svc.callKey;
+    if (installedAt - createdAt >= SERVICE_KEY_MAX_LIFETIME_SECONDS) {
+      draftKey.fill(0);
+      callKey.fill(0);
+      draftKey = undefined;
+      callKey = undefined;
+    }
     const recvChains = new Map<number, V2ChainState>();
     let sendChain: V2ChainState | undefined;
     for (let idx = 0; idx < members.length; idx++) {
@@ -2500,8 +2519,8 @@ export class SpiderV2Engine {
       recvChains,
       relayKey: svc.relayKey,
       relayItemKey: svc.relayItemKey,
-      draftKey: svc.draftKey,
-      callKey: svc.callKey,
+      draftKey,
+      callKey,
       pendingKeyPackets: [...pendingKeyPackets],
     };
   }
@@ -2591,6 +2610,7 @@ function installEpochLocked(st: V2ChatState, ep: V2EpochState, now: bigint): voi
       cand.supersededAt = now;
     }
   }
+  scrubExpiredServiceKeys(st, now);
 }
 
 function compareEpochPrecedence(a: V2EpochState, b: V2EpochState, now: bigint): number {
