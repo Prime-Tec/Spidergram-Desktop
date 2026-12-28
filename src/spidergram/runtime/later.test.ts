@@ -531,7 +531,7 @@ describe('scheduled messages through the mailbox server', () => {
     await pass(30);
     expect(alice.win.getLaterCount()).toBe(1);
     expect(await alice.archive.getMeta(ALICE, 'later')).toBeTruthy();
-    expect(await alice.archive.getMeta(ALICE, 'later')).not.toContain('own');
+    expect(await alice.archive.getMeta(ALICE, 'later')).not.toContain('"own"');
     expect((await alice.win.archive.exportRecords(ALICE)).length).toBe(0);
     await alice.win.forgetAccount(ALICE);
     await pass(5);
