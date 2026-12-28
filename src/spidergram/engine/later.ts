@@ -682,6 +682,7 @@ export class SpiderLaterEngine {
     const once = () => {
       if (isGone || state !== this.state) return;
       isGone = true;
+      if (!this.host.isTelegramDown()) this.live(e).telegramMs = Date.now();
       go();
     };
     this.live(e).after.push(once);
@@ -690,7 +691,9 @@ export class SpiderLaterEngine {
   }
 
   private goAfter(e: LaterEntry): void {
-    this.live(e).after.splice(0).forEach((go) => go());
+    const live = this.live(e);
+    if (live.isKicked) return; // the server has answered about what was there before
+    live.after.splice(0).forEach((go) => go());
   }
 
   // ---- what Telegram gets and says ----
@@ -1318,7 +1321,10 @@ export class SpiderLaterEngine {
     const isDown = host.isTelegramDown();
     const place = all.indexOf(sent);
     const isShown = host.isShown(dialogId, sent);
-    if (!isShown && e.mid && !isDown && sent === e.tgWire && now - e.at < TELEGRAM_COPY) {
+    const isTelegramSending = e.tgAt <= now + DUE
+      ? now - e.at < TELEGRAM_COPY
+      : Date.now() - live.telegramMs < TELEGRAM_AGAIN_MS;
+    if (!isShown && e.mid && !isDown && sent === e.tgWire && isTelegramSending) {
       return 3_000; // Telegram sends it as well, and is here
     }
     host.unlist(e, laterId(e));

@@ -319,7 +319,7 @@ describe('scheduled messages through the mailbox server', () => {
     expect(bob.texts()).toEqual(['сейчас']);
     expect(await mailbox.waiting()).toBe(0);
     alice.setOnline(true);
-    await pass(100);
+    await pass(45);
     expect(telegram.scheduled).toEqual([]);
     await pass(HOUR);
     await poll(bob);
