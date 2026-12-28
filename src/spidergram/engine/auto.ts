@@ -450,11 +450,19 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
   }
 
   async ensureIdentity(ownerUid: bigint, seed?: AutoIdentitySeed): Promise<DeviceIdentity> {
-    return this.enqueueOp(() => this.ensureIdentityLocked(ownerUid, seed));
+    return this.enqueueIdentityOp(ownerUid, () => this.ensureIdentityLocked(ownerUid, seed));
+  }
+
+  /** Unlike a write, it also runs in a window that does not own the account. */
+  private enqueueIdentityOp<R>(ownerUid: bigint, task: () => Promise<R>): Promise<R> {
+    return this.enqueueOp(async () => {
+      await this.loadAccountLocked(ownerUid);
+      return this.runChangeLocked(ownerUid, task);
+    });
   }
 
   getIdentity(ownerUid: bigint): DeviceIdentity | undefined {
-    return this.identities.get(ownerUid);
+    return this.isSaved(ownerUid) ? this.identities.get(ownerUid) : undefined;
   }
 
   getPinnedDevice(dk: string): DeviceBundle | undefined {
@@ -1315,7 +1323,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     targetKey: string,
     records: readonly SpiderArchiveRecord[],
   ): Promise<Uint8Array> {
-    return this.enqueueOp(async () => {
+    return this.enqueueIdentityOp(ownerUid, async () => {
       const id = await this.ensureIdentityLocked(ownerUid);
       const target = this.devices.get(targetKey);
       if (!target || target.userId !== ownerUid || target.deviceId === id.bundle.deviceId) {

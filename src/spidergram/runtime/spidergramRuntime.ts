@@ -347,6 +347,7 @@ export interface SpiderChatUiState {
   upgradeStatus: V2UpgradeStatus;
   showCodeFormatNotice: boolean;
   isStandbyWindow: boolean;
+  standbyText: string;
   hasSendableKey: boolean;
   waitsForKey: boolean;
   canSendAdminHistory30d: boolean;
@@ -375,6 +376,7 @@ const PLAINTEXT_CHECKED_METHODS = new Set<keyof Methods>([
   'editTodo', 'saveDraft',
 ]);
 export const V2_TEXT_STANDBY_BLOCKED = 'Spidergram: ключ активен в другом окне приложения';
+export const V2_TEXT_ACCOUNT_UNREADABLE = 'Spidergram: не удалось прочитать данные защиты этого аккаунта';
 export const V2_SCHEDULED_WARN_SECONDS = 25 * 86400;
 
 export class SpiderBlockedSendError extends Error {
@@ -443,7 +445,15 @@ export class SpidergramDesktopRuntime {
   /** Step 0: queued outgoing sends blocked by keys_pending awaiting onSendableEpochReady auto-retry. */
   private readonly pendingV2SendsByDialog = new Map<bigint, Array<{ args: MethodArgs<'sendMessage'>; retries: number }>>();
   /** Map wireHex -> { chatId, msgId } for live UI update when UNKNOWN_EPOCH pending wires decrypt. */
-  private readonly pendingUnknownMsgByWire = new Map<string, { chatId: string; msgId: number; isOutgoing: boolean; replyInfo?: ApiMessageReplyInfo }>();
+  private readonly pendingUnknownMsgByWire = new Map<string, {
+    chatId: string;
+    msgId: number;
+    isOutgoing: boolean;
+    replyInfo?: ApiMessageReplyInfo;
+    /** Original content, which links the message to its Telegram file. */
+    content: ApiMessage['content'];
+    viewOnce: boolean;
+  }>();
   /** Cached set of dialogIds where current user is known to be a group admin/creator. */
   private readonly knownAdminDialogs = new Set<bigint>();
   /** Last >25d scheduled warning message shown per chat. */
@@ -500,6 +510,8 @@ export class SpidergramDesktopRuntime {
     checkedOnce: false,
   };
   private startupUpdateScheduled = false;
+  /** Stores that decide whether and with which key a message may be sent. */
+  private readonly plaintextRuleStores: ReadonlyArray<Pick<SpiderKeyStore, 'isSaved' | 'whenSaved'>>;
   private readonly backfillRunning = new Set<string>();
   private readonly syncChannels = new Map<string, BroadcastChannel>();
   private readonly syncSenderId = `rt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
@@ -676,6 +688,7 @@ export class SpidergramDesktopRuntime {
       },
     });
 
+    this.plaintextRuleStores = [this.keyStore, this.auto, this.securityPrefs];
     this.v2.attachSystemLifecycleListeners();
 
     this.circle.setTransport({
@@ -936,6 +949,7 @@ export class SpidergramDesktopRuntime {
   isExplicitlyPlain(ownerUid: bigint, dialogId: bigint, topicId = 0n): boolean {
     if (ownerUid === 0n || dialogId === 0n || !isSupportedSpiderDialog(ownerUid, dialogId)) return true;
     if (!this.initialized || !this.v2.isAccountLoadedSync(ownerUid)) return false;
+    if (this.plaintextRuleStores.some((store) => !store.isSaved(ownerUid))) return false;
     if (!this.isEncryptedOrWaitingDialog(ownerUid, dialogId)) {
       return !this.auto.waitsForKey(
         ownerUid,
@@ -1069,13 +1083,21 @@ export class SpidergramDesktopRuntime {
   private async refreshBeforePlaintextCheck(): Promise<void> {
     const ownerUid = this.currentUserId;
     // Before the first load everything is blocked anyway, and waiting for it would hold up the interface
-    if (!this.v2.isStandbyOrAcquiringSync(ownerUid)) return;
+    if (!this.v2.isStandbyOrAcquiringSync(ownerUid)) {
+      if (this.v2.isLeader(ownerUid)) await this.waitForSavedState(ownerUid);
+      return;
+    }
     try {
       await this.v2.ensureAccountLoaded(ownerUid);
       await this.reloadSharedStoresFromDisk(ownerUid);
     } catch {
       // `shouldBlockPlaintext` blocks while the state is unknown
     }
+  }
+
+  /** A key or a rule that is still being saved could disappear after a restart, so sending waits for it. */
+  private async waitForSavedState(ownerUid: bigint): Promise<void> {
+    await Promise.allSettled(this.plaintextRuleStores.map((store) => store.whenSaved(ownerUid)));
   }
 
   private scheduleCoalescedStandbyReload(ownerUid: bigint, archiveChanged: boolean): void {
@@ -1208,6 +1230,7 @@ export class SpidergramDesktopRuntime {
         wireHex,
         senderId: rec.senderId,
         date: rec.date,
+        viewOnce: false,
         result,
       }]);
     }
@@ -1753,6 +1776,10 @@ export class SpidergramDesktopRuntime {
     return this.backup.estimateBackup(this.currentUserId);
   }
 
+  private standbyText(ownerUid: bigint): string {
+    return this.v2.isAccountUnreadableSync(ownerUid) ? V2_TEXT_ACCOUNT_UNREADABLE : V2_TEXT_STANDBY_BLOCKED;
+  }
+
   /** Waits for the account to be opened; false in a window that may not change it. */
   private async ownsAccount(ownerUid: bigint): Promise<boolean> {
     await this.v2.ensureAccountLoaded(ownerUid);
@@ -1769,7 +1796,7 @@ export class SpidergramDesktopRuntime {
         totalBytes: 0,
         partsCount: 0,
         parts: [],
-        error: V2_TEXT_STANDBY_BLOCKED,
+        error: this.standbyText(this.currentUserId),
       };
     }
     const res = await this.backup.createBackup(this.currentUserId, this.makeBackupHost(), { manual });
@@ -1786,7 +1813,7 @@ export class SpidergramDesktopRuntime {
     if (!await this.ownsAccount(uid)) {
       return {
         ok: false,
-        errorMessage: V2_TEXT_STANDBY_BLOCKED,
+        errorMessage: this.standbyText(uid),
         recordsImported: 0,
         settingsRestored: 0,
         verifiedDevicesRestored: 0,
@@ -2107,6 +2134,7 @@ export class SpidergramDesktopRuntime {
     myFullCode: string;
     showCodeFormatNotice: boolean;
     isStandbyWindow: boolean;
+    standbyText: string;
   } {
     const uid = this.currentUserId;
     const chats = this.listEnabledWebChats();
@@ -2147,6 +2175,7 @@ export class SpidergramDesktopRuntime {
     }
     return {
       isStandbyWindow: uid !== 0n && this.v2.isStandbyOrAcquiringSync(uid),
+      standbyText: this.standbyText(uid),
       headline,
       needsAttention,
       pendingTotal,
@@ -2235,6 +2264,7 @@ export class SpidergramDesktopRuntime {
       upgradeStatus,
       showCodeFormatNotice: upgradeStatus.showCodeFormatNotice || (uid !== 0n && this.v2.hasCodeFormatNoticeSync(uid)),
       isStandbyWindow,
+      standbyText: this.standbyText(uid),
       hasSendableKey,
       waitsForKey,
       canSendAdminHistory30d,
@@ -2457,7 +2487,7 @@ export class SpidergramDesktopRuntime {
       return { ok: false };
     }
     if (!await this.ownsAccount(uid)) {
-      return { ok: false, message: V2_TEXT_STANDBY_BLOCKED };
+      return { ok: false, message: this.standbyText(uid) };
     }
     this.dialogToWebChat.set(`${uid}:${dialogId}`, webChatId);
 
@@ -2616,7 +2646,7 @@ export class SpidergramDesktopRuntime {
       return { ok: false, message: 'Запрет копирования доступен только в личных чатах.' };
     }
     if (!await this.ownsAccount(uid)) {
-      return { ok: false, message: V2_TEXT_STANDBY_BLOCKED };
+      return { ok: false, message: this.standbyText(uid) };
     }
     const currentlyByMe = this.noCopy.byMe(uid, dialogId);
     const nextOn = !currentlyByMe;
@@ -3435,11 +3465,12 @@ export class SpidergramDesktopRuntime {
     if (!isLeader) {
       await this.reloadSharedStoresFromDisk(ownerUid).catch(() => undefined);
     }
+    await this.waitForSavedState(ownerUid);
     if (this.isExplicitlyPlain(ownerUid, dialogId, topicId)) {
       return { mode: 'plain' };
     }
     if (!isLeader) {
-      throw new SpiderBlockedSendError('standby', V2_TEXT_STANDBY_BLOCKED);
+      throw new SpiderBlockedSendError('standby', this.standbyText(ownerUid));
     }
     const isV2 = this.v2.isV2ChatSync(ownerUid, dialogId);
     const hasV2Epochs = this.v2.hasLiveV2EpochsSync(ownerUid, dialogId);
@@ -3563,7 +3594,7 @@ export class SpidergramDesktopRuntime {
         // keep it sealed under the source chat's key/epoch with CONTEXT_FORWARD (matches Android SpiderForward).
         if (this.v2.isV2ChatSync(this.currentUserId, fromDialogId) || this.v2.hasLiveV2EpochsSync(this.currentUserId, fromDialogId)) {
           if (!this.v2.isLeader(this.currentUserId)) {
-            throw new SpiderBlockedSendError('standby', V2_TEXT_STANDBY_BLOCKED);
+            throw new SpiderBlockedSendError('standby', this.standbyText(this.currentUserId));
           }
           const ready = await this.v2.ensureEpochForSend(this.currentUserId, fromDialogId);
           if (ready !== 'SENDABLE') {
@@ -3574,8 +3605,9 @@ export class SpidergramDesktopRuntime {
           }
           sendTarget = { mode: 'v2', dialogId: fromDialogId };
         } else {
+          await this.waitForSavedState(this.currentUserId);
           const srcKey = this.keyStore.keysForChat(this.currentUserId, fromDialogId)[0];
-          if (!srcKey) {
+          if (!srcKey || !this.keyStore.isSaved(this.currentUserId)) {
             throw new Error('Spidergram: нет ключа исходного чата для защищённой пересылки');
           }
           sendTarget = { mode: 'v1', dialogId: fromDialogId, key: srcKey };
@@ -4981,7 +5013,7 @@ export class SpidergramDesktopRuntime {
 
     const blob = new Blob([plainBytes.slice().buffer], { type: meta.mime });
     this.decryptedMediaCache.set(meta.mediaUrl, { blob, mimeType: meta.mime });
-    if (meta.wireHex && this.currentUserId !== 0n) {
+    if (meta.wireHex && !meta.viewOnce && this.currentUserId !== 0n) {
       this.archive.putMediaFile(this.currentUserId, meta.wireHex, meta.fileName || 'file', meta.mime, plainBytes).catch((err) => {
         this.reportArchiveError(this.currentUserId, 'putMediaFile', err);
       });
@@ -5805,14 +5837,21 @@ export class SpidergramDesktopRuntime {
     }
   }
 
-  /** Shows a placeholder and asks the window that owns the account to decrypt and archive the message. */
-  private waitForLeaderToDecrypt(ownerUid: bigint, msg: ApiMessage, wireHex: string, viewOnce: boolean): void {
+  /** Must be called before the content is replaced with a placeholder. */
+  private rememberPendingMessage(msg: ApiMessage, wireHex: string, viewOnce: boolean): void {
     this.pendingUnknownMsgByWire.set(wireHex, {
       chatId: msg.chatId,
       msgId: msg.id,
       isOutgoing: Boolean(msg.isOutgoing),
       replyInfo: msg.replyInfo?.type === 'message' ? msg.replyInfo : undefined,
+      content: msg.content,
+      viewOnce,
     });
+  }
+
+  /** Shows a placeholder and asks the window that owns the account to decrypt and archive the message. */
+  private waitForLeaderToDecrypt(ownerUid: bigint, msg: ApiMessage, wireHex: string, viewOnce: boolean): void {
+    this.rememberPendingMessage(msg, wireHex, viewOnce);
     // View-once messages are never archived, so the owner window could not hand the text back
     if (!viewOnce) void this.passToLeader(ownerUid, msg).catch(() => undefined);
     msg.content = { text: { text: V2_TEXT_WAITING_KEY } };
@@ -5965,6 +6004,7 @@ export class SpidergramDesktopRuntime {
     }
 
     if (res.status === 'UNKNOWN_EPOCH') {
+      this.rememberPendingMessage(msg, wid, viewOnce);
       msg.content = { text: { text: V2_TEXT_WAITING_KEY } };
       this.msgMeta.set(`${msg.chatId}:${msg.id}`, {
         encrypted: true,
@@ -5972,12 +6012,6 @@ export class SpidergramDesktopRuntime {
         wireId: wid,
         trustedLock: false,
         viewOnce,
-      });
-      this.pendingUnknownMsgByWire.set(wid, {
-        chatId: msg.chatId,
-        msgId: msg.id,
-        isOutgoing: Boolean(msg.isOutgoing),
-        replyInfo: msg.replyInfo?.type === 'message' ? msg.replyInfo : undefined,
       });
       void this.v2.onUnknownEpoch(
         ownerUid,
@@ -6053,6 +6087,7 @@ export class SpidergramDesktopRuntime {
       msg.content = content;
       if (mediaMeta) {
         mediaMeta.wireHex = wid;
+        mediaMeta.viewOnce = viewOnce;
         this.mediaMeta.set(mediaMeta.mediaUrl, mediaMeta);
       }
       this.applyExtras(msg, desc.extras, ownerUid, dialogId, wChat, senderUid, meta);
@@ -6091,11 +6126,12 @@ export class SpidergramDesktopRuntime {
         date: item.date,
         isOutgoing: tracked?.isOutgoing ?? (item.senderId === ownerUid),
         senderId: item.senderId.toString(),
-        content: { text: { text: '' } },
+        content: { ...tracked?.content, text: { text: '' } },
         replyInfo: tracked?.replyInfo,
       };
       const ok = this.applyV2RecvResultToMessage(
-        synth, ownerUid, dialogId, item.senderId, '', item.wireHex, item.result, false, undefined, false,
+        synth, ownerUid, dialogId, item.senderId, '', item.wireHex, item.result, false, undefined,
+        tracked?.viewOnce || item.viewOnce,
       );
       if (ok) {
         this.emitUpdate?.({
@@ -6199,6 +6235,7 @@ export class SpidergramDesktopRuntime {
       if (cached) {
         return this.applyV2RecvResultToMessage(msg, ownerUid, dialogId, senderUid, rawText, wid, cached, false, relayInfo, viewOnce);
       }
+      const liveCopy: ApiMessage = { ...msg, content: { ...msg.content } };
       // Show clean non-ciphertext placeholder immediately, then decrypt + atomically commit in rt.enqueue and emit updateMessage
       msg.content = { text: { text: V2_TEXT_WAITING_KEY } };
       this.msgMeta.set(`${msg.chatId}:${msg.id}`, {
@@ -6208,10 +6245,6 @@ export class SpidergramDesktopRuntime {
         trustedLock: false,
         viewOnce,
       });
-      const liveCopy: ApiMessage = {
-        ...msg,
-        content: { ...msg.content, text: { text: rawText } },
-      };
       const asyncP = this.decryptApiMessageAsync(liveCopy, relayInfo).then((ok) => {
         if (ok) {
           msg.content = liveCopy.content;
@@ -6357,6 +6390,7 @@ export class SpidergramDesktopRuntime {
       msg.content = content;
       if (mediaMeta) {
         mediaMeta.wireHex = wid;
+        mediaMeta.viewOnce = viewOnce;
         this.mediaMeta.set(mediaMeta.mediaUrl, mediaMeta);
       }
       this.applyExtras(msg, desc.extras, ownerUid, dialogId, wChat, senderUid, meta);

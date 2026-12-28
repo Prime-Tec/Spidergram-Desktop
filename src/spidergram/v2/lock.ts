@@ -113,6 +113,9 @@ export function createMemoryAccountLockProvider(): AccountLockProvider {
   };
 }
 
+const STANDBY_POLL_MS = 2000;
+const STANDBY_POLL_MAX_MS = 60_000;
+
 export class AccountCoreLock {
   readonly instanceId: string;
   private held = false;
@@ -121,7 +124,9 @@ export class AccountCoreLock {
   private channel?: BroadcastChannel;
   private unloadHandler?: () => void;
   private isWaitingForWebLock = false;
-  private standbyRetryTimer?: ReturnType<typeof setInterval>;
+  private isOwnedElsewhere = false;
+  private failedTakeovers = 0;
+  private standbyRetryTimer?: ReturnType<typeof setTimeout>;
 
   constructor(
     readonly ownerUid: bigint,
@@ -136,6 +141,11 @@ export class AccountCoreLock {
     return this.held && !this.closed;
   }
 
+  /** False when nobody owns the account, for example because its data could not be read here. */
+  isHeldElsewhere(): boolean {
+    return this.isOwnedElsewhere && !this.held;
+  }
+
   /**
    * Attempts immediate acquisition. If another window/process currently owns this account's core,
    * returns `false` and automatically enters standby takeover mode so leadership transfers the
@@ -147,6 +157,7 @@ export class AccountCoreLock {
 
     const webName = `spidergram-v2-core-${this.ownerUid.toString()}`;
     const releaseWeb = await this.provider.acquireWebLock(webName, true);
+    this.isOwnedElsewhere = !releaseWeb;
     if (releaseWeb && await this.completeAcquisition(releaseWeb)) return true;
 
     // Another window or process currently owns the v2 core: start passive takeover watcher
@@ -164,11 +175,15 @@ export class AccountCoreLock {
     const hasProcessLock = await this.provider.acquireProcessLock(this.ownerUid, this.instanceId).catch(() => false);
     if (!hasProcessLock || this.closed) {
       if (hasProcessLock) await this.releaseProcessLock();
+      this.isOwnedElsewhere = !hasProcessLock;
+      // Only the poll notices when another process lets the account go, so it must be quick again
+      if (!hasProcessLock) this.failedTakeovers = 0;
       releaseWeb();
       return false;
     }
     this.clearStandbyTimer();
     this.releaseWebLock = releaseWeb;
+    this.isOwnedElsewhere = false;
     this.held = true;
     this.attachLifecycleListeners();
     this.onLeadershipChanged?.(true);
@@ -182,13 +197,7 @@ export class AccountCoreLock {
   private startStandbyTakeover(webName: string): void {
     if (this.closed) return;
     // 1. Wait on blocking Web Lock so takeover is instant when sibling tab/window closes
-    if (!this.isWaitingForWebLock) {
-      this.isWaitingForWebLock = true;
-      void this.provider.acquireWebLock(webName, false).then(async (releaseWeb) => {
-        this.isWaitingForWebLock = false;
-        if (releaseWeb && !await this.completeAcquisition(releaseWeb)) this.ensureStandbyPoll(webName);
-      });
-    }
+    this.waitForWebLock(webName);
     // 2. Also listen on BroadcastChannel for explicit release notifications
     if (typeof BroadcastChannel !== 'undefined' && !this.channel) {
       try {
@@ -205,22 +214,36 @@ export class AccountCoreLock {
     this.ensureStandbyPoll(webName);
   }
 
+  private waitForWebLock(webName: string): void {
+    if (this.isWaitingForWebLock) return;
+    this.isWaitingForWebLock = true;
+    void this.provider.acquireWebLock(webName, false).then(async (releaseWeb) => {
+      this.isWaitingForWebLock = false;
+      if (releaseWeb && !await this.completeAcquisition(releaseWeb)) this.ensureStandbyPoll(webName);
+    });
+  }
+
   private ensureStandbyPoll(webName: string): void {
     if (this.standbyRetryTimer || this.closed || this.held) return;
-    this.standbyRetryTimer = setInterval(() => {
-      if (this.closed || this.held) {
-        this.clearStandbyTimer();
-        return;
-      }
-      void this.provider.acquireWebLock(webName, true).then((releaseWeb) => (
-        releaseWeb && this.completeAcquisition(releaseWeb)
-      ));
-    }, 2000);
+    // Every failed takeover rereads the whole account, so the pause grows with each of them
+    const delay = Math.min(STANDBY_POLL_MS * 2 ** Math.max(0, this.failedTakeovers - 1), STANDBY_POLL_MAX_MS);
+    this.standbyRetryTimer = setTimeout(() => {
+      this.standbyRetryTimer = undefined;
+      if (this.closed || this.held) return;
+      void this.provider.acquireWebLock(webName, true).then(async (releaseWeb) => {
+        if (releaseWeb) {
+          await this.completeAcquisition(releaseWeb);
+        } else {
+          this.isOwnedElsewhere = true;
+          this.waitForWebLock(webName);
+        }
+      }).finally(() => this.ensureStandbyPoll(webName));
+    }, delay);
   }
 
   private clearStandbyTimer(): void {
     if (this.standbyRetryTimer) {
-      clearInterval(this.standbyRetryTimer);
+      clearTimeout(this.standbyRetryTimer);
       this.standbyRetryTimer = undefined;
     }
   }
@@ -234,10 +257,16 @@ export class AccountCoreLock {
     window.addEventListener('unload', this.unloadHandler);
   }
 
+  /** Must be called once the state of the account was read after the lock had been granted. */
+  confirmTakeover(): void {
+    this.failedTakeovers = 0;
+  }
+
   /** Gives the account back after a failed takeover and keeps trying to get it later. */
   async stepDownToStandby(): Promise<void> {
     if (this.closed || !this.held) return;
     this.held = false;
+    this.failedTakeovers++;
     const releaseWeb = this.releaseWebLock;
     this.releaseWebLock = undefined;
     // The process lock goes first, otherwise the next window gets the web lock but is refused by the process lock

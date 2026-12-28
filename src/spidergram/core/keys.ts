@@ -297,7 +297,7 @@ export class SpiderKeyStore extends AccountSlotStore<AccountRecord> {
     ignorePlainOverrides = false,
   ): SpiderChatKey | undefined {
     const rec = this.accounts.get(ownerUid);
-    if (!rec) return undefined;
+    if (!rec || !this.isSaved(ownerUid)) return undefined;
     const chat = rec.chats.get(dialogId);
     if (!chat || chat.keys.length === 0) return undefined;
     if (!ignorePlainOverrides) {
@@ -482,43 +482,42 @@ export class SpiderKeyStore extends AccountSlotStore<AccountRecord> {
   }
 
   async pruneExpired(targetOwnerUid?: bigint): Promise<boolean> {
-    return this.enqueueOp(() => this.pruneExpiredLocked(targetOwnerUid));
-  }
-
-  private async pruneExpiredLocked(targetOwnerUid?: bigint): Promise<boolean> {
-    const cutoff = this.now() - SPIDER_KEY_KEEP_SECONDS;
+    const ownerUids = targetOwnerUid === undefined ? [...this.accounts.keys()] : [targetOwnerUid];
     let anyChanged = false;
-    for (const [ownerUid, rec] of this.accounts.entries()) {
-      if (targetOwnerUid !== undefined && ownerUid !== targetOwnerUid) continue;
-      if (!this.canWrite(ownerUid)) continue;
-      let accountChanged = false;
-      for (const [dialogId, chat] of rec.chats.entries()) {
-        if (chat.keys.length <= 1) continue;
-        if (this.pruneGuard && !this.pruneGuard(ownerUid, dialogId)) continue;
-        // Always keep newest key (index 0) AND the newest sendable (non-readOnly) key
-        const kept: SpiderChatKey[] = [];
-        let keptSendable = false;
-        for (let i = 0; i < chat.keys.length; i++) {
-          const k = chat.keys[i];
-          const isSendable = !rec.readOnly.has(k.keyId);
-          const keepNewestSendable = isSendable && !keptSendable;
-          if (i > 0 && !keepNewestSendable && k.created < cutoff) {
-            rec.byId.delete(k.keyId);
-            rec.readOnly.delete(k.keyId);
-            rec.pruned.add(k.keyId);
-            accountChanged = true;
-          } else {
-            kept.push(k);
-            if (isSendable) keptSendable = true;
-          }
-        }
-        chat.keys = kept;
-      }
-      if (accountChanged) {
-        anyChanged = true;
-        await this.persistAccountLocked(ownerUid);
-      }
+    for (const ownerUid of ownerUids) {
+      if (await this.enqueueWrite(ownerUid, false, () => this.pruneExpiredLocked(ownerUid))) anyChanged = true;
     }
     return anyChanged;
+  }
+
+  private async pruneExpiredLocked(ownerUid: bigint): Promise<boolean> {
+    const cutoff = this.now() - SPIDER_KEY_KEEP_SECONDS;
+    const rec = this.accounts.get(ownerUid);
+    if (!rec) return false;
+    let accountChanged = false;
+    for (const [dialogId, chat] of rec.chats.entries()) {
+      if (chat.keys.length <= 1) continue;
+      if (this.pruneGuard && !this.pruneGuard(ownerUid, dialogId)) continue;
+      // Always keep newest key (index 0) AND the newest sendable (non-readOnly) key
+      const kept: SpiderChatKey[] = [];
+      let keptSendable = false;
+      for (let i = 0; i < chat.keys.length; i++) {
+        const k = chat.keys[i];
+        const isSendable = !rec.readOnly.has(k.keyId);
+        const keepNewestSendable = isSendable && !keptSendable;
+        if (i > 0 && !keepNewestSendable && k.created < cutoff) {
+          rec.byId.delete(k.keyId);
+          rec.readOnly.delete(k.keyId);
+          rec.pruned.add(k.keyId);
+          accountChanged = true;
+        } else {
+          kept.push(k);
+          if (isSendable) keptSendable = true;
+        }
+      }
+      chat.keys = kept;
+    }
+    if (accountChanged) await this.persistAccountLocked(ownerUid);
+    return accountChanged;
   }
 }

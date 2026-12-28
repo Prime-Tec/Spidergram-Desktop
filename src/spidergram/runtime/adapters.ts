@@ -440,6 +440,8 @@ export interface SpiderEncryptedMediaMeta {
   readonly partLocalId?: string;
   /** Archive record wireId hex (links decrypted file to encrypted IndexedDB archive media store). */
   wireHex?: string;
+  /** The decrypted file must not be stored. */
+  viewOnce?: boolean;
   readonly stickerHasEffect?: boolean;
 }
 

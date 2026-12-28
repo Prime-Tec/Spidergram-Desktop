@@ -139,6 +139,7 @@ export interface V2DecryptedPendingItem {
   readonly wireHex: string;
   readonly senderId: bigint;
   readonly date: number;
+  readonly viewOnce: boolean;
   readonly result: V2RecvResult;
 }
 
@@ -521,6 +522,13 @@ export class SpiderV2Manager {
     return Boolean(rt && !rt.forgotten && rt.initialized && !rt.isActiveLeader());
   }
 
+  /** True when this window could not take the account over although no other window owns it. */
+  isAccountUnreadableSync(ownerUid: bigint): boolean {
+    const rt = this.runtimes.get(ownerUid);
+    return Boolean(rt && !rt.forgotten && rt.initialized && rt.leadershipState === 'standby'
+      && !rt.lock.isHeldElsewhere());
+  }
+
   /** False while the state is unknown: before the first load, while taking the account over, after a failed read. */
   isAccountLoadedSync(ownerUid: bigint): boolean {
     if (ownerUid === 0n) return false;
@@ -632,6 +640,7 @@ export class SpiderV2Manager {
       if (rt.forgotten || !rt.lock.isLeader()) throw new Error('account lock lost');
       rt.isStateFresh = true;
       rt.leadershipState = 'leader';
+      rt.lock.confirmTakeover();
     } catch {
       rt.leaveLeadership();
       await rt.lock.stepDownToStandby();
@@ -2741,6 +2750,7 @@ export class SpiderV2Manager {
           wireHex: pending[i].wireHex,
           senderId: pending[i].senderId,
           date: pending[i].date,
+          viewOnce: pending[i].viewOnce,
           result,
         });
       }

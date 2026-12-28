@@ -97,7 +97,7 @@ const SpiderSecurityModal = ({ onClose }: OwnProps) => {
 
         {summary.isStandbyWindow && (
           <div className="spider-notice is-warn">
-            Ключ активен в другом окне приложения. Настройки защиты можно изменить только в основном окне.
+            {`${summary.standbyText}. Изменить настройки защиты здесь нельзя.`}
           </div>
         )}
 

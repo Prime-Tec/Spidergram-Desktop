@@ -39,6 +39,7 @@ import type {
 import type { UniversalMessage } from './messages';
 
 import { buildPageAudioById } from '../../../global/helpers/buildPageAudioById';
+import { looksEncrypted } from '../../../spidergram/core/codec';
 import { addTimestampEntities } from '../../../util/dates/timestamp';
 import { buildCollectionByKey, pick } from '../../../util/iteratees';
 import { toJSNumber } from '../../../util/numbers';
@@ -90,6 +91,15 @@ export function buildMessageContent(
     content = {
       ...content,
       richMessage,
+    };
+  }
+
+  // An encrypted file is shown by its own description, so its container and timer are kept whatever the file is
+  if (mtpMessage.media instanceof GramJs.MessageMediaDocument && mtpMessage.media.ttlSeconds !== undefined
+    && looksEncrypted(mtpMessage.message)) {
+    content = {
+      document: buildDocumentFromMedia(mtpMessage.media),
+      ttlSeconds: mtpMessage.media.ttlSeconds,
     };
   }
 

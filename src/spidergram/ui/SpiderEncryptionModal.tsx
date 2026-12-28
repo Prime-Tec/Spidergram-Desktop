@@ -78,10 +78,10 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
     return spidergramRuntime.subscribeUi(sync);
   }, [chatId, threadId]);
 
-  /** Settings belong to the window that owns the account, so elsewhere the click only explains where to go. */
+  /** Settings belong to the window that owns the account, so elsewhere the click only explains the refusal. */
   const isBlockedInStandby = () => {
     if (!state.isStandbyWindow) return false;
-    setStatusMsg('Перейдите в основное окно приложения: изменить это можно только там.');
+    setStatusMsg(state.standbyText);
     return true;
   };
 
@@ -261,8 +261,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
 
         {state.isStandbyWindow && (
           <div className="spider-notice is-warn">
-            Ключ активен в другом окне приложения. Отправка защищённых сообщений
-            и настройки защиты доступны в основном окне.
+            {`${state.standbyText}. Отправка защищённых сообщений и настройки защиты здесь недоступны.`}
           </div>
         )}
 

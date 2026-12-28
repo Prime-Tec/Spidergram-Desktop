@@ -45,6 +45,8 @@ function withSharedSlotLock<T>(slot: string, task: () => Promise<T>): Promise<T>
 
 export abstract class AccountSlotStore<T> {
   private readonly readableAccounts = new Map<bigint, boolean>();
+  /** Accounts whose live state holds a change that did not reach the disk. */
+  private readonly unsavedAccounts = new Set<bigint>();
   private hasLoadedAll = false;
   private writeGuard?: (ownerUid: bigint) => boolean;
   private onMutated?: (ownerUid: bigint) => void;
@@ -92,7 +94,7 @@ export abstract class AccountSlotStore<T> {
     return this.enqueueOp(async () => {
       if (!this.canWrite(ownerUid)) return fallback;
       await this.loadAccountLocked(ownerUid);
-      return task();
+      return this.runChangeLocked(ownerUid, task);
     });
   }
 
@@ -101,7 +103,30 @@ export abstract class AccountSlotStore<T> {
     return this.enqueueOp(async () => {
       if (!this.canWrite(ownerUid)) throw new Error('standby');
       await this.loadAccountLocked(ownerUid);
-      return task();
+      return this.runChangeLocked(ownerUid, task);
+    });
+  }
+
+  /** Returns to the saved state when a change fails. */
+  protected async runChangeLocked<R>(ownerUid: bigint, task: () => Promise<R>): Promise<R> {
+    try {
+      return await task();
+    } catch (err) {
+      this.unsavedAccounts.add(ownerUid);
+      await this.loadAccountLocked(ownerUid, true).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  /** False from a failed change until the disk is read again; meanwhile nothing may be sent by the live state. */
+  isSaved(ownerUid: bigint): boolean {
+    return !this.unsavedAccounts.has(ownerUid);
+  }
+
+  /** Waits for the queued changes and rereads the disk if one of them failed. */
+  whenSaved(ownerUid: bigint): Promise<void> {
+    return this.enqueueOp(async () => {
+      if (!this.isSaved(ownerUid)) await this.loadAccountLocked(ownerUid, true);
     });
   }
 
@@ -156,6 +181,7 @@ export abstract class AccountSlotStore<T> {
     }
     this.applyAccount(ownerUid, account);
     this.readableAccounts.set(ownerUid, true);
+    this.unsavedAccounts.delete(ownerUid);
   }
 
   private async readShared(): Promise<JsonObject | undefined> {
@@ -222,6 +248,7 @@ export abstract class AccountSlotStore<T> {
     return this.enqueueOp(async () => {
       this.applyAccount(ownerUid, undefined);
       this.readableAccounts.delete(ownerUid);
+      this.unsavedAccounts.delete(ownerUid);
       // The shared slot goes first, otherwise an interrupted erase would bring its older copy back
       const sharedError = await this.clearSharedLocked(ownerUid).then(() => undefined, (err: Error) => err);
       await this.backend.remove(this.accountSlot(ownerUid));

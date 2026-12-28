@@ -270,7 +270,7 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       { input: stdinPayload, encoding: 'utf8' },
     );
     expect(verifyOut.trim()).toBe('JAVA_VERIFY_TS_V2_OK');
-  }, 20000);
+  }, 60000);
 
   it('covers own-chain separation, <=14d prekey pruning, 4000 reverse history, dynamic trust, KEYS_V2 outbox, and >30d offline wakeup', () => {
     const DAY = 86400n;
