@@ -110,6 +110,7 @@ describe('SpidergramDesktopRuntime v1 integration', () => {
     // Initialize runtime & enable chat encryption with a deterministic key
     spidergramRuntime.setCurrentUser(ownerUid.toString());
     await spidergramRuntime.ensureLoaded();
+    await spidergramRuntime.v2.ensureAccountLoaded(ownerUid);
     await spidergramRuntime.auto.ensureIdentity(ownerUid);
     const key = await spidergramRuntime.keyStore.generate(ownerUid, peerUid);
     const wChat = wireChatId(ownerUid, peerUid);
@@ -482,6 +483,7 @@ describe('SpidergramDesktopRuntime v1 integration', () => {
 
     spidergramRuntime.setCurrentUser(ownerUid.toString());
     await spidergramRuntime.ensureLoaded();
+    await spidergramRuntime.v2.ensureAccountLoaded(ownerUid);
     await spidergramRuntime.auto.ensureIdentity(ownerUid);
     await spidergramRuntime.keyStore.generate(ownerUid, peerUid);
     spidergramRuntime.onWorkerUpdate({

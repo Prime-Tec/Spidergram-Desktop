@@ -147,17 +147,22 @@ pub fn spider_store_load(app: AppHandle, slot: String) -> Result<Option<String>,
   Ok(Some(text))
 }
 
+fn save_protected_slot_at(path: &Path, value: &str) -> Result<(), String> {
+  let protected = protect(value.as_bytes())?;
+  let tmp = path.with_extension("dpapi.tmp");
+  {
+    let mut f = File::create(&tmp).map_err(|e| format!("create tmp failed: {e}"))?;
+    f.write_all(&protected).map_err(|e| format!("write tmp failed: {e}"))?;
+    f.sync_all().map_err(|e| format!("sync tmp failed: {e}"))?;
+  }
+  fs::rename(&tmp, path).map_err(|e| format!("rename failed: {e}"))?;
+  Ok(())
+}
+
 #[tauri::command]
 pub fn spider_store_save(app: AppHandle, slot: String, value: String) -> Result<(), String> {
   let path = slot_path(&app, &slot)?;
-  let protected = protect(value.as_bytes())?;
-  let tmp = path.with_extension("dpapi.tmp");
-  fs::write(&tmp, &protected).map_err(|e| format!("write tmp failed: {e}"))?;
-  if path.exists() {
-    let _ = fs::remove_file(&path);
-  }
-  fs::rename(&tmp, &path).map_err(|e| format!("rename failed: {e}"))?;
-  Ok(())
+  save_protected_slot_at(&path, &value)
 }
 
 #[tauri::command]
@@ -345,6 +350,28 @@ mod tests {
     }
     let lock_path = tmp_dir.join(format!("account_{uid}.lock"));
     assert!(open_exclusive_lock_file(&lock_path).is_ok());
+    let _ = fs::remove_dir_all(&tmp_dir);
+  }
+
+  #[test]
+  fn save_protected_slot_replaces_existing_file_atomically() {
+    let tmp_dir = std::env::temp_dir().join(format!("spider_dpapi_slot_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let slot_file = tmp_dir.join("spider_keys_v2_1001.dpapi");
+
+    save_protected_slot_at(&slot_file, "{\"v\":1}").unwrap();
+    let raw1 = fs::read(&slot_file).unwrap();
+    assert_eq!(String::from_utf8(unprotect(&raw1).unwrap()).unwrap(), "{\"v\":1}");
+
+    save_protected_slot_at(&slot_file, "{\"v\":2,\"k\":\"updated\"}").unwrap();
+    let raw2 = fs::read(&slot_file).unwrap();
+    assert_eq!(
+      String::from_utf8(unprotect(&raw2).unwrap()).unwrap(),
+      "{\"v\":2,\"k\":\"updated\"}"
+    );
+    assert!(!slot_file.with_extension("dpapi.tmp").exists());
+
     let _ = fs::remove_dir_all(&tmp_dir);
   }
 }

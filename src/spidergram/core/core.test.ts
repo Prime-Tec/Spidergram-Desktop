@@ -445,7 +445,7 @@ describe('Spidergram desktop core', () => {
     await caps.load();
     const other = deviceKey(2002n, 99n);
     expect(caps.canPack(1001n, -100555n, [other])).toBe(false);
-    await caps.note(2002n, 99n, 3);
+    await caps.note(2002n, 99n, 3, 1001n);
     expect(caps.canPack(1001n, -100555n, [other])).toBe(true);
     expect(caps.everybodyHas([other], CAPS_PACK)).toBe(true);
     expect(caps.everybodyHas([other], CAPS_NO_COPY)).toBe(true);

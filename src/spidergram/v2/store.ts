@@ -122,16 +122,15 @@ function preKeySlotPrefix(ownerUid: bigint): string {
 
 export class SpiderV2Store implements V2Storage {
   private archiveKey?: Uint8Array;
-  private loaded = false;
 
   // Committed hot RAM mirrors (loaded once from IndexedDB + DPAPI on init)
   private deviceMeta?: Uint8Array;
-  private readonly preKeys = new Map<number, Uint8Array>();
-  private readonly chats = new Map<string, Uint8Array>();
-  private readonly epochKeys = new Map<string, V2EpochKeyRow>();
-  private readonly sentCache = new Map<string, { dialogId: bigint; wire: string; epochHex?: string; createdAt: number }>();
-  private readonly pendingWires = new Map<string, V2PendingWire>();
-  private readonly meta = new Map<string, string>();
+  private preKeys = new Map<number, Uint8Array>();
+  private chats = new Map<string, Uint8Array>();
+  private epochKeys = new Map<string, V2EpochKeyRow>();
+  private sentCache = new Map<string, { dialogId: bigint; wire: string; epochHex?: string; createdAt: number }>();
+  private pendingWires = new Map<string, V2PendingWire>();
+  private meta = new Map<string, string>();
 
   // Per-call archive context + pending sync->async commit batches
   private singleContext?: V2ArchiveWriteContext;
@@ -168,43 +167,35 @@ export class SpiderV2Store implements V2Storage {
     this.batchContexts.clear();
   }
 
-  isLoaded(): boolean {
-    return this.loaded;
-  }
-
-  /** Loads archive records, v2 snapshot from IndexedDB, and all DPAPI pre-key slots into RAM. */
-  async load(): Promise<void> {
-    if (this.loaded) return;
-    await this.archive.loadAccount(this.ownerUid);
-    this.archiveKey = await this.archive.ensureArchiveKey(this.ownerUid);
-    await this.reloadFromDisk();
-    this.loaded = true;
-  }
-
-  /** Reloads all v2 state cleanly from IndexedDB + DPAPI (used on startup, rollback, and leadership takeover). */
-  async reloadFromDisk(): Promise<void> {
-    this.archiveKey = await this.archive.ensureArchiveKey(this.ownerUid);
-    const key = this.archiveKey;
+  /** Reloads all v2 state from IndexedDB and DPAPI. The previous state stays when any part cannot be read. */
+  async reloadFromDisk(isReadOnly = false): Promise<void> {
+    const key = isReadOnly
+      ? await this.archive.findArchiveKey(this.ownerUid)
+      : await this.archive.ensureArchiveKey(this.ownerUid);
+    // The leader has not created the account storage yet
+    if (!key) return;
     const snap = await this.archive.getBackend().loadV2Snapshot(this.ownerUid);
 
-    this.deviceMeta = undefined;
-    this.preKeys.clear();
-    this.chats.clear();
-    this.epochKeys.clear();
-    this.sentCache.clear();
-    this.pendingWires.clear();
-    this.meta.clear();
+    let nextDeviceMeta: Uint8Array | undefined;
+    const nextPreKeys = new Map<number, Uint8Array>();
+    const nextChats = new Map<string, Uint8Array>();
+    const nextEpochKeys = new Map<string, V2EpochKeyRow>();
+    const nextSentCache = new Map<string, { dialogId: bigint; wire: string; epochHex?: string; createdAt: number }>();
+    const nextPendingWires = new Map<string, V2PendingWire>();
+    const nextMeta = new Map<string, string>();
 
     if (snap.deviceBlob) {
       const plain = openStoreBlob(key, 'device', this.ownerUid, undefined, snap.deviceBlob);
-      if (plain) this.deviceMeta = plain;
+      // Continuing without the device state would create a new device in place of this one
+      if (!plain) throw new Error('corrupt v2 device state');
+      nextDeviceMeta = plain;
     }
 
     for (const c of snap.chats) {
       try {
         const cid = BigInt(c.chatId);
         const plain = openStoreBlob(key, 'chat', this.ownerUid, be64(cid), c.blob);
-        if (plain) this.chats.set(c.chatId, plain);
+        if (plain) nextChats.set(c.chatId, plain);
       } catch {
         // Ignore corrupt chat id
       }
@@ -222,7 +213,7 @@ export class SpiderV2Store implements V2Storage {
           if (!msgKey) continue;
         }
         const wireId = r.wireHex ? fromHex(r.wireHex) : undefined;
-        this.epochKeys.set(r.pk, {
+        nextEpochKeys.set(r.pk, {
           chatId: cid,
           epochId: epId,
           kind: r.kind,
@@ -242,7 +233,7 @@ export class SpiderV2Store implements V2Storage {
       const scope = new TextEncoder().encode(sc.cacheKey);
       const plain = openStoreBlob(key, 'sent_cache', this.ownerUid, scope, sc.blob);
       if (plain) {
-        this.sentCache.set(sc.cacheKey, {
+        nextSentCache.set(sc.cacheKey, {
           dialogId: BigInt(sc.dialogId),
           wire: dec.decode(plain),
           epochHex: sc.epochHex,
@@ -255,7 +246,7 @@ export class SpiderV2Store implements V2Storage {
       const scope = new TextEncoder().encode(`${pw.dialogId}:${pw.wireHex}`);
       const plain = openStoreBlob(key, 'pending_wire', this.ownerUid, scope, pw.blob);
       if (plain) {
-        this.pendingWires.set(pw.pk, {
+        nextPendingWires.set(pw.pk, {
           dialogId: BigInt(pw.dialogId),
           msgId: pw.msgId,
           wireHex: pw.wireHex,
@@ -270,7 +261,7 @@ export class SpiderV2Store implements V2Storage {
     }
 
     for (const m of snap.v2Meta) {
-      this.meta.set(m.k, m.v);
+      nextMeta.set(m.k, m.v);
     }
 
     // Load all per-prekey DPAPI slots for this account
@@ -282,10 +273,19 @@ export class SpiderV2Store implements V2Storage {
         if (!Number.isInteger(idNum) || idNum <= 0) continue;
         const raw = await this.secureStore.load(slot);
         if (raw) {
-          this.preKeys.set(idNum, fromBase64(raw));
+          nextPreKeys.set(idNum, fromBase64(raw));
         }
       }
     }
+
+    this.archiveKey = key;
+    this.deviceMeta = nextDeviceMeta;
+    this.preKeys = nextPreKeys;
+    this.chats = nextChats;
+    this.epochKeys = nextEpochKeys;
+    this.sentCache = nextSentCache;
+    this.pendingWires = nextPendingWires;
+    this.meta = nextMeta;
   }
 
   /**
@@ -388,7 +388,6 @@ export class SpiderV2Store implements V2Storage {
     this.pendingWires.clear();
     this.meta.clear();
     this.pendingBatches.length = 0;
-    this.loaded = false;
 
     const prefix = preKeySlotPrefix(this.ownerUid);
     if (this.secureStore.listPrefix) {

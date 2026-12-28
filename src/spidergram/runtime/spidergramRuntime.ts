@@ -362,6 +362,18 @@ export const V2_TEXT_WAITING_KEY = '🔒 Ожидание ключа шифро�
 export const V2_TEXT_AUTHOR_UNVERIFIED = '⚠ Автор не подтверждён';
 export const V2_TEXT_KEYS_PENDING = 'Spidergram: обновляем ключ чата, сообщение отправится автоматически через пару секунд';
 export const V2_TEXT_SCHEDULED_TOO_FAR = 'Spidergram: отложенное сообщение дольше 25 дней может не открыться у получателей';
+/** Frequent changes in the main window are joined into one reread. */
+const STANDBY_RELOAD_DELAY_MS = 50;
+/** Methods that would send the text or other content of a chat to the server unencrypted. */
+const PLAINTEXT_CHECKED_METHODS = new Set<keyof Methods>([
+  'fetchWebPagePreview', 'fetchWebPage', 'fetchInlineBotResults', 'sendInlineBotResult', 'fetchPreparedInlineMessage',
+  'sendEphemeralMessage', 'sendEphemeralMessageLocal', 'sendQuickReply',
+  'composeMessageWithAI', 'composeRichMessageWithAI',
+  'uploadRichMedia', 'translateText', 'translateRichMessage', 'fetchMessageSummary', 'transcribeAudio',
+  'togglePeerTranslations', 'toggleAutoTranslation', 'searchMessagesInChat', 'forwardMessages', 'forwardApiMessages',
+  'forwardMessagesLocal', 'sendPollVote', 'appendPollAnswer', 'closePoll', 'toggleTodoCompleted', 'appendTodoList',
+  'editTodo', 'saveDraft',
+]);
 export const V2_TEXT_STANDBY_BLOCKED = 'Spidergram: ключ активен в другом окне приложения';
 export const V2_SCHEDULED_WARN_SECONDS = 25 * 86400;
 
@@ -491,7 +503,9 @@ export class SpidergramDesktopRuntime {
   private readonly backfillRunning = new Set<string>();
   private readonly syncChannels = new Map<string, BroadcastChannel>();
   private readonly syncSenderId = `rt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  private reloadingSharedStores = false;
+  private readonly pendingBroadcasts = new Map<string, { archiveChanged: boolean }>();
+  private readonly standbyReloadState = new Map<string, { running: boolean; rerun: boolean; reloadArchive: boolean }>();
+  private readonly leaderServicesActivated = new Set<string>();
 
   setPartCipherLimitForTests(bytes: bigint): void {
     this.partCipherLimitBytes = bytes > 0n ? bytes : DEFAULT_PART_CIPHER_LIMIT;
@@ -518,12 +532,11 @@ export class SpidergramDesktopRuntime {
     this.keyStore.setPruneGuard(
       (ownerUid, dialogId) => this.archive.isDialogBackfillCompleteSync(ownerUid, dialogId),
     );
-    const onLocalStoreMutated = () => {
-      if (this.currentUserId !== 0n && !this.reloadingSharedStores && this.v2.isLeader(this.currentUserId)) {
-        this.broadcastStateSync(this.currentUserId);
-      }
+    const onLocalStoreMutated = (ownerUid: bigint) => {
+      if (this.v2.isLeader(ownerUid)) this.broadcastStateSync(ownerUid);
     };
     this.keyStore.setOnMutated(onLocalStoreMutated);
+    this.noCopy.setOnMutated(onLocalStoreMutated);
     this.securityPrefs.setOnMutated(onLocalStoreMutated);
 
     this.auto = new SpiderAutoEngine(this.store, this.keyStore, this.capsStore, {
@@ -607,19 +620,35 @@ export class SpidergramDesktopRuntime {
         },
         onPendingMessagesDecrypted: (ownerUid, dialogId, items) => {
           this.handlePendingV2MessagesDecrypted(ownerUid, dialogId, items);
+          if (items.length > 0 && this.v2.isLeader(ownerUid)) {
+            this.broadcastStateSync(ownerUid, { archiveChanged: true });
+          }
         },
+        reloadAccountState: (ownerUid) => this.noCopy.reload({ ownerUid }),
+        migrateAccountState: (ownerUid) => this.noCopy.migrateAccount(ownerUid),
         onLeadershipChanged: (ownerUid, isLeader) => {
-          if (isLeader && this.telegramConnected && ownerUid === this.currentUserId) {
-            void this.v2.onTelegramConnected(ownerUid);
+          if (isLeader) {
+            this.broadcastStateSync(ownerUid);
+            void this.activateLeaderServicesForAccount(ownerUid);
+          } else {
+            this.deactivateLeaderServicesForAccount(ownerUid);
           }
           this.notifyUi();
         },
         onShutdown: () => {
           this.closeSyncChannels();
+          this.leaderServicesActivated.clear();
         },
       },
       lockProvider,
     );
+
+    const canWriteAccount = (ownerUid: bigint) => this.v2.canWriteStores(ownerUid);
+    this.keyStore.setWriteGuard(canWriteAccount);
+    this.capsStore.setWriteGuard(canWriteAccount);
+    this.securityPrefs.setWriteGuard(canWriteAccount);
+    this.auto.setWriteGuard(canWriteAccount);
+    this.noCopy.setWriteGuard(canWriteAccount);
 
     this.auto.setV2ChatGuard((ownerUid, dialogId) => this.v2.isV2ChatSync(ownerUid, dialogId));
 
@@ -743,7 +772,10 @@ export class SpidergramDesktopRuntime {
         this.initialized = true;
         this.scheduleStartupUpdateCheck();
         this.notifyUi();
-      })();
+      })().catch((err) => {
+        this.initPromise = undefined;
+        throw err;
+      });
     }
     await this.initPromise;
   }
@@ -904,7 +936,14 @@ export class SpidergramDesktopRuntime {
   isExplicitlyPlain(ownerUid: bigint, dialogId: bigint, topicId = 0n): boolean {
     if (ownerUid === 0n || dialogId === 0n || !isSupportedSpiderDialog(ownerUid, dialogId)) return true;
     if (!this.initialized || !this.v2.isAccountLoadedSync(ownerUid)) return false;
-    if (!this.isEncryptedOrWaitingDialog(ownerUid, dialogId)) return true;
+    if (!this.isEncryptedOrWaitingDialog(ownerUid, dialogId)) {
+      return !this.auto.waitsForKey(
+        ownerUid,
+        dialogId,
+        false,
+        (seq) => this.v2.isPlainConsentInvalidatedSync(ownerUid, dialogId, seq),
+      );
+    }
     const alwaysEnc = this.securityPrefs.effective(ownerUid, dialogId).alwaysEncrypt;
     if (alwaysEnc) return false;
     if (topicId > 0n && this.keyStore.isTopicPlain(ownerUid, dialogId, topicId)) return true;
@@ -923,18 +962,9 @@ export class SpidergramDesktopRuntime {
     if (!webChatId || this.currentUserId === 0n) return false;
     const dialogId = safeToSpiderDialogId(webChatId);
     if (dialogId === 0n || !isSupportedSpiderDialog(this.currentUserId, dialogId)) return false;
-    if (!this.initialized || !this.v2.isAccountLoadedSync(this.currentUserId)) return true;
     const tid = typeof threadId === 'bigint'
       ? threadId
       : (threadId && Number(threadId) > 0 ? BigInt(Number(threadId)) : 0n);
-    if (!this.isEncryptedOrWaitingDialog(this.currentUserId, dialogId)) {
-      return this.auto.waitsForKey(
-        this.currentUserId,
-        dialogId,
-        false,
-        (seq) => this.v2.isPlainConsentInvalidatedSync(this.currentUserId, dialogId, seq),
-      );
-    }
     return !this.isExplicitlyPlain(this.currentUserId, dialogId, tid);
   }
 
@@ -1027,21 +1057,57 @@ export class SpidergramDesktopRuntime {
     return this.shouldBlockPlaintext(this.openWebChatId, this.openThreadId);
   }
 
-  /** Refreshes autoEngine, keyStore, securityPrefs, archive, and standby v2 snapshot from disk. */
-  async reloadSharedStoresFromDisk(ownerUid: bigint): Promise<void> {
-    if (ownerUid === 0n) return;
-    this.reloadingSharedStores = true;
+  /** Rereads the account in a window that does not own it. When the disk cannot be read, plaintext stays blocked. */
+  async reloadSharedStoresFromDisk(ownerUid: bigint, opts?: { includeArchive?: boolean }): Promise<void> {
+    if (ownerUid === 0n || this.v2.isLeader(ownerUid)) return;
+    if (opts?.includeArchive) await this.archive.reloadAccount(ownerUid, true);
+    await this.v2.refreshStandbyState(ownerUid);
+    this.notifyUi();
+  }
+
+  /** The owner window may have enabled encryption since the last sync, so a sibling window looks at the disk first. */
+  private async refreshBeforePlaintextCheck(): Promise<void> {
+    const ownerUid = this.currentUserId;
+    // Before the first load everything is blocked anyway, and waiting for it would hold up the interface
+    if (!this.v2.isStandbyOrAcquiringSync(ownerUid)) return;
     try {
-      await this.auto.reload();
-      await this.securityPrefs.reload();
-      await this.archive.reloadAccount(ownerUid);
-      if (!this.v2.isLeader(ownerUid)) {
-        await this.v2.reloadReadOnlySnapshot(ownerUid);
-      }
-      this.notifyUi();
-    } finally {
-      this.reloadingSharedStores = false;
+      await this.v2.ensureAccountLoaded(ownerUid);
+      await this.reloadSharedStoresFromDisk(ownerUid);
+    } catch {
+      // `shouldBlockPlaintext` blocks while the state is unknown
     }
+  }
+
+  private scheduleCoalescedStandbyReload(ownerUid: bigint, archiveChanged: boolean): void {
+    const key = ownerUid.toString();
+    let st = this.standbyReloadState.get(key);
+    if (!st) {
+      st = { running: false, rerun: false, reloadArchive: false };
+      this.standbyReloadState.set(key, st);
+    }
+    if (archiveChanged) st.reloadArchive = true;
+    if (st.running) {
+      st.rerun = true;
+      return;
+    }
+    st.running = true;
+    void (async () => {
+      try {
+        do {
+          await new Promise((resolve) => {
+            setTimeout(resolve, STANDBY_RELOAD_DELAY_MS);
+          });
+          st.rerun = false;
+          const needArchive = st.reloadArchive;
+          st.reloadArchive = false;
+          if (this.v2.isLeader(ownerUid)) break;
+          await this.reloadSharedStoresFromDisk(ownerUid, { includeArchive: needArchive }).catch(() => undefined);
+          if (needArchive) await this.showArchivedPendingMessages(ownerUid);
+        } while (st.rerun && !this.v2.isLeader(ownerUid));
+      } finally {
+        st.running = false;
+      }
+    })();
   }
 
   private ensureStateSyncChannel(ownerUid: bigint): BroadcastChannel | undefined {
@@ -1054,8 +1120,17 @@ export class SpidergramDesktopRuntime {
       (ch as unknown as { unref?: () => void }).unref?.();
       ch.onmessage = (ev) => {
         if (ev.data?.sender === this.syncSenderId) return;
-        if (ev.data?.type === 'state_changed' && !this.v2.isLeader(ownerUid)) {
-          void this.reloadSharedStoresFromDisk(ownerUid);
+        const isLeader = this.v2.isLeader(ownerUid);
+        switch (ev.data?.type) {
+          case 'state_changed':
+            if (!isLeader) this.scheduleCoalescedStandbyReload(ownerUid, Boolean(ev.data.archiveChanged));
+            break;
+          case 'incoming':
+            if (isLeader) void this.processSiblingMessage(ownerUid, ev.data.message as ApiMessage);
+            break;
+          case 'archived':
+            if (!isLeader) void this.showArchivedPendingMessages(ownerUid);
+            break;
         }
       };
       this.syncChannels.set(key, ch);
@@ -1065,19 +1140,84 @@ export class SpidergramDesktopRuntime {
     }
   }
 
-  private broadcastStateSync(ownerUid: bigint): void {
-    const ch = this.ensureStateSyncChannel(ownerUid);
-    if (!ch) return;
+  private broadcastStateSync(ownerUid: bigint, opts?: { archiveChanged?: boolean }): void {
+    if (ownerUid === 0n) return;
+    const key = ownerUid.toString();
+    const existing = this.pendingBroadcasts.get(key);
+    if (existing) {
+      if (opts?.archiveChanged) existing.archiveChanged = true;
+      return;
+    }
+    const entry = { archiveChanged: Boolean(opts?.archiveChanged) };
+    this.pendingBroadcasts.set(key, entry);
+    queueMicrotask(() => {
+      this.pendingBroadcasts.delete(key);
+      const ch = this.ensureStateSyncChannel(ownerUid);
+      if (!ch) return;
+      try {
+        ch.postMessage({
+          type: 'state_changed',
+          sender: this.syncSenderId,
+          archiveChanged: entry.archiveChanged,
+        });
+      } catch {
+        // Ignore closed channel
+      }
+    });
+  }
+
+  private postToSiblings(ownerUid: bigint, data: Record<string, unknown>): void {
     try {
-      ch.postMessage({ type: 'state_changed', sender: this.syncSenderId });
+      this.ensureStateSyncChannel(ownerUid)?.postMessage({ ...data, sender: this.syncSenderId });
     } catch {
       // Ignore closed channel
+    }
+  }
+
+  /**
+   * Telegram delivers updates to one window, which is not always the one that owns the account.
+   * Keys, rules and archive records may be saved only by the owner, so it gets a copy of the original message.
+   */
+  private async passToLeader(ownerUid: bigint, msg: ApiMessage): Promise<void> {
+    const message: ApiMessage = { ...msg, content: { ...msg.content } };
+    await this.v2.ensureAccountLoaded(ownerUid);
+    if (this.v2.isLeader(ownerUid)) {
+      await this.processSiblingMessage(ownerUid, message);
+    } else {
+      this.postToSiblings(ownerUid, { type: 'incoming', message });
+    }
+  }
+
+  private async processSiblingMessage(ownerUid: bigint, msg: ApiMessage): Promise<void> {
+    if (ownerUid !== this.currentUserId) return;
+    this.handleMessageActionForV2(msg);
+    const writes: Promise<void>[] = [];
+    this.decryptApiMessageInPlace(msg, undefined, writes);
+    await Promise.allSettled(writes);
+    if (writes.length > 0) this.postToSiblings(ownerUid, { type: 'archived' });
+  }
+
+  private async showArchivedPendingMessages(ownerUid: bigint): Promise<void> {
+    for (const wireHex of Array.from(this.pendingUnknownMsgByWire.keys())) {
+      const rec = await this.archive.get(ownerUid, wireHex).catch(() => undefined);
+      const result = rec && this.v2.peekArchiveSync(ownerUid, rec.dialogId, rec.wireId);
+      if (!result) continue;
+      this.handlePendingV2MessagesDecrypted(ownerUid, rec.dialogId, [{
+        dialogId: rec.dialogId,
+        msgId: rec.msgId,
+        wireHex,
+        senderId: rec.senderId,
+        date: rec.date,
+        result,
+      }]);
     }
   }
 
   private closeSyncChannels(ownerUid?: bigint): void {
     if (ownerUid !== undefined) {
       const key = ownerUid.toString();
+      this.pendingBroadcasts.delete(key);
+      this.standbyReloadState.delete(key);
       const ch = this.syncChannels.get(key);
       if (ch) {
         try { ch.close(); } catch { /* ignore */ }
@@ -1085,6 +1225,8 @@ export class SpidergramDesktopRuntime {
       }
       return;
     }
+    this.pendingBroadcasts.clear();
+    this.standbyReloadState.clear();
     for (const ch of this.syncChannels.values()) {
       try { ch.close(); } catch { /* ignore */ }
     }
@@ -1120,6 +1262,57 @@ export class SpidergramDesktopRuntime {
     return this.currentUserId;
   }
 
+  private async activateLeaderServicesForAccount(ownerUid: bigint): Promise<void> {
+    if (ownerUid === 0n || ownerUid !== this.currentUserId || !this.v2.isLeader(ownerUid)) return;
+    const key = ownerUid.toString();
+    if (!this.leaderServicesActivated.has(key)) {
+      this.leaderServicesActivated.add(key);
+      try {
+        await this.startLeaderServices(ownerUid);
+      } catch {
+        this.leaderServicesActivated.delete(key);
+      }
+    }
+    if (this.telegramConnected && ownerUid === this.currentUserId) {
+      void this.v2.onTelegramConnected(ownerUid);
+    }
+  }
+
+  private async startLeaderServices(ownerUid: bigint): Promise<void> {
+    await this.ensureLoaded();
+    await Promise.all([
+      this.auto.ensureIdentity(ownerUid),
+      this.circle.ensureIdentity(ownerUid),
+      this.archive.loadAccount(ownerUid),
+      this.backup.loadAccount(ownerUid),
+    ]);
+    if (isTauriRuntime()) {
+      const curBk = this.backup.getSettings(ownerUid);
+      if (!curBk.folderName) {
+        const defDir = await getDefaultBackupDir();
+        if (defDir) {
+          curBk.folderName = defDir;
+          await this.backup.saveSettings(ownerUid, curBk);
+        }
+      }
+    }
+    if (ownerUid !== this.currentUserId || !this.v2.isLeader(ownerUid)) return;
+    this.startBackupScheduler(ownerUid);
+    this.relay.setContext({ ownerUid, telegramConnected: this.telegramConnected });
+    this.relay.start();
+    this.circle.startPolling(ownerUid, false);
+    this.scheduleArchiveBackfill(ownerUid);
+    void this.probeSavedMessagesForBackup(ownerUid);
+    void this.checkSavedMessagesHistoryTransfers(ownerUid);
+  }
+
+  private deactivateLeaderServicesForAccount(ownerUid: bigint): void {
+    if (!this.leaderServicesActivated.delete(ownerUid.toString()) || ownerUid !== this.currentUserId) return;
+    this.stopBackupScheduler();
+    this.relay.stop();
+    this.circle.stopPolling();
+  }
+
   setCurrentUser(userIdStr: string | undefined): void {
     if (!userIdStr) return;
     let next: bigint;
@@ -1130,37 +1323,16 @@ export class SpidergramDesktopRuntime {
     }
     if (next <= 0n || next === this.currentUserId) return;
     this.currentUserId = next;
+    this.leaderServicesActivated.clear();
     this.ensureStateSyncChannel(next);
     void this.ensureLoaded().then(async () => {
-      await Promise.all([
-        this.auto.ensureIdentity(next),
-        this.circle.ensureIdentity(next),
-        this.archive.loadAccount(next),
-        this.backup.loadAccount(next),
-      ]);
-      this.startBackupScheduler(next);
       await this.v2.ensureAccountLoaded(next);
-      if (isTauriRuntime()) {
-        const curBk = this.backup.getSettings(next);
-        if (!curBk.folderName) {
-          const defDir = await getDefaultBackupDir();
-          if (defDir) {
-            curBk.folderName = defDir;
-            await this.backup.saveSettings(next, curBk);
-          }
-        }
+      if (this.v2.isLeader(next)) {
+        await this.activateLeaderServicesForAccount(next);
+      } else {
+        await this.backup.loadAccount(next);
       }
-      this.relay.setContext({ ownerUid: next, telegramConnected: this.telegramConnected });
-      this.relay.start();
-      if (this.telegramConnected) {
-        void this.v2.onTelegramConnected(next);
-      }
-      this.circle.startPolling(next, false);
-      this.scheduleArchiveBackfill(next);
-      void this.probeSavedMessagesForBackup(next);
-      void this.checkSavedMessagesHistoryTransfers(next);
-      this.notifyUi();
-    });
+    }).catch(() => undefined).finally(() => this.notifyUi());
   }
 
   private startBackupScheduler(ownerUid: bigint): void {
@@ -1210,13 +1382,12 @@ export class SpidergramDesktopRuntime {
     this.avatars.clear();
     // Drain and wipe v2 runtime & pre-keys BEFORE archive.forgetAccount deletes the IndexedDB database!
     this.closeSyncChannels(uid);
-    await this.v2.forgetAccount(uid);
-    await this.archive.forgetAccount(uid);
-    await this.backup.forgetAccount(uid);
-    await this.auto.forgetAccount(uid);
-    await this.keyStore.forgetAccount(uid);
-    await this.noCopy.forgetAccount(uid);
-    await this.securityPrefs.forgetAccount(uid);
+    const errors: Error[] = [];
+    for (const store of [this.v2, this.archive, this.backup, this.auto, this.noCopy, this.securityPrefs]) {
+      // A failure in one store must not leave the secrets of the others on the disk
+      await store.forgetAccount(uid).catch((err: Error) => errors.push(err));
+    }
+    this.leaderServicesActivated.delete(uid.toString());
     this.outgoingIntentByMsgKey.clear();
     this.pendingV2SendsByDialog.clear();
     this.pendingUnknownMsgByWire.clear();
@@ -1233,6 +1404,7 @@ export class SpidergramDesktopRuntime {
     this.relayWireToUiId.clear();
     this.decryptedMediaCache.clear();
     this.notifyUi();
+    if (errors.length > 0) throw errors[0];
   }
 
   /** Paced 90-day archive backfill over Telegram history (resumes across restarts). */
@@ -1581,8 +1753,25 @@ export class SpidergramDesktopRuntime {
     return this.backup.estimateBackup(this.currentUserId);
   }
 
+  /** Waits for the account to be opened; false in a window that may not change it. */
+  private async ownsAccount(ownerUid: bigint): Promise<boolean> {
+    await this.v2.ensureAccountLoaded(ownerUid);
+    return this.v2.isLeader(ownerUid);
+  }
+
   async createBackupNow(manual = true): Promise<BackupCreateResult> {
     await this.ensureLoaded();
+    if (!await this.ownsAccount(this.currentUserId)) {
+      return {
+        ok: false,
+        recordsCount: 0,
+        filesCount: 0,
+        totalBytes: 0,
+        partsCount: 0,
+        parts: [],
+        error: V2_TEXT_STANDBY_BLOCKED,
+      };
+    }
     const res = await this.backup.createBackup(this.currentUserId, this.makeBackupHost(), { manual });
     this.notifyUi();
     return res;
@@ -1594,10 +1783,22 @@ export class SpidergramDesktopRuntime {
   ): Promise<BackupRestoreResult> {
     await this.ensureLoaded();
     const uid = this.currentUserId;
+    if (!await this.ownsAccount(uid)) {
+      return {
+        ok: false,
+        errorMessage: V2_TEXT_STANDBY_BLOCKED,
+        recordsImported: 0,
+        settingsRestored: 0,
+        verifiedDevicesRestored: 0,
+        filesRestored: 0,
+        relayRecords: [],
+      };
+    }
     const res = await this.backup.restoreFromSources(uid, partSources, recoveryCode, this.makeBackupHost());
     if (res.ok && res.relayRecords.length > 0) {
       await this.placeRestoredRelayRecords(uid, res.relayRecords);
     }
+    if (res.ok) this.broadcastStateSync(uid, { archiveChanged: true });
     this.notifyUi();
     return res;
   }
@@ -1776,6 +1977,7 @@ export class SpidergramDesktopRuntime {
     if (ownerUid === 0n || !this.rawCallApi || !msg.id || msg.id <= 0) return;
     const doc = msg.content?.document;
     if (!doc?.id || !doc.fileName?.endsWith('.spiderhistory')) return;
+    if (!await this.ownsAccount(ownerUid)) return;
     const key = `${ownerUid}:${msg.id}`;
     if (this.importedHistoryMsgIds.has(key)) return;
     this.importedHistoryMsgIds.add(key);
@@ -1842,6 +2044,7 @@ export class SpidergramDesktopRuntime {
   async setSecurityGlobal(next: SecurityGlobalConfig): Promise<void> {
     await this.ensureLoaded();
     if (this.currentUserId === 0n) return;
+    if (!await this.ownsAccount(this.currentUserId)) return;
     await this.securityPrefs.setGlobal(this.currentUserId, next);
     await this.securityPrefs.touchMyConfirmTimestamp(this.currentUserId, 0n);
     await this.auto.onConfirmDevicesSettingChanged(this.currentUserId, 0n);
@@ -1858,6 +2061,7 @@ export class SpidergramDesktopRuntime {
     await this.ensureLoaded();
     const dialogId = safeToSpiderDialogId(webChatId);
     if (this.currentUserId === 0n || dialogId === 0n) return;
+    if (!await this.ownsAccount(this.currentUserId)) return;
     await this.securityPrefs.setChatOverride(this.currentUserId, dialogId, next);
     if (dialogId > 0n) {
       await this.securityPrefs.touchMyConfirmTimestamp(this.currentUserId, dialogId);
@@ -1902,6 +2106,7 @@ export class SpidergramDesktopRuntime {
     backupFoundInSavedMessages: boolean;
     myFullCode: string;
     showCodeFormatNotice: boolean;
+    isStandbyWindow: boolean;
   } {
     const uid = this.currentUserId;
     const chats = this.listEnabledWebChats();
@@ -1941,6 +2146,7 @@ export class SpidergramDesktopRuntime {
       needsAttention = true;
     }
     return {
+      isStandbyWindow: uid !== 0n && this.v2.isStandbyOrAcquiringSync(uid),
       headline,
       needsAttention,
       pendingTotal,
@@ -1993,7 +2199,7 @@ export class SpidergramDesktopRuntime {
       : (id ? bundleCode(id.bundle) : '—');
     const myFullCode = (uid !== 0n ? this.v2.myFullCodeSync(uid) : undefined)
       ?? (id ? bundleFullCode(id.bundle) : '—');
-    const isStandbyWindow = uid !== 0n && this.v2.storeFor(uid) !== undefined && !this.v2.isLeader(uid);
+    const isStandbyWindow = uid !== 0n && this.v2.isStandbyOrAcquiringSync(uid);
     const canSendAdminHistory30d = uid !== 0n && dialogId < 0n && this.isKnownGroupAdmin(uid, dialogId, uid);
 
     return {
@@ -2099,6 +2305,7 @@ export class SpidergramDesktopRuntime {
     await this.ensureLoaded();
     const uid = this.currentUserId;
     if (uid === 0n) return -1;
+    if (!await this.ownsAccount(uid)) return -1;
     const opened = this.auto.openAnyHistoryTransfer(
       uid,
       packet,
@@ -2132,6 +2339,7 @@ export class SpidergramDesktopRuntime {
       }
       if (verifiedRecords.length === 0) return 0;
       const imported = await this.archive.importRecordsAtomic(uid, verifiedRecords);
+      this.broadcastStateSync(uid, { archiveChanged: true });
       this.lastAdminHistoryNotice = `Получена история чата за 30 дней (${imported} сообщ.)`;
       this.notifyUi();
       return imported;
@@ -2139,6 +2347,7 @@ export class SpidergramDesktopRuntime {
 
     if (opened.senderUid !== uid) return -1;
     const imported = await this.archive.importRecordsAtomic(uid, opened.records);
+    this.broadcastStateSync(uid, { archiveChanged: true });
     this.notifyUi();
     return imported;
   }
@@ -2228,6 +2437,7 @@ export class SpidergramDesktopRuntime {
     const uid = this.currentUserId;
     const dialogId = safeToSpiderDialogId(webChatId);
     if (uid === 0n || dialogId <= 0n) return;
+    if (!await this.ownsAccount(uid)) return;
     await this.auto.dismissHistoryOffer(uid, dialogId, targetDeviceKey);
     this.notifyUi();
   }
@@ -2245,6 +2455,9 @@ export class SpidergramDesktopRuntime {
     const dialogId = safeToSpiderDialogId(webChatId);
     if (uid === 0n || dialogId === 0n || !isSupportedSpiderDialog(uid, dialogId)) {
       return { ok: false };
+    }
+    if (!await this.ownsAccount(uid)) {
+      return { ok: false, message: V2_TEXT_STANDBY_BLOCKED };
     }
     this.dialogToWebChat.set(`${uid}:${dialogId}`, webChatId);
 
@@ -2289,6 +2502,7 @@ export class SpidergramDesktopRuntime {
     const uid = this.currentUserId;
     const dialogId = safeToSpiderDialogId(webChatId);
     if (uid === 0n || dialogId === 0n) return;
+    if (!await this.ownsAccount(uid)) return;
     if (this.securityPrefs.effective(uid, dialogId).alwaysEncrypt) return;
     const seq = this.v2.currentEpochSeqForPlainConsentSync(uid, dialogId);
     await this.auto.agreePlain(uid, dialogId, seq);
@@ -2300,6 +2514,7 @@ export class SpidergramDesktopRuntime {
     const uid = this.currentUserId;
     const dialogId = safeToSpiderDialogId(webChatId);
     if (uid === 0n || dialogId === 0n) return false;
+    if (!await this.ownsAccount(uid)) return false;
     const dk = `${userId}:${deviceId}`;
     await this.auto.disableSilentDevice(uid, dialogId, dk);
     const ok = await this.v2.disableSilentDevice(uid, dialogId, userId, deviceId);
@@ -2312,6 +2527,7 @@ export class SpidergramDesktopRuntime {
     const uid = this.currentUserId;
     const dialogId = safeToSpiderDialogId(webChatId);
     if (uid === 0n || dialogId === 0n) return;
+    if (!await this.ownsAccount(uid)) return;
     await this.v2.forgetChatKeys(uid, dialogId);
     await this.keyStore.removeChat(uid, dialogId);
     this.notifyUi();
@@ -2322,6 +2538,7 @@ export class SpidergramDesktopRuntime {
     const uid = this.currentUserId;
     const dialogId = safeToSpiderDialogId(webChatId);
     if (uid === 0n || dialogId === 0n) return false;
+    if (!await this.ownsAccount(uid)) return false;
     try {
       const key = await this.keyStore.importKey(uid, dialogId, exportedText);
       await this.v2.noteV1ChatKey(uid, dialogId, key.keyId, key.aeadKey);
@@ -2337,6 +2554,7 @@ export class SpidergramDesktopRuntime {
   async approveDevice(webChatId: string, dk: string): Promise<boolean> {
     const dialogId = safeToSpiderDialogId(webChatId);
     if (this.currentUserId === 0n || dialogId === 0n) return false;
+    if (!await this.ownsAccount(this.currentUserId)) return false;
     const ok = await this.auto.approveDevice(this.currentUserId, dialogId, dk);
     const [uStr, dStr] = dk.split(':');
     try {
@@ -2357,6 +2575,7 @@ export class SpidergramDesktopRuntime {
   async rejectDevice(webChatId: string, dk: string): Promise<boolean> {
     const dialogId = safeToSpiderDialogId(webChatId);
     if (this.currentUserId === 0n || dialogId === 0n) return false;
+    if (!await this.ownsAccount(this.currentUserId)) return false;
     const ok = await this.auto.rejectDevice(this.currentUserId, dialogId, dk);
     const [uStr, dStr] = dk.split(':');
     try {
@@ -2377,6 +2596,7 @@ export class SpidergramDesktopRuntime {
   async rotateChatKey(webChatId: string): Promise<boolean> {
     const dialogId = safeToSpiderDialogId(webChatId);
     if (this.currentUserId === 0n || dialogId === 0n) return false;
+    if (!await this.ownsAccount(this.currentUserId)) return false;
     if (this.v2.isV2ChatSync(this.currentUserId, dialogId)) {
       const ok = await this.v2.rotateEpoch(this.currentUserId, dialogId, true);
       this.notifyUi();
@@ -2394,6 +2614,9 @@ export class SpidergramDesktopRuntime {
     const dialogId = safeToSpiderDialogId(webChatId);
     if (uid === 0n || dialogId <= 0n) {
       return { ok: false, message: 'Запрет копирования доступен только в личных чатах.' };
+    }
+    if (!await this.ownsAccount(uid)) {
+      return { ok: false, message: V2_TEXT_STANDBY_BLOCKED };
     }
     const currentlyByMe = this.noCopy.byMe(uid, dialogId);
     const nextOn = !currentlyByMe;
@@ -2541,6 +2764,7 @@ export class SpidergramDesktopRuntime {
     args: MethodArgs<T>,
   ): Promise<{ handled: true; response: unknown } | { handled: false; args: MethodArgs<T>; afterSend?: (res: unknown) => void }> {
     await this.ensureLoaded();
+    if (PLAINTEXT_CHECKED_METHODS.has(fnName)) await this.refreshBeforePlaintextCheck();
 
     // ---- v2.2 Ghost Mode gate (SpiderGhost) ----
     if (fnName === 'updateIsOnline') {
@@ -2649,9 +2873,6 @@ export class SpidergramDesktopRuntime {
     }
     if (fnName === 'sendInlineBotResult') {
       const [params] = args as unknown as [{ chat?: ApiChat; replyInfo?: { replyToTopId?: number } }];
-      if (this.currentUserId !== 0n && this.v2.isAccountLoadedSync(this.currentUserId) && !this.v2.isLeader(this.currentUserId)) {
-        await this.reloadSharedStoresFromDisk(this.currentUserId);
-      }
       if (params?.chat && this.shouldBlockPlaintext(params.chat.id, params.replyInfo?.replyToTopId)) {
         throw new SpiderBlockedSendError(
           this.v2.isLeader(this.currentUserId) ? 'no_key' : 'standby',
@@ -2668,9 +2889,6 @@ export class SpidergramDesktopRuntime {
     // 3. Ephemeral messages, quick replies, AI compose, rich media upload
     if (fnName === 'sendEphemeralMessage' || fnName === 'sendEphemeralMessageLocal') {
       const [params] = args as unknown as [{ chat?: ApiChat; replyInfo?: { type?: string; replyToTopId?: number }; topMsgId?: number }];
-      if (this.currentUserId !== 0n && this.v2.isAccountLoadedSync(this.currentUserId) && !this.v2.isLeader(this.currentUserId)) {
-        await this.reloadSharedStoresFromDisk(this.currentUserId);
-      }
       const tid = params?.replyInfo?.type === 'message' ? params.replyInfo.replyToTopId : params?.topMsgId;
       if (params?.chat && this.shouldBlockPlaintext(params.chat.id, tid)) {
         throw new SpiderBlockedSendError(
@@ -2681,9 +2899,6 @@ export class SpidergramDesktopRuntime {
     }
     if (fnName === 'sendQuickReply') {
       const [params] = args as unknown as [{ chat?: ApiChat }];
-      if (this.currentUserId !== 0n && this.v2.isAccountLoadedSync(this.currentUserId) && !this.v2.isLeader(this.currentUserId)) {
-        await this.reloadSharedStoresFromDisk(this.currentUserId);
-      }
       if (params?.chat && this.shouldBlockPlaintext(params.chat.id)) {
         throw new SpiderBlockedSendError(
           this.v2.isLeader(this.currentUserId) ? 'no_key' : 'standby',
@@ -2698,9 +2913,6 @@ export class SpidergramDesktopRuntime {
     }
     if (fnName === 'uploadRichMedia') {
       const [params] = args as unknown as [{ chat?: ApiChat }];
-      if (this.currentUserId !== 0n && this.v2.isAccountLoadedSync(this.currentUserId) && !this.v2.isLeader(this.currentUserId)) {
-        await this.reloadSharedStoresFromDisk(this.currentUserId);
-      }
       if (params?.chat && this.shouldBlockPlaintext(params.chat.id)) {
         throw new SpiderBlockedSendError(
           this.v2.isLeader(this.currentUserId) ? 'no_key' : 'standby',
@@ -2774,9 +2986,6 @@ export class SpidergramDesktopRuntime {
 
     if (fnName === 'sendPollVote') {
       const [params] = args as unknown as [{ chat: ApiChat; messageId: number; options: string[] }];
-      if (this.currentUserId !== 0n && this.v2.isAccountLoadedSync(this.currentUserId) && !this.v2.isLeader(this.currentUserId)) {
-        await this.reloadSharedStoresFromDisk(this.currentUserId);
-      }
       const meta = params?.chat ? this.msgMeta.get(`${params.chat.id}:${params.messageId}`) : undefined;
       if (meta?.boardId && meta.boardKind === 'poll') {
         await this.sendEncryptedPollVote(params.chat.id, params.messageId, meta.boardId, params.options);
@@ -2792,9 +3001,6 @@ export class SpidergramDesktopRuntime {
 
     if (fnName === 'appendPollAnswer') {
       const [params] = args as unknown as [{ chat: ApiChat; messageId: number; text: string }];
-      if (this.currentUserId !== 0n && this.v2.isAccountLoadedSync(this.currentUserId) && !this.v2.isLeader(this.currentUserId)) {
-        await this.reloadSharedStoresFromDisk(this.currentUserId);
-      }
       const meta = params?.chat ? this.msgMeta.get(`${params.chat.id}:${params.messageId}`) : undefined;
       if (meta?.boardId && meta.boardKind === 'poll') {
         await this.sendEncryptedPollAddOption(params.chat.id, meta.boardId, params.text);
@@ -2810,9 +3016,6 @@ export class SpidergramDesktopRuntime {
 
     if (fnName === 'closePoll') {
       const [params] = args as unknown as [{ chat: ApiChat; messageId: number }];
-      if (this.currentUserId !== 0n && this.v2.isAccountLoadedSync(this.currentUserId) && !this.v2.isLeader(this.currentUserId)) {
-        await this.reloadSharedStoresFromDisk(this.currentUserId);
-      }
       const meta = params?.chat ? this.msgMeta.get(`${params.chat.id}:${params.messageId}`) : undefined;
       if (meta?.boardId && meta.boardKind === 'poll') {
         await this.sendEncryptedPollClose(params.chat.id, meta.boardId);
@@ -2828,9 +3031,6 @@ export class SpidergramDesktopRuntime {
 
     if (fnName === 'toggleTodoCompleted') {
       const [params] = args as unknown as [{ chat: ApiChat; messageId: number; completedIds: number[]; incompletedIds: number[] }];
-      if (this.currentUserId !== 0n && this.v2.isAccountLoadedSync(this.currentUserId) && !this.v2.isLeader(this.currentUserId)) {
-        await this.reloadSharedStoresFromDisk(this.currentUserId);
-      }
       const meta = params?.chat ? this.msgMeta.get(`${params.chat.id}:${params.messageId}`) : undefined;
       if (meta?.boardId && meta.boardKind === 'todo') {
         await this.sendEncryptedTodoMarks(params.chat.id, params.messageId, meta.boardId, params.completedIds, params.incompletedIds);
@@ -2846,9 +3046,6 @@ export class SpidergramDesktopRuntime {
 
     if (fnName === 'appendTodoList') {
       const [params] = args as unknown as [{ chat: ApiChat; message: ApiMessage; items: Array<{ id: number; title: ApiFormattedText }> }];
-      if (this.currentUserId !== 0n && this.v2.isAccountLoadedSync(this.currentUserId) && !this.v2.isLeader(this.currentUserId)) {
-        await this.reloadSharedStoresFromDisk(this.currentUserId);
-      }
       const meta = params?.chat && params?.message ? this.msgMeta.get(`${params.chat.id}:${params.message.id}`) : undefined;
       if (meta?.boardId && meta.boardKind === 'todo') {
         await this.sendEncryptedTodoAppend(params.chat.id, meta.boardId, params.items);
@@ -2864,9 +3061,6 @@ export class SpidergramDesktopRuntime {
 
     if (fnName === 'editTodo') {
       const [params] = args as unknown as [{ chat: ApiChat; message: ApiMessage; todo: { todo: { title: ApiFormattedText; items: Array<{ id: number; title: ApiFormattedText }>; othersCanAppend?: boolean; othersCanComplete?: boolean } } }];
-      if (this.currentUserId !== 0n && this.v2.isAccountLoadedSync(this.currentUserId) && !this.v2.isLeader(this.currentUserId)) {
-        await this.reloadSharedStoresFromDisk(this.currentUserId);
-      }
       const meta = params?.chat && params?.message ? this.msgMeta.get(`${params.chat.id}:${params.message.id}`) : undefined;
       if (meta?.boardId && meta.boardKind === 'todo') {
         await this.sendEncryptedTodoEdit(params.chat.id, meta.boardId, params.todo);
@@ -3111,9 +3305,6 @@ export class SpidergramDesktopRuntime {
         };
       }];
       if (params?.chat && params.draft) {
-        if (this.currentUserId !== 0n && this.v2.isAccountLoadedSync(this.currentUserId) && !this.v2.isLeader(this.currentUserId)) {
-          await this.reloadSharedStoresFromDisk(this.currentUserId);
-        }
         const dialogId = safeToSpiderDialogId(params.chat.id);
         const tid = params.threadId && Number(params.threadId) > 0 ? BigInt(Number(params.threadId)) : 0n;
         const mustEncrypt = this.shouldBlockPlaintext(params.chat.id, tid);
@@ -3242,7 +3433,7 @@ export class SpidergramDesktopRuntime {
     await this.v2.ensureAccountLoaded(ownerUid);
     const isLeader = this.v2.isLeader(ownerUid);
     if (!isLeader) {
-      await this.reloadSharedStoresFromDisk(ownerUid);
+      await this.reloadSharedStoresFromDisk(ownerUid).catch(() => undefined);
     }
     if (this.isExplicitlyPlain(ownerUid, dialogId, topicId)) {
       return { mode: 'plain' };
@@ -5109,6 +5300,12 @@ export class SpidergramDesktopRuntime {
     if (!action) return;
     const dialogId = safeToSpiderDialogId(msg.chatId);
     if (dialogId >= 0n) return;
+    if (!this.v2.isLeader(this.currentUserId)) {
+      if (action.type === 'chatDeleteUser' || action.type === 'chatMigrateTo' || action.type === 'channelMigrateFrom') {
+        void this.passToLeader(this.currentUserId, msg).catch(() => undefined);
+      }
+      return;
+    }
     if (action.type === 'chatDeleteUser' && 'userId' in action && action.userId) {
       const removedUid = safeToSpiderDialogId(action.userId);
       if (removedUid > 0n) {
@@ -5509,7 +5706,11 @@ export class SpidergramDesktopRuntime {
             isControl: true,
             controlLabel: label,
           });
-          await this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false);
+          if (this.v2.isLeader(ownerUid)) {
+            await this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false);
+          } else {
+            await this.passToLeader(ownerUid, { ...msg, content: { text: { text: rawText } } });
+          }
         } else {
           this.decryptApiMessageInPlace(msg);
         }
@@ -5597,9 +5798,31 @@ export class SpidergramDesktopRuntime {
         }
         if (res) {
           this.applyV2RecvResultToMessage(e.msg, ownerUid, dialogId, e.senderUid, e.rawText, e.wid, res, isForwarded, undefined, e.viewOnce);
+        } else {
+          this.waitForLeaderToDecrypt(ownerUid, e.msg, e.wid, e.viewOnce);
         }
       }
     }
+  }
+
+  /** Shows a placeholder and asks the window that owns the account to decrypt and archive the message. */
+  private waitForLeaderToDecrypt(ownerUid: bigint, msg: ApiMessage, wireHex: string, viewOnce: boolean): void {
+    this.pendingUnknownMsgByWire.set(wireHex, {
+      chatId: msg.chatId,
+      msgId: msg.id,
+      isOutgoing: Boolean(msg.isOutgoing),
+      replyInfo: msg.replyInfo?.type === 'message' ? msg.replyInfo : undefined,
+    });
+    // View-once messages are never archived, so the owner window could not hand the text back
+    if (!viewOnce) void this.passToLeader(ownerUid, msg).catch(() => undefined);
+    msg.content = { text: { text: V2_TEXT_WAITING_KEY } };
+    this.msgMeta.set(`${msg.chatId}:${msg.id}`, {
+      encrypted: true,
+      relayOnly: false,
+      wireId: wireHex,
+      trustedLock: false,
+      viewOnce,
+    });
   }
 
   /** Async single-message decryption (used for relay arrivals and live v2 updates). */
@@ -5693,7 +5916,10 @@ export class SpidergramDesktopRuntime {
         isForwarded = true;
       }
     }
-    if (!res) return false;
+    if (!res) {
+      if (!relayInfo && !this.v2.isLeader(ownerUid)) this.waitForLeaderToDecrypt(ownerUid, msg, wid, viewOnce);
+      return false;
+    }
     return this.applyV2RecvResultToMessage(msg, ownerUid, dialogId, senderUid, rawText, wid, res, isForwarded, relayInfo, viewOnce);
   }
 
@@ -5839,7 +6065,8 @@ export class SpidergramDesktopRuntime {
       this.applyExtras(msg, body.extras, ownerUid, dialogId, wChat, senderUid, meta);
     }
 
-    if (isForwarded && archivedRec && !relayInfo && Number.isInteger(msg.id) && msg.id > 0) {
+    if (isForwarded && archivedRec && !relayInfo && Number.isInteger(msg.id) && msg.id > 0
+      && !this.v2.isStandbyOrAcquiringSync(ownerUid)) {
       void this.archive.updateMsgId(ownerUid, wid, dialogId, msg.id).catch(() => undefined);
     }
     this.msgMeta.set(`${msg.chatId}:${msg.id}`, meta);
@@ -5945,10 +6172,13 @@ export class SpidergramDesktopRuntime {
         isControl: true,
         controlLabel: label,
       });
-      if (isV2ControlType(ctrlType)) {
-        void this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false);
-      } else {
-        void this.auto.onControlMessage(
+      if (!relayInfo && !this.v2.isLeader(ownerUid)) {
+        void this.passToLeader(ownerUid, { ...msg, content: { text: { text: rawText } } }).catch(() => undefined);
+        return true;
+      }
+      const controlDone = isV2ControlType(ctrlType)
+        ? this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false)
+        : this.auto.onControlMessage(
           ownerUid,
           dialogId,
           senderUid,
@@ -5956,7 +6186,7 @@ export class SpidergramDesktopRuntime {
           BigInt(msg.date || 0),
           BigInt(msg.editDate || 0),
         );
-      }
+      void controlDone.catch(() => undefined);
       return true;
     }
 
@@ -6060,6 +6290,11 @@ export class SpidergramDesktopRuntime {
       }
     }
 
+    if (!relayInfo && !viewOnce && !fromArchive && this.v2.isStandbyOrAcquiringSync(ownerUid)
+      && !this.archive.getSync(ownerUid, wid)) {
+      void this.passToLeader(ownerUid, msg).catch(() => undefined);
+    }
+
     if (!opened) {
       if (!key && (onV2Chat || this.keyStore.isPruned(ownerUid, env.keyId))) {
         msg.content = {
@@ -6134,8 +6369,8 @@ export class SpidergramDesktopRuntime {
       this.applyExtras(msg, body.extras, ownerUid, dialogId, wChat, senderUid, meta);
     }
 
-    // Persist decrypted message in the per-account encrypted archive (never archive view-once media!)
-    if (!viewOnce) {
+    // View-once media is never archived, and only the window that owns the account writes the archive
+    if (!viewOnce && !this.v2.isStandbyOrAcquiringSync(ownerUid)) {
       if (fromArchive) {
         if (!relayInfo && Number.isInteger(msg.id) && msg.id > 0) {
           const upd = this.archive.updateMsgId(ownerUid, wid, dialogId, msg.id);
@@ -6209,31 +6444,31 @@ export class SpidergramDesktopRuntime {
     }
     if (extras.noCopy && dialogId > 0n) {
       const isMine = senderUid === ownerUid;
-      void this.noCopy.onMessageRule(ownerUid, dialogId, isMine, extras.noCopy).then((changed) => {
-        if (changed) {
-          const isProt = this.noCopy.isProtected(ownerUid, dialogId);
-          this.emitUpdate?.({
-            '@type': 'updateChat',
-            id: msg.chatId,
-            chat: { isProtected: isProt },
-          });
-          if (this.openWebChatId === msg.chatId) {
-            this.refreshWindowScreenProtection();
-          }
-          this.notifyUi();
+      const rule = extras.noCopy;
+      void this.v2.ensureAccountLoaded(ownerUid).then(async () => {
+        if (!await this.noCopy.onMessageRule(ownerUid, dialogId, isMine, rule)) return;
+        this.emitUpdate?.({
+          '@type': 'updateChat',
+          id: msg.chatId,
+          chat: { isProtected: this.noCopy.isProtected(ownerUid, dialogId) },
+        });
+        if (this.openWebChatId === msg.chatId) {
+          this.refreshWindowScreenProtection();
         }
-      });
+        this.notifyUi();
+      }).catch(() => undefined);
       if (extras.noCopy.on || this.noCopy.isProtected(ownerUid, dialogId)) {
         msg.isProtected = true;
       }
     }
     if (extras.confirmDevices && dialogId > 0n) {
       const isMine = senderUid === ownerUid;
-      void this.securityPrefs.onIncomingConfirmRule(ownerUid, dialogId, isMine, extras.confirmDevices).then((changed) => {
-        if (changed) {
-          void this.auto.onConfirmDevicesSettingChanged(ownerUid, dialogId).then(() => this.notifyUi());
-        }
-      });
+      const rule = extras.confirmDevices;
+      void this.v2.ensureAccountLoaded(ownerUid).then(async () => {
+        if (!await this.securityPrefs.onIncomingConfirmRule(ownerUid, dialogId, isMine, rule)) return;
+        await this.auto.onConfirmDevicesSettingChanged(ownerUid, dialogId);
+        this.notifyUi();
+      }).catch(() => undefined);
     }
     if (extras.richRaw) {
       const rich = decodeRichMessageSafe(extras.richRaw);

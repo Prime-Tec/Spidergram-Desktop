@@ -16,6 +16,7 @@ describe('A3 Runtime Archive Integration', () => {
 
     await spidergramRuntime.ensureLoaded();
     spidergramRuntime.setCurrentUser(uid.toString());
+    await spidergramRuntime.v2.ensureAccountLoaded(uid);
     await spidergramRuntime.archive.loadAccount(uid);
 
     const key = await spidergramRuntime.keyStore.generate(uid, peerUid);
@@ -98,6 +99,7 @@ describe('A3 Runtime Archive Integration', () => {
     const rt = new SpidergramDesktopRuntime();
     await rt.ensureLoaded();
     rt.setCurrentUser(uid.toString());
+    await rt.v2.ensureAccountLoaded(uid);
     await rt.archive.loadAccount(uid);
     vi.spyOn(rt.relay, 'sendItem').mockResolvedValue(true);
     rt.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' });

@@ -459,6 +459,15 @@ describe('Multi-window state synchronization and pre-load send gating', () => {
     // Startup BEFORE v2 finishes loading: all gating & send/helper paths default to blocked
     const preLoadStore = createMemorySecureStore();
     const preLoadArchive = new MemoryWalArchiveBackend();
+    const seed = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+      store: preLoadStore,
+      archiveBackend: preLoadArchive,
+      relayHttpClient: OFFLINE_RELAY_HTTP,
+    });
+    await seed.v2.ensureAccountLoaded(aliceUid);
+    await seed.auto.enableChat(aliceUid, bobUid, false);
+    await seed.auto.agreePlain(aliceUid, bobUid, 0);
+    await seed.v2.shutdownAll();
     const win3 = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
       store: preLoadStore,
       archiveBackend: preLoadArchive,
@@ -467,8 +476,8 @@ describe('Multi-window state synchronization and pre-load send gating', () => {
     win3.registerUpdateEmitter(() => undefined);
     win3.registerRawApiCaller(async () => undefined);
     await win3.ensureLoaded();
-    await win3.auto.enableChat(aliceUid, bobUid, false);
-    await win3.auto.agreePlain(aliceUid, bobUid, 0);
+    expect(win3.auto.isAutoEnabled(aliceUid, bobUid)).toBe(true);
+    expect(win3.auto.hasAgreedPlain(aliceUid, bobUid)).toBe(true);
     (win3 as unknown as { currentUserId: bigint }).currentUserId = aliceUid;
 
     expect(win3.v2.isAccountLoadedSync(aliceUid)).toBe(false);

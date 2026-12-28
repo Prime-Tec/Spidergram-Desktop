@@ -42,6 +42,7 @@ const SpiderSecurityModal = ({ onClose }: OwnProps) => {
   }, []);
 
   const updateGlobal = async (patch: Partial<SecurityGlobalConfig>) => {
+    if (summary.isStandbyWindow) return;
     const next = { ...globalCfg, ...patch };
     setGlobalCfg(next);
     await spidergramRuntime.setSecurityGlobal(next);
@@ -93,6 +94,12 @@ const SpiderSecurityModal = ({ onClose }: OwnProps) => {
           <h3 className="spider-modal-title">🔒 Защита и копия</h3>
           <button type="button" className="spider-modal-close" onClick={onClose} aria-label="Закрыть">×</button>
         </div>
+
+        {summary.isStandbyWindow && (
+          <div className="spider-notice is-warn">
+            Ключ активен в другом окне приложения. Настройки защиты можно изменить только в основном окне.
+          </div>
+        )}
 
         {/* 1. Status card */}
         <div className="spider-device-card" style="text-align:center;margin-bottom:0.75rem;">

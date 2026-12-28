@@ -1,0 +1,231 @@
+/**
+ * AccountSlotStore: keeps the state of every Telegram account in its own protected slot (`<slot>_<userId>`).
+ * Data written by earlier builds to the shared slot (`<slot>`) is read as a fallback and moved out by `migrateAccount`.
+ */
+import type { SecureStoreBackend } from './keys';
+
+export interface AccountLoadOptions {
+  ownerUid?: bigint;
+}
+
+type JsonObject = Record<string, unknown>;
+
+function parseJsonObject(raw: string, slot: string): JsonObject {
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`corrupt slot ${slot}`);
+  }
+  return parsed as JsonObject;
+}
+
+export function parseUid(text: string): bigint | undefined {
+  return /^\d+$/.test(text) ? BigInt(text) : undefined;
+}
+
+/** Entries of an object keyed by `<userId><separator>...` that belong to one account. */
+export function pickAccountEntries<V>(entries: Record<string, V> | undefined, prefix: string): Record<string, V> {
+  return Object.fromEntries(Object.entries(entries ?? {}).filter(([k]) => k.startsWith(prefix)));
+}
+
+export function omitAccountEntries<V>(entries: Record<string, V> | undefined, prefix: string): Record<string, V> {
+  return Object.fromEntries(Object.entries(entries ?? {}).filter(([k]) => !k.startsWith(prefix)));
+}
+
+export function deletePrefixedKeys(target: Map<string, unknown> | Set<string>, prefix: string): void {
+  for (const k of Array.from(target.keys())) {
+    if (k.startsWith(prefix)) target.delete(k);
+  }
+}
+
+function withSharedSlotLock<T>(slot: string, task: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  if (!locks) return task();
+  return locks.request(`spidergram-slot-${slot}`, task);
+}
+
+export abstract class AccountSlotStore<T> {
+  private readonly readableAccounts = new Map<bigint, boolean>();
+  private hasLoadedAll = false;
+  private writeGuard?: (ownerUid: bigint) => boolean;
+  private onMutated?: (ownerUid: bigint) => void;
+  private opQueue: Promise<unknown> = Promise.resolve();
+
+  protected constructor(
+    protected readonly backend: SecureStoreBackend,
+    private readonly slot: string,
+  ) {}
+
+  /** Must throw on data that cannot be fully understood, and must not touch the live state. */
+  protected abstract parseAccount(ownerUid: bigint, data: JsonObject): T;
+  /** Replaces the live state of one account synchronously. */
+  protected abstract applyAccount(ownerUid: bigint, account: T | undefined): void;
+  protected abstract serializeAccount(ownerUid: bigint): unknown;
+  protected abstract sharedAccountUids(shared: JsonObject): Iterable<bigint>;
+  /** Part of the shared slot that belongs to one account, in the format of an account slot. */
+  protected abstract pickShared(shared: JsonObject, ownerUid: bigint): JsonObject | undefined;
+  /** Shared slot without one account, or `undefined` when nothing worth keeping is left. */
+  protected abstract omitShared(shared: JsonObject, ownerUid: bigint): JsonObject | undefined;
+
+  /** Called after each saved change so that sibling windows can refresh. */
+  setOnMutated(cb?: (ownerUid: bigint) => void): void {
+    this.onMutated = cb;
+  }
+
+  /** Only the window that owns the account may write its slot. */
+  setWriteGuard(guard?: (ownerUid: bigint) => boolean): void {
+    this.writeGuard = guard;
+  }
+
+  protected canWrite(ownerUid: bigint): boolean {
+    return ownerUid !== 0n && (!this.writeGuard || this.writeGuard(ownerUid));
+  }
+
+  protected enqueueOp<R>(task: () => Promise<R>): Promise<R> {
+    const next = this.opQueue.then(task, task);
+    this.opQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  /** Queues a change that is skipped with `fallback` in a window that does not own the account. */
+  protected async enqueueWrite<R>(ownerUid: bigint, fallback: R, task: () => Promise<R>): Promise<R> {
+    if (!this.canWrite(ownerUid)) return fallback;
+    return this.enqueueOp(async () => {
+      if (!this.canWrite(ownerUid)) return fallback;
+      await this.loadAccountLocked(ownerUid);
+      return task();
+    });
+  }
+
+  /** Queues a change whose result is used right away, so it must not be lost silently. */
+  protected enqueueRequiredWrite<R>(ownerUid: bigint, task: () => Promise<R>): Promise<R> {
+    return this.enqueueOp(async () => {
+      if (!this.canWrite(ownerUid)) throw new Error('standby');
+      await this.loadAccountLocked(ownerUid);
+      return task();
+    });
+  }
+
+  load(opts?: AccountLoadOptions): Promise<void> {
+    return this.enqueueOp(() => (
+      opts?.ownerUid ? this.loadAccountLocked(opts.ownerUid) : this.loadAllLocked()
+    ));
+  }
+
+  /** Rereads the disk. An account that cannot be read keeps its previous state. */
+  reload(opts?: AccountLoadOptions): Promise<void> {
+    return this.enqueueOp(() => (
+      opts?.ownerUid ? this.loadAccountLocked(opts.ownerUid, true) : this.loadAllLocked(true)
+    ));
+  }
+
+  private accountSlot(ownerUid: bigint): string {
+    return `${this.slot}_${ownerUid}`;
+  }
+
+  private async loadAllLocked(shouldReload = false): Promise<void> {
+    if (this.hasLoadedAll && !shouldReload) return;
+    const uids = new Set(this.readableAccounts.keys());
+    const prefix = `${this.slot}_`;
+    for (const slot of await this.backend.listPrefix?.(prefix) ?? []) {
+      const uid = parseUid(slot.slice(prefix.length));
+      if (uid) uids.add(uid);
+    }
+    try {
+      const shared = await this.readShared();
+      if (shared) {
+        for (const uid of this.sharedAccountUids(shared)) uids.add(uid);
+      }
+    } catch {
+      // Accounts that depend on the shared slot report the failure when they are opened
+    }
+    for (const uid of uids) {
+      // One damaged slot must not lock the other accounts
+      await this.loadAccountLocked(uid, shouldReload).catch(() => undefined);
+    }
+    this.hasLoadedAll = true;
+  }
+
+  protected async loadAccountLocked(ownerUid: bigint, shouldReload = false): Promise<void> {
+    if (this.readableAccounts.get(ownerUid) && !shouldReload) return;
+    let account: T | undefined;
+    try {
+      account = await this.readAccount(ownerUid);
+    } catch (err) {
+      this.readableAccounts.set(ownerUid, false);
+      throw err;
+    }
+    this.applyAccount(ownerUid, account);
+    this.readableAccounts.set(ownerUid, true);
+  }
+
+  private async readShared(): Promise<JsonObject | undefined> {
+    const raw = await this.backend.load(this.slot);
+    return raw === undefined ? undefined : parseJsonObject(raw, this.slot);
+  }
+
+  private async readAccount(ownerUid: bigint): Promise<T | undefined> {
+    let shared: JsonObject | undefined;
+    let sharedError: Error | undefined;
+    // The shared slot goes first because `migrateAccount` in another window fills the account slot before clearing it
+    try {
+      shared = await this.readShared();
+    } catch (err) {
+      sharedError = err as Error;
+    }
+    const slot = this.accountSlot(ownerUid);
+    const raw = await this.backend.load(slot);
+    if (raw !== undefined) return this.parseAccount(ownerUid, parseJsonObject(raw, slot));
+    if (sharedError) throw sharedError;
+    const data = shared && this.pickShared(shared, ownerUid);
+    return data && this.parseAccount(ownerUid, data);
+  }
+
+  protected async persistAccountLocked(ownerUid: bigint): Promise<void> {
+    if (!this.canWrite(ownerUid)) return;
+    await this.backend.save(this.accountSlot(ownerUid), JSON.stringify(this.serializeAccount(ownerUid)));
+    this.onMutated?.(ownerUid);
+  }
+
+  /** Moves the account out of the shared slot, so that erased data does not survive there. */
+  migrateAccount(ownerUid: bigint): Promise<void> {
+    return this.enqueueWrite(ownerUid, undefined, async () => {
+      const shared = await this.readShared().catch(() => undefined);
+      if (!shared || !this.pickShared(shared, ownerUid)) return;
+      const slot = this.accountSlot(ownerUid);
+      if (await this.backend.load(slot) === undefined) {
+        const data = JSON.stringify(this.serializeAccount(ownerUid));
+        await this.backend.save(slot, data);
+        if (await this.backend.load(slot) !== data) throw new Error(`slot ${slot} was not saved`);
+      }
+      await this.clearSharedLocked(ownerUid);
+    });
+  }
+
+  private clearSharedLocked(ownerUid: bigint): Promise<void> {
+    return withSharedSlotLock(this.slot, async () => {
+      const shared = await this.readShared().catch(() => undefined);
+      if (!shared || !this.pickShared(shared, ownerUid)) return;
+      const rest = this.omitShared(shared, ownerUid);
+      const data = rest && JSON.stringify(rest);
+      if (data === JSON.stringify(shared)) return;
+      if (data) {
+        await this.backend.save(this.slot, data);
+      } else {
+        await this.backend.remove(this.slot);
+      }
+    });
+  }
+
+  /** Erases everything about the account. Works in any window, because the account is being signed out. */
+  forgetAccount(ownerUid: bigint): Promise<void> {
+    if (ownerUid === 0n) return Promise.resolve();
+    return this.enqueueOp(async () => {
+      this.applyAccount(ownerUid, undefined);
+      this.readableAccounts.delete(ownerUid);
+      // The shared slot goes first, otherwise an interrupted erase would bring its older copy back
+      const sharedError = await this.clearSharedLocked(ownerUid).then(() => undefined, (err: Error) => err);
+      await this.backend.remove(this.accountSlot(ownerUid));
+      if (sharedError) throw sharedError;
+    });
+  }
+}

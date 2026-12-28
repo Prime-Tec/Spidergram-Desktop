@@ -557,6 +557,7 @@ describe.skipIf(!HAS_JAVA_INTEROP)('Step 3.1: Real Android (Java) <-> Desktop (T
     const desk = await createDesktopNode(deskUid, BASE_TIME, async () => undefined);
     const grpChat = makeGroupChat(grpId);
     desk.onWorkerUpdate({ '@type': 'updateChat', id: grpChat.id, chat: grpChat });
+    await desk.v2.ensureAccountLoaded(deskUid);
     await desk.auto.enableChat(deskUid, grpId, false);
 
     // Seed v1 key in group chat

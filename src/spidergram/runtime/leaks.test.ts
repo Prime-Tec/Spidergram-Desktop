@@ -46,6 +46,7 @@ describe('Spidergram Desktop Stage 1: leak protection, forwarding, scheduled, no
       '@type': 'updateConnectionState',
       connectionState: 'connectionStateReady',
     });
+    await spidergramRuntime.v2.ensureAccountLoaded(OWNER_UID);
     await spidergramRuntime.auto.ensureIdentity(OWNER_UID);
     await spidergramRuntime.keyStore.generate(OWNER_UID, -99101n);
     await spidergramRuntime.keyStore.generate(OWNER_UID, -99102n);

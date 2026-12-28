@@ -5,6 +5,10 @@
 import type { SpiderNoCopyRule } from '../core/formats';
 import type { SecureStoreBackend } from '../core/keys';
 
+import {
+  AccountSlotStore, deletePrefixedKeys, omitAccountEntries, parseUid, pickAccountEntries,
+} from '../core/accountSlots';
+
 export const OVERRIDE_INHERIT = 0;
 export const OVERRIDE_ON = 1;
 export const OVERRIDE_OFF = 2;
@@ -44,6 +48,16 @@ export interface EffectiveSecurityConfig {
 
 const PREFS_SLOT = 'security_prefs_v1';
 
+interface StoredAccountPrefs {
+  g?: Partial<SecurityGlobalConfig>;
+  c?: Record<string, Partial<SecurityChatOverride>>;
+}
+
+interface StoredSharedPrefs {
+  g?: Record<string, Partial<SecurityGlobalConfig>>;
+  c?: Record<string, Partial<SecurityChatOverride>>;
+}
+
 export function defaultSecurityGlobal(): SecurityGlobalConfig {
   return {
     maxProtection: false,
@@ -73,62 +87,54 @@ function resolveBool(globalVal: boolean, overrideVal: number): boolean {
   return globalVal;
 }
 
-export class SpiderSecurityPrefsStore {
+export class SpiderSecurityPrefsStore extends AccountSlotStore<StoredAccountPrefs> {
   private readonly globals = new Map<string, SecurityGlobalConfig>();
   private readonly overrides = new Map<string, SecurityChatOverride>();
-  private onMutated?: () => void;
-  private loaded = false;
 
   constructor(
-    private readonly backend: SecureStoreBackend,
+    backend: SecureStoreBackend,
     private readonly nowFn: () => number = () => Math.floor(Date.now() / 1000),
-  ) {}
-
-  setOnMutated(cb?: () => void): void {
-    this.onMutated = cb;
+  ) {
+    super(backend, PREFS_SLOT);
   }
 
-  async load(): Promise<void> {
-    if (this.loaded) return;
-    const raw = await this.backend.load(PREFS_SLOT);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as {
-          g?: Record<string, Partial<SecurityGlobalConfig>>;
-          c?: Record<string, Partial<SecurityChatOverride>>;
-        };
-        if (parsed.g) {
-          for (const [k, v] of Object.entries(parsed.g)) {
-            this.globals.set(k, { ...defaultSecurityGlobal(), ...v });
-          }
-        }
-        if (parsed.c) {
-          for (const [k, v] of Object.entries(parsed.c)) {
-            this.overrides.set(k, { ...defaultChatOverride(), ...v });
-          }
-        }
-      } catch {
-        // Ignore corrupted JSON
-      }
+  protected parseAccount(_ownerUid: bigint, data: StoredAccountPrefs): StoredAccountPrefs {
+    return data;
+  }
+
+  protected applyAccount(ownerUid: bigint, account: StoredAccountPrefs | undefined): void {
+    const uidStr = ownerUid.toString();
+    this.globals.delete(uidStr);
+    deletePrefixedKeys(this.overrides, `${uidStr}:`);
+    if (account?.g) this.globals.set(uidStr, { ...defaultSecurityGlobal(), ...account.g });
+    for (const [k, v] of Object.entries(account?.c ?? {})) {
+      this.overrides.set(k, { ...defaultChatOverride(), ...v });
     }
-    this.loaded = true;
   }
 
-  /** Reloads global & per-chat security overrides from SecureStoreBackend. */
-  async reload(): Promise<void> {
-    this.globals.clear();
-    this.overrides.clear();
-    this.loaded = false;
-    await this.load();
+  protected serializeAccount(ownerUid: bigint): StoredAccountPrefs {
+    return {
+      g: this.globals.get(ownerUid.toString()),
+      c: pickAccountEntries(Object.fromEntries(this.overrides), `${ownerUid}:`),
+    };
   }
 
-  private async persist(): Promise<void> {
-    const g: Record<string, SecurityGlobalConfig> = {};
-    for (const [k, v] of this.globals.entries()) g[k] = v;
-    const c: Record<string, SecurityChatOverride> = {};
-    for (const [k, v] of this.overrides.entries()) c[k] = v;
-    await this.backend.save(PREFS_SLOT, JSON.stringify({ g, c }));
-    this.onMutated?.();
+  protected sharedAccountUids(shared: StoredSharedPrefs): bigint[] {
+    return [...Object.keys(shared.g ?? {}), ...Object.keys(shared.c ?? {}).map((k) => k.split(':')[0])]
+      .map(parseUid)
+      .filter((uid) => uid !== undefined);
+  }
+
+  protected pickShared(shared: StoredSharedPrefs, ownerUid: bigint) {
+    const g = shared.g?.[ownerUid.toString()];
+    const c = pickAccountEntries(shared.c, `${ownerUid}:`);
+    return g || Object.keys(c).length > 0 ? { g, c } : undefined;
+  }
+
+  protected omitShared(shared: StoredSharedPrefs, ownerUid: bigint) {
+    const { [ownerUid.toString()]: _, ...g } = shared.g ?? {};
+    const c = omitAccountEntries(shared.c, `${ownerUid}:`);
+    return Object.keys(g).length > 0 || Object.keys(c).length > 0 ? { g, c } : undefined;
   }
 
   private ck(ownerUid: bigint, dialogId: bigint): string {
@@ -140,10 +146,10 @@ export class SpiderSecurityPrefsStore {
   }
 
   async setGlobal(ownerUid: bigint, next: SecurityGlobalConfig): Promise<void> {
-    if (ownerUid === 0n) return;
-    await this.load();
-    this.globals.set(ownerUid.toString(), { ...next });
-    await this.persist();
+    return this.enqueueWrite(ownerUid, undefined, async () => {
+      this.globals.set(ownerUid.toString(), { ...next });
+      await this.persistAccountLocked(ownerUid);
+    });
   }
 
   getChatOverride(ownerUid: bigint, dialogId: bigint): SecurityChatOverride {
@@ -151,10 +157,11 @@ export class SpiderSecurityPrefsStore {
   }
 
   async setChatOverride(ownerUid: bigint, dialogId: bigint, next: SecurityChatOverride): Promise<void> {
-    if (ownerUid === 0n || dialogId === 0n) return;
-    await this.load();
-    this.overrides.set(this.ck(ownerUid, dialogId), { ...next });
-    await this.persist();
+    if (dialogId === 0n) return;
+    return this.enqueueWrite(ownerUid, undefined, async () => {
+      this.overrides.set(this.ck(ownerUid, dialogId), { ...next });
+      await this.persistAccountLocked(ownerUid);
+    });
   }
 
   /** Lists all dialogIds that have explicit per-chat A5 overrides for this account (for A4 backup). */
@@ -214,65 +221,56 @@ export class SpiderSecurityPrefsStore {
     if (ownerUid === 0n || dialogId <= 0n) return undefined;
     const on = this.myConfirmNewDevices(ownerUid, dialogId);
     const key = this.ck(ownerUid, dialogId);
-    let co = this.overrides.get(key);
+    const co = this.overrides.get(key);
     let ts = co?.myConfirmChanged ?? 0;
     if (!on && ts === 0) return undefined;
     if (ts <= 0) {
       ts = Math.max(1, this.nowFn());
-      if (!co) {
-        co = defaultChatOverride();
-        this.overrides.set(key, co);
-      }
-      co.myConfirmChanged = ts;
-      void this.persist();
+      const changed = ts;
+      this.enqueueWrite(ownerUid, undefined, async () => {
+        const liveCo = this.overrides.get(key) ?? defaultChatOverride();
+        if (liveCo.myConfirmChanged > 0) return;
+        this.overrides.set(key, { ...liveCo, myConfirmChanged: changed });
+        await this.persistAccountLocked(ownerUid);
+      }).catch(() => undefined);
     }
     return { on, changed: ts };
   }
 
   async touchMyConfirmTimestamp(ownerUid: bigint, dialogId = 0n): Promise<void> {
-    if (ownerUid === 0n) return;
-    await this.load();
-    const now = Math.max(1, this.nowFn());
-    if (dialogId > 0n) {
-      const key = this.ck(ownerUid, dialogId);
-      const co = this.overrides.get(key) ?? defaultChatOverride();
-      co.myConfirmChanged = Math.max(now, co.myConfirmChanged + 1);
-      this.overrides.set(key, co);
-    } else {
-      const prefix = `${ownerUid}:`;
-      for (const [k, co] of this.overrides.entries()) {
-        if (k.startsWith(prefix)) {
-          co.myConfirmChanged = Math.max(now, co.myConfirmChanged + 1);
+    return this.enqueueWrite(ownerUid, undefined, async () => {
+      const now = Math.max(1, this.nowFn());
+      if (dialogId > 0n) {
+        const key = this.ck(ownerUid, dialogId);
+        const co = this.overrides.get(key) ?? defaultChatOverride();
+        co.myConfirmChanged = Math.max(now, co.myConfirmChanged + 1);
+        this.overrides.set(key, co);
+      } else {
+        const prefix = `${ownerUid}:`;
+        for (const [k, co] of this.overrides.entries()) {
+          if (k.startsWith(prefix)) {
+            co.myConfirmChanged = Math.max(now, co.myConfirmChanged + 1);
+          }
         }
       }
-    }
-    await this.persist();
+      await this.persistAccountLocked(ownerUid);
+    });
   }
 
   async onIncomingConfirmRule(ownerUid: bigint, dialogId: bigint, mine: boolean, rule: SpiderNoCopyRule): Promise<boolean> {
-    if (ownerUid === 0n || dialogId <= 0n || mine) return false;
-    await this.load();
-    const key = this.ck(ownerUid, dialogId);
-    const co = this.overrides.get(key) ?? defaultChatOverride();
-    if (rule.changed > co.peerConfirmChanged) {
-      const prev = co.peerConfirmOn;
-      co.peerConfirmOn = rule.on;
-      co.peerConfirmChanged = rule.changed;
-      this.overrides.set(key, co);
-      await this.persist();
-      return prev !== rule.on;
-    }
-    return false;
-  }
-
-  async forgetAccount(ownerUid: bigint): Promise<void> {
-    if (ownerUid === 0n) return;
-    await this.load();
-    this.globals.delete(ownerUid.toString());
-    const prefix = `${ownerUid}:`;
-    for (const k of Array.from(this.overrides.keys())) {
-      if (k.startsWith(prefix)) this.overrides.delete(k);
-    }
-    await this.persist();
+    if (dialogId <= 0n || mine) return false;
+    return this.enqueueWrite(ownerUid, false, async () => {
+      const key = this.ck(ownerUid, dialogId);
+      const co = this.overrides.get(key) ?? defaultChatOverride();
+      if (rule.changed > co.peerConfirmChanged) {
+        const prev = co.peerConfirmOn;
+        co.peerConfirmOn = rule.on;
+        co.peerConfirmChanged = rule.changed;
+        this.overrides.set(key, co);
+        await this.persistAccountLocked(ownerUid);
+        return prev !== rule.on;
+      }
+      return false;
+    });
   }
 }

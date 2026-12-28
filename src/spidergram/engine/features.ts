@@ -2,40 +2,52 @@
  * Feature state managers for SpiderNoCopy (enforced in v1) and SpiderParts (multi-part >2GB reassembly in v1).
  * Compatible with Android SpiderNoCopy.java & SpiderParts.java (commit 808ec7f3).
  */
+import type { SecureStoreBackend } from '../core/keys';
+
+import {
+  AccountSlotStore, deletePrefixedKeys, omitAccountEntries, parseUid, pickAccountEntries,
+} from '../core/accountSlots';
 import {
   computePartLocalId, type SpiderNoCopyRule, type SpiderPart,
 } from '../core/formats';
-import type { SecureStoreBackend } from '../core/keys';
 
 const NOCOPY_SLOT = 'spider_nocopy_v1';
 
-export class SpiderNoCopyManager {
-  private readonly backend: SecureStoreBackend;
+type StoredNoCopyRules = Record<string, SpiderNoCopyRule>;
+
+export class SpiderNoCopyManager extends AccountSlotStore<StoredNoCopyRules> {
   private readonly rules = new Map<string, SpiderNoCopyRule>();
-  private loaded = false;
 
   constructor(backend: SecureStoreBackend) {
-    this.backend = backend;
+    super(backend, NOCOPY_SLOT);
   }
 
-  async load(): Promise<void> {
-    if (this.loaded) return;
-    const raw = await this.backend.load(NOCOPY_SLOT);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as Record<string, SpiderNoCopyRule>;
-        for (const [k, v] of Object.entries(parsed)) {
-          if (v && typeof v.changed === 'number') this.rules.set(k, v);
-        }
-      } catch {
-        // Ignore corrupted store
-      }
-    }
-    this.loaded = true;
+  protected parseAccount(_ownerUid: bigint, data: Record<string, unknown>): StoredNoCopyRules {
+    const rules = data as StoredNoCopyRules;
+    return Object.fromEntries(Object.entries(rules).filter(([, rule]) => typeof rule?.changed === 'number'));
   }
 
-  private async persist(): Promise<void> {
-    await this.backend.save(NOCOPY_SLOT, JSON.stringify(Object.fromEntries(this.rules.entries())));
+  protected applyAccount(ownerUid: bigint, account: StoredNoCopyRules | undefined): void {
+    deletePrefixedKeys(this.rules, `${ownerUid}_`);
+    for (const [k, rule] of Object.entries(account ?? {})) this.rules.set(k, rule);
+  }
+
+  protected serializeAccount(ownerUid: bigint): StoredNoCopyRules {
+    return pickAccountEntries(Object.fromEntries(this.rules), `${ownerUid}_`);
+  }
+
+  protected sharedAccountUids(shared: Record<string, unknown>): bigint[] {
+    return Object.keys(shared).map((k) => parseUid(k.split('_')[0])).filter((uid) => uid !== undefined);
+  }
+
+  protected pickShared(shared: Record<string, unknown>, ownerUid: bigint) {
+    const own = pickAccountEntries(shared, `${ownerUid}_`);
+    return Object.keys(own).length > 0 ? own : undefined;
+  }
+
+  protected omitShared(shared: Record<string, unknown>, ownerUid: bigint) {
+    const rest = omitAccountEntries(shared, `${ownerUid}_`);
+    return Object.keys(rest).length > 0 ? rest : undefined;
   }
 
   private key(ownerUid: bigint, dialogId: bigint, mine: boolean): string {
@@ -44,16 +56,17 @@ export class SpiderNoCopyManager {
 
   /** Applies an incoming SpiderNoCopy rule attached to a decrypted DM message. */
   async onMessageRule(ownerUid: bigint, dialogId: bigint, mine: boolean, rule: SpiderNoCopyRule): Promise<boolean> {
-    if (dialogId <= 0n || ownerUid === 0n) return false;
-    await this.load();
-    const k = this.key(ownerUid, dialogId, mine);
-    const prev = this.rules.get(k);
-    if (prev && prev.changed >= rule.changed) {
-      return false;
-    }
-    this.rules.set(k, rule);
-    await this.persist();
-    return Boolean(prev?.on) !== rule.on;
+    if (dialogId <= 0n) return false;
+    return this.enqueueWrite(ownerUid, false, async () => {
+      const k = this.key(ownerUid, dialogId, mine);
+      const prev = this.rules.get(k);
+      if (prev && prev.changed >= rule.changed) {
+        return false;
+      }
+      this.rules.set(k, rule);
+      await this.persistAccountLocked(ownerUid);
+      return Boolean(prev?.on) !== rule.on;
+    });
   }
 
   getRule(ownerUid: bigint, dialogId: bigint, mine: boolean): SpiderNoCopyRule | undefined {
@@ -77,44 +90,34 @@ export class SpiderNoCopyManager {
 
   /** Sets our own rule (used in v2 UI toggle) and returns the Rule to attach to outgoing messages. */
   async setMyRule(ownerUid: bigint, dialogId: bigint, on: boolean, nowSec = Math.floor(Date.now() / 1000)): Promise<SpiderNoCopyRule> {
-    await this.load();
-    const prev = this.getRule(ownerUid, dialogId, true);
-    const rule: SpiderNoCopyRule = {
-      on,
-      changed: prev ? Math.max(nowSec, prev.changed + 1) : nowSec,
-    };
-    this.rules.set(this.key(ownerUid, dialogId, true), rule);
-    await this.persist();
-    return rule;
+    return this.enqueueRequiredWrite(ownerUid, async () => {
+      const prev = this.getRule(ownerUid, dialogId, true);
+      const rule: SpiderNoCopyRule = {
+        on,
+        changed: prev ? Math.max(nowSec, prev.changed + 1) : nowSec,
+      };
+      this.rules.set(this.key(ownerUid, dialogId, true), rule);
+      await this.persistAccountLocked(ownerUid);
+      return rule;
+    });
   }
 
   /** Restores private-chat no-copy rules from an authenticated backup without sending messages. */
   async restoreFromBackup(ownerUid: bigint, dialogId: bigint, byMe: boolean, byThem: boolean): Promise<void> {
-    if (ownerUid === 0n || dialogId <= 0n) return;
-    await this.load();
-    const nowSec = Math.floor(Date.now() / 1000);
-    let changed = false;
-    if (byMe && !this.byMe(ownerUid, dialogId)) {
-      this.rules.set(this.key(ownerUid, dialogId, true), { on: true, changed: nowSec });
-      changed = true;
-    }
-    if (byThem && !this.byThem(ownerUid, dialogId)) {
-      this.rules.set(this.key(ownerUid, dialogId, false), { on: true, changed: nowSec });
-      changed = true;
-    }
-    if (changed) await this.persist();
-  }
-
-  async forgetAccount(ownerUid: bigint): Promise<void> {
-    const prefix = `${ownerUid}_`;
-    let changed = false;
-    for (const k of Array.from(this.rules.keys())) {
-      if (k.startsWith(prefix)) {
-        this.rules.delete(k);
+    if (dialogId <= 0n) return;
+    return this.enqueueWrite(ownerUid, undefined, async () => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      let changed = false;
+      if (byMe && !this.byMe(ownerUid, dialogId)) {
+        this.rules.set(this.key(ownerUid, dialogId, true), { on: true, changed: nowSec });
         changed = true;
       }
-    }
-    if (changed) await this.persist();
+      if (byThem && !this.byThem(ownerUid, dialogId)) {
+        this.rules.set(this.key(ownerUid, dialogId, false), { on: true, changed: nowSec });
+        changed = true;
+      }
+      if (changed) await this.persistAccountLocked(ownerUid);
+    });
   }
 }
 

@@ -78,7 +78,15 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
     return spidergramRuntime.subscribeUi(sync);
   }, [chatId, threadId]);
 
+  /** Settings belong to the window that owns the account, so elsewhere the click only explains where to go. */
+  const isBlockedInStandby = () => {
+    if (!state.isStandbyWindow) return false;
+    setStatusMsg('Перейдите в основное окно приложения: изменить это можно только там.');
+    return true;
+  };
+
   const handleToggle = async () => {
+    if (isBlockedInStandby()) return;
     const res = await spidergramRuntime.toggleChatEncryption(chatId, threadId, peer);
     if (res.blockedByAlwaysEncrypt && res.message) {
       setStatusMsg(res.message);
@@ -86,11 +94,13 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
   };
 
   const handleToggleNoCopy = async () => {
+    if (isBlockedInStandby()) return;
     const res = await spidergramRuntime.toggleNoCopy(chatId, peer);
     setStatusMsg(res.message);
   };
 
   const applyChatOverride = async (patch: Partial<SecurityChatOverride>) => {
+    if (isBlockedInStandby()) return;
     const next = { ...chatOv, ...patch };
     setChatOv(next);
     await spidergramRuntime.setSecurityChatOverride(chatId, next);
@@ -108,7 +118,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
   };
 
   const handleImport = async () => {
-    if (!importInput.trim()) return;
+    if (!importInput.trim() || isBlockedInStandby()) return;
     const ok = await spidergramRuntime.importManualKey(chatId, importInput.trim());
     if (ok) {
       setImportInput('');
@@ -119,6 +129,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
   };
 
   const handleRotate = async () => {
+    if (isBlockedInStandby()) return;
     const ok = await spidergramRuntime.rotateChatKey(chatId);
     setStatusMsg(ok ? 'Ключ чата сменён и разослан доверенным устройствам.' : 'Не удалось сменить ключ.');
   };
@@ -150,6 +161,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
   };
 
   const handleApprovePending = async (devKey: string, userId: bigint, code: string) => {
+    if (isBlockedInStandby()) return;
     const ok = await spidergramRuntime.approveDevice(chatId, devKey);
     if (ok && state.canSendAdminHistory30d) {
       setPostApproveHistoryOffer({
@@ -160,10 +172,27 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
     }
   };
 
+  const handleApprove = (devKey: string) => {
+    if (!isBlockedInStandby()) void spidergramRuntime.approveDevice(chatId, devKey);
+  };
+
+  const handleReject = (devKey: string) => {
+    if (!isBlockedInStandby()) void spidergramRuntime.rejectDevice(chatId, devKey);
+  };
+
+  const handleAgreePlainWait = () => {
+    if (!isBlockedInStandby()) void spidergramRuntime.agreePlainWait(chatId);
+  };
+
+  const handleDismissHistoryOffer = (devKey: string) => {
+    if (!isBlockedInStandby()) void spidergramRuntime.dismissHistoryOffer(chatId, devKey);
+  };
+
   const handleConfirmDisableSilent = async () => {
     if (!confirmDisablePeer) return;
     const target = confirmDisablePeer;
     setConfirmDisablePeer(undefined);
+    if (isBlockedInStandby()) return;
     const ok = await spidergramRuntime.disableSilentDevice(chatId, target.userId, target.deviceId);
     setStatusMsg(ok ? 'Устройство отключено' : 'Не удалось отключить устройство.');
   };
@@ -180,6 +209,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
 
   const handleConfirmForgetKeys = async () => {
     setConfirmForgetKeys(false);
+    if (isBlockedInStandby()) return;
     await spidergramRuntime.forgetChatKeys(chatId);
     setStatusMsg('Ключи этого чата удалены.');
   };
@@ -231,7 +261,8 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
 
         {state.isStandbyWindow && (
           <div className="spider-notice is-warn">
-            Ключ активен в другом окне приложения. Отправка защищённых сообщений доступна в основном окне.
+            Ключ активен в другом окне приложения. Отправка защищённых сообщений
+            и настройки защиты доступны в основном окне.
           </div>
         )}
 
@@ -260,7 +291,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
             <button
               type="button"
               className="spider-btn spider-btn-sm"
-              onClick={() => void spidergramRuntime.agreePlainWait(chatId)}
+              onClick={handleAgreePlainWait}
             >
               Писать без шифрования, пока ждём
             </button>
@@ -355,7 +386,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
                   <button
                     type="button"
                     className="spider-btn danger"
-                    onClick={() => void spidergramRuntime.rejectDevice(chatId, dev.deviceKey)}
+                    onClick={() => handleReject(dev.deviceKey)}
                   >
                     Отклонить
                   </button>
@@ -422,7 +453,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
                   <button
                     type="button"
                     className="spider-btn secondary"
-                    onClick={() => void spidergramRuntime.dismissHistoryOffer(chatId, dev.deviceKey)}
+                    onClick={() => handleDismissHistoryOffer(dev.deviceKey)}
                   >
                     Позже
                   </button>
@@ -610,7 +641,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
                       <button
                         type="button"
                         className="spider-btn"
-                        onClick={() => void spidergramRuntime.approveDevice(chatId, dev.deviceKey)}
+                        onClick={() => handleApprove(dev.deviceKey)}
                       >
                         Код сверен
                       </button>
@@ -618,7 +649,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
                     <button
                       type="button"
                       className="spider-btn danger"
-                      onClick={() => void spidergramRuntime.rejectDevice(chatId, dev.deviceKey)}
+                      onClick={() => handleReject(dev.deviceKey)}
                     >
                       Отклонить
                     </button>

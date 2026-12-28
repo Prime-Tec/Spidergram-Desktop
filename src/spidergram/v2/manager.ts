@@ -177,6 +177,10 @@ export interface V2ManagerTransport {
   onV2StateChanged?(ownerUid: bigint, dialogId: bigint): void;
   /** Called when UNKNOWN_EPOCH pending wires decrypt upon KEYS_V2 arrival (live UI & notification update). */
   onPendingMessagesDecrypted?(ownerUid: bigint, dialogId: bigint, items: V2DecryptedPendingItem[]): void;
+  /** Rereads account state that the manager does not hold itself. Must throw when the disk cannot be read. */
+  reloadAccountState?(ownerUid: bigint): Promise<void>;
+  /** Moves that state out of the storage shared by all accounts, once this window owns the account. */
+  migrateAccountState?(ownerUid: bigint): Promise<void>;
   /** Called when leadership changes across windows/processes for this account. */
   onLeadershipChanged?(ownerUid: bigint, isLeader: boolean): void;
   /** Optional callback fired when SpiderV2Manager shuts down (e.g. closing cross-window channels). */
@@ -293,6 +297,12 @@ class AccountRuntime {
   hasCodeNotice = false;
   forgotten = false;
   initialized = false;
+  leadershipState: 'standby' | 'acquiring' | 'leader' = 'standby';
+  /** False until the disk was read successfully; while it is false, nothing may leave the device as plain text. */
+  isStateFresh = false;
+  /** The disk was reread while holding the account lock, so writing cannot overwrite newer data of another window. */
+  canWriteStores = false;
+  handoverPromise?: Promise<void>;
 
   private queue: Promise<unknown> = Promise.resolve();
 
@@ -305,6 +315,15 @@ class AccountRuntime {
     this.store = store;
     this.engine = new SpiderV2Engine(ownerUid, store, clockFn);
     this.lock = lock;
+  }
+
+  isActiveLeader(): boolean {
+    return !this.forgotten && this.lock.isLeader() && this.leadershipState === 'leader';
+  }
+
+  leaveLeadership(): void {
+    this.leadershipState = 'standby';
+    this.canWriteStores = false;
   }
 
   enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -439,9 +458,9 @@ export class SpiderV2Manager {
     }
     if (shouldPersist) {
       for (const rt of this.runtimes.values()) {
-        if (rt.forgotten || !rt.lock.isLeader()) continue;
+        if (!rt.isActiveLeader()) continue;
         void rt.enqueue(async () => {
-          if (rt.forgotten || !rt.lock.isLeader()) return;
+          if (!rt.isActiveLeader()) return;
           await rt.store.putMeta('last_server_time', String(sec));
         });
       }
@@ -492,99 +511,160 @@ export class SpiderV2Manager {
 
   isLeader(ownerUid: bigint): boolean {
     const rt = this.runtimes.get(ownerUid);
-    return Boolean(rt && !rt.forgotten && rt.lock.isLeader());
+    return Boolean(rt && rt.isActiveLeader());
   }
 
-  /** Synchronous check whether the v2 runtime for this account has completed initial loading. */
+  /** True when the account is open here, but this window does not own it or is still taking it over. */
+  isStandbyOrAcquiringSync(ownerUid: bigint): boolean {
+    if (ownerUid === 0n) return false;
+    const rt = this.runtimes.get(ownerUid);
+    return Boolean(rt && !rt.forgotten && rt.initialized && !rt.isActiveLeader());
+  }
+
+  /** False while the state is unknown: before the first load, while taking the account over, after a failed read. */
   isAccountLoadedSync(ownerUid: bigint): boolean {
     if (ownerUid === 0n) return false;
     const rt = this.runtimes.get(ownerUid);
-    return Boolean(rt && !rt.forgotten && rt.initialized);
+    return Boolean(rt && !rt.forgotten && rt.initialized && rt.isStateFresh && rt.leadershipState !== 'acquiring');
   }
 
-  /** Refreshes a standby window's read-only v2 snapshot from disk without acquiring leadership. */
-  async reloadReadOnlySnapshot(ownerUid: bigint): Promise<void> {
-    if (ownerUid === 0n) return;
+  /** Only the window that holds the account lock and has reread the disk may write the account's stores. */
+  canWriteStores(ownerUid: bigint): boolean {
     const rt = this.runtimes.get(ownerUid);
-    if (!rt || rt.forgotten || !rt.initialized || rt.lock.isLeader()) return;
+    return Boolean(rt && !rt.forgotten && rt.canWriteStores && rt.lock.isLeader());
+  }
+
+  /** Rereads everything a window without the account lock knows. Does nothing in the window that owns the account. */
+  async refreshStandbyState(ownerUid: bigint): Promise<void> {
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized || rt.leadershipState !== 'standby') return;
     await rt.enqueue(async () => {
-      if (rt.forgotten || rt.lock.isLeader()) return;
-      await rt.store.reloadFromDisk();
-      rt.engine = new SpiderV2Engine(ownerUid, rt.store, () => BigInt(this.serverNowSeconds()));
-      rt.hasCodeNotice = rt.store.getMeta('code_notice') === '1';
-      this.indexEpochsReadOnly(rt);
+      if (rt.forgotten || rt.leadershipState !== 'standby') return;
+      await this.loadStandbyLocked(rt);
     });
   }
 
   // ---- Runtime initialization & seamless v0.1.0 migration (Step 1.2 & 1.4) --------------------
 
+  /** Must not be awaited inside `AccountRuntime.enqueue`, because it waits for work in the same queue. */
   async ensureAccountLoaded(ownerUid: bigint): Promise<AccountRuntime | undefined> {
     if (ownerUid === 0n) return undefined;
-    const existing = this.runtimes.get(ownerUid);
-    if (existing && existing.initialized && !existing.forgotten) return existing;
-    const inflight = this.initPromises.get(ownerUid);
-    if (inflight) return inflight;
-
-    const p = this.initAccountInternal(ownerUid).finally(() => {
-      this.initPromises.delete(ownerUid);
-    });
-    this.initPromises.set(ownerUid, p);
-    return p;
+    let rt = this.runtimes.get(ownerUid);
+    if (!rt || !rt.initialized || rt.forgotten) {
+      let pending = this.initPromises.get(ownerUid);
+      if (!pending) {
+        pending = this.initAccountInternal(ownerUid).finally(() => {
+          this.initPromises.delete(ownerUid);
+        });
+        this.initPromises.set(ownerUid, pending);
+      }
+      rt = await pending;
+    }
+    await rt.handoverPromise;
+    if (!rt.isStateFresh) await this.refreshStandbyState(ownerUid).catch(() => undefined);
+    return rt;
   }
 
   private async initAccountInternal(ownerUid: bigint): Promise<AccountRuntime> {
     const store = new SpiderV2Store(ownerUid, this.archive, this.secureStore, wireChatId);
     if (this.crashHook) store.setCrashHook(this.crashHook);
 
-    let rt!: AccountRuntime;
-    const lock = new AccountCoreLock(ownerUid, this.lockProvider, (becameLeader) => {
-      if (rt && !rt.forgotten && becameLeader && rt.initialized) {
-        void rt.enqueue(async () => {
-          if (rt.forgotten || !rt.lock.isLeader()) return;
-          // Reload ALL shared persistent stores (auto, keys, securityPrefs, archive, v2) before taking over!
-          await this.autoEngine.reload();
-          await this.securityPrefs.reload();
-          await this.archive.reloadAccount(ownerUid);
-          await rt.store.reloadFromDisk();
-          rt.engine = new SpiderV2Engine(ownerUid, rt.store, () => BigInt(this.serverNowSeconds()));
-          await this.postLoadSyncRuntimeLocked(rt);
-          this.transport.onLeadershipChanged?.(ownerUid, true);
-        });
-      } else if (rt && !rt.forgotten) {
-        this.transport.onLeadershipChanged?.(ownerUid, becameLeader);
+    const lock: AccountCoreLock = new AccountCoreLock(ownerUid, this.lockProvider, (becameLeader) => {
+      if (rt.forgotten) return;
+      if (becameLeader) {
+        this.startTakeover(rt);
+      } else {
+        rt.leaveLeadership();
+        this.transport.onLeadershipChanged?.(ownerUid, false);
       }
     });
-
-    rt = new AccountRuntime(ownerUid, store, () => BigInt(this.serverNowSeconds()), lock);
+    const rt = new AccountRuntime(ownerUid, store, () => BigInt(this.serverNowSeconds()), lock);
     this.runtimes.set(ownerUid, rt);
     this.attachSystemLifecycleListeners();
 
     await rt.enqueue(async () => {
       if (rt.forgotten) return;
-      await this.autoEngine.load();
-      await this.keyStore.load();
-      await this.securityPrefs.load();
-      await rt.store.load();
-
-      const savedTime = rt.store.getMeta('last_server_time');
-      if (savedTime) {
-        const parsed = Number(savedTime);
-        if (Number.isFinite(parsed) && parsed >= MIN_VALID_UNIX && parsed > this.persistedServerTimeSec) {
-          this.persistedServerTimeSec = parsed;
-        }
-      }
-
-      const isLeader = await rt.lock.acquireOrStandby();
-      if (isLeader) {
-        await this.postLoadSyncRuntimeLocked(rt);
+      if (await lock.acquireOrStandby()) {
+        rt.leadershipState = 'acquiring';
+        await this.takeOverLocked(rt);
       } else {
-        // Standby window: read-only snapshot only; never mutates device/chat state until leadership transfers
-        rt.hasCodeNotice = rt.store.getMeta('code_notice') === '1';
-        this.indexEpochsReadOnly(rt);
+        await this.loadStandbyLocked(rt).catch(() => undefined);
       }
       rt.initialized = true;
+      this.announceLeadership(rt);
     });
+    // The lock can be granted while the standby state is still loading
+    if (lock.isLeader()) this.startTakeover(rt);
     return rt;
+  }
+
+  private startTakeover(rt: AccountRuntime): void {
+    if (rt.forgotten || !rt.initialized || rt.leadershipState !== 'standby') return;
+    rt.leadershipState = 'acquiring';
+    const handover = rt.enqueue(async () => {
+      await this.takeOverLocked(rt);
+      this.announceLeadership(rt);
+    }).catch(() => undefined).finally(() => {
+      if (rt.handoverPromise === handover) rt.handoverPromise = undefined;
+    });
+    rt.handoverPromise = handover;
+  }
+
+  private announceLeadership(rt: AccountRuntime): void {
+    if (rt.isActiveLeader()) this.transport.onLeadershipChanged?.(rt.ownerUid, true);
+  }
+
+  /** Becomes the leader only after the whole state was reread and synchronized; otherwise gives the lock back. */
+  private async takeOverLocked(rt: AccountRuntime): Promise<void> {
+    const { ownerUid } = rt;
+    try {
+      rt.isStateFresh = false;
+      await this.reloadStoresLocked(ownerUid);
+      await this.archive.reloadAccount(ownerUid);
+      await rt.store.reloadFromDisk();
+      this.rebuildEngine(rt);
+      rt.canWriteStores = true;
+      // The own slot already wins over the shared one, so a failed move is simply retried on the next start
+      await this.autoEngine.migrateAccount(ownerUid).catch(() => undefined);
+      await this.securityPrefs.migrateAccount(ownerUid).catch(() => undefined);
+      await this.transport.migrateAccountState?.(ownerUid).catch(() => undefined);
+      await this.postLoadSyncRuntimeLocked(rt);
+      if (rt.forgotten || !rt.lock.isLeader()) throw new Error('account lock lost');
+      rt.isStateFresh = true;
+      rt.leadershipState = 'leader';
+    } catch {
+      rt.leaveLeadership();
+      await rt.lock.stepDownToStandby();
+    }
+  }
+
+  private async loadStandbyLocked(rt: AccountRuntime): Promise<void> {
+    try {
+      await this.reloadStoresLocked(rt.ownerUid);
+      await this.archive.loadAccountReadOnly(rt.ownerUid);
+      await rt.store.reloadFromDisk(true);
+      this.rebuildEngine(rt);
+      rt.hasCodeNotice = rt.store.getMeta('code_notice') === '1';
+      this.indexEpochsReadOnly(rt);
+      rt.isStateFresh = true;
+    } catch (err) {
+      rt.isStateFresh = false;
+      throw err;
+    }
+  }
+
+  private async reloadStoresLocked(ownerUid: bigint): Promise<void> {
+    await this.autoEngine.reload({ ownerUid });
+    await this.securityPrefs.reload({ ownerUid });
+    await this.transport.reloadAccountState?.(ownerUid);
+  }
+
+  private rebuildEngine(rt: AccountRuntime): void {
+    const savedTime = Number(rt.store.getMeta('last_server_time'));
+    if (savedTime >= MIN_VALID_UNIX && Number.isFinite(savedTime) && savedTime > this.persistedServerTimeSec) {
+      this.persistedServerTimeSec = savedTime;
+    }
+    rt.engine = new SpiderV2Engine(rt.ownerUid, rt.store, () => BigInt(this.serverNowSeconds()));
   }
 
   private indexEpochsReadOnly(rt: AccountRuntime): void {
@@ -630,21 +710,32 @@ export class SpiderV2Manager {
       const dialogId = rt.store.resolveDialogIdForWireChat(wCid);
       const cs = rt.engine.chat(wCid);
       if (dialogId !== 0n) {
+        if (cs.protocolVersion >= 2 && cs.epochs.size === 0) {
+          await this.maybeEnsureSendableEpochLocked(rt, dialogId, wCid, true);
+        }
         const activeEp = rt.engine.activeSendEpoch(wCid);
         if (activeEp) {
           await this.recordSendableEpochSeqLocked(rt, wCid, activeEp.epochSeq);
           clearPlainDialogs.push(dialogId);
-        } else if (cs.protocolVersion >= 2 && cs.epochs.size === 0) {
-          await this.maybeEnsureSendableEpochLocked(rt, dialogId, wCid, true);
         }
         for (const epHex of cs.epochs.keys()) {
           rt.epochToDialog.set(epHex, dialogId);
         }
       }
     }
+
+    if (!legacyId) {
+      const ds = rt.engine.deviceState();
+      await this.autoEngine.ensureIdentity(rt.ownerUid, {
+        deviceId: ds.deviceId,
+        ed25519Public: ds.ed25519Pub,
+        ed25519Private: ds.ed25519Priv,
+      });
+    }
     for (const d of clearPlainDialogs) {
       await this.autoEngine.clearPlainOk(rt.ownerUid, d);
     }
+    await this.keyStore.pruneExpired(rt.ownerUid);
   }
 
   private async migrateExistingV1ChatsLocked(rt: AccountRuntime): Promise<void> {
@@ -689,9 +780,9 @@ export class SpiderV2Manager {
   async noteV1ChatKey(ownerUid: bigint, dialogId: bigint, keyId: number, aeadKey: Uint8Array): Promise<void> {
     if (ownerUid === 0n || dialogId === 0n) return;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return;
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       const wCid = wireChatId(ownerUid, dialogId);
       await rt.store.rememberDialogMapping(wCid, dialogId);
       const confirm = dialogId > 0n && this.securityPrefs.effectiveConfirmNewDevices(ownerUid, dialogId);
@@ -706,7 +797,7 @@ export class SpiderV2Manager {
     } catch (err) {
       // On commit failure / crash hook, reload exact disk state so RAM never drifts ahead of disk
       await rt.store.reloadFromDisk().catch(() => undefined);
-      rt.engine = new SpiderV2Engine(rt.ownerUid, rt.store, () => BigInt(this.serverNowSeconds()));
+      this.rebuildEngine(rt);
       this.indexEpochsReadOnly(rt);
       throw err;
     }
@@ -847,7 +938,7 @@ export class SpiderV2Manager {
   isPlainConsentInvalidatedSync(ownerUid: bigint, dialogId: bigint, plainOkV2Seq: number): boolean {
     if (ownerUid === 0n || dialogId === 0n) return false;
     const rt = this.runtimes.get(ownerUid);
-    if (!rt || rt.forgotten || !rt.initialized || !rt.lock.isLeader()) return true;
+    if (!rt || rt.forgotten || !rt.initialized || !rt.isActiveLeader()) return true;
     const wCid = wireChatId(ownerUid, dialogId);
     const cs = rt.engine.chat(wCid);
     const active = rt.engine.activeSendEpoch(wCid);
@@ -954,7 +1045,7 @@ export class SpiderV2Manager {
     if (rt.forgotten || rt.scheduledEpochRefresh.has(key)) return;
     const timer = setTimeout(() => {
       rt.scheduledEpochRefresh.delete(key);
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       void this.runStaggeredEpochRefresh(rt, dialogId, wCid);
     }, delayMs);
     rt.scheduledEpochRefresh.set(key, timer);
@@ -965,7 +1056,7 @@ export class SpiderV2Manager {
     let sendableSeq = 0;
     let created = false;
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       if (rt.engine.hasSendableOrPendingCleanEpoch(wCid)) return;
       created = await this.maybeEnsureSendableEpochLocked(rt, dialogId, wCid, true, outbox);
       const active = rt.engine.activeSendEpoch(wCid);
@@ -1036,7 +1127,7 @@ export class SpiderV2Manager {
     if (ownerUid === 0n || dialogId === 0n) return 'NO_KEY';
     const rt = await this.ensureAccountLoaded(ownerUid);
     if (!rt || rt.forgotten) return 'NO_KEY';
-    if (!rt.lock.isLeader()) {
+    if (!rt.isActiveLeader()) {
       return this.hasSendableV2EpochSync(ownerUid, dialogId) ? 'SENDABLE' : 'NO_KEY';
     }
     const wCid = wireChatId(ownerUid, dialogId);
@@ -1046,7 +1137,7 @@ export class SpiderV2Manager {
     let earlyResult: EpochSendReady | undefined;
 
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) {
+      if (!rt.isActiveLeader()) {
         earlyResult = 'NO_KEY';
         return;
       }
@@ -1133,7 +1224,7 @@ export class SpiderV2Manager {
   async onTelegramConnected(ownerUid: bigint, serverTimeSec?: number): Promise<void> {
     if (serverTimeSec !== undefined) this.noteServerTime(serverTimeSec);
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return;
 
     const now = this.serverNowSeconds();
     if (rt.syncEpochStartedAtSec === 0 || !rt.telegramSynced || rt.telegramSyncedGen !== rt.syncGeneration) {
@@ -1147,10 +1238,10 @@ export class SpiderV2Manager {
   }
 
   private async retryPendingOutboxAndMissingEpochs(rt: AccountRuntime): Promise<void> {
-    if (rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt.isActiveLeader()) return;
     const outbox: PendingOutboxDispatch[] = [];
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       for (const wCid of rt.store.listChatIds()) {
         const dialogId = rt.store.resolveDialogIdForWireChat(wCid);
         if (dialogId === 0n) continue;
@@ -1169,7 +1260,7 @@ export class SpiderV2Manager {
     if (serverTimeSec !== undefined) this.noteServerTime(serverTimeSec);
     if (this.transport.isTelegramConnected && !this.transport.isTelegramConnected()) return;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return;
 
     const now = this.serverNowSeconds();
     const mono = monotonicSec();
@@ -1216,7 +1307,7 @@ export class SpiderV2Manager {
   }
 
   private async runTelegramControlCatchup(rt: AccountRuntime, sinceUnix: number, gen: number): Promise<void> {
-    if (rt.forgotten || !rt.lock.isLeader() || rt.syncGeneration !== gen) return;
+    if (!rt.isActiveLeader() || rt.syncGeneration !== gen) return;
     if (rt.telegramCatchupRunning) {
       if (rt.telegramCatchupPromise) await rt.telegramCatchupPromise;
       return;
@@ -1256,7 +1347,7 @@ export class SpiderV2Manager {
       let transientAborted = false;
 
       for (const dialogId of dialogs) {
-        if (rt.forgotten || !rt.lock.isLeader() || rt.syncGeneration !== gen) return;
+        if (!rt.isActiveLeader() || rt.syncGeneration !== gen) return;
         const dKey = dialogId.toString();
         const cursorKey = `${META_CATCHUP_CURSOR_PREFIX}${dKey}`;
         const saved = parseCatchupCursor(rt.store.getMeta(cursorKey));
@@ -1272,7 +1363,7 @@ export class SpiderV2Manager {
         if (this.transport.ensureDialogPeerResolved) {
           let peerStatus: V2PeerResolveResult = 'TRANSIENT';
           for (let peerTry = 0; peerTry <= MAX_CATCHUP_TRANSIENT_RETRIES; peerTry++) {
-            if (rt.forgotten || !rt.lock.isLeader() || rt.syncGeneration !== gen) return;
+            if (!rt.isActiveLeader() || rt.syncGeneration !== gen) return;
             peerStatus = await this.transport.ensureDialogPeerResolved(rt.ownerUid, dialogId);
             if (peerStatus !== 'TRANSIENT') break;
             if (this.transport.isTelegramConnected && !this.transport.isTelegramConnected()) break;
@@ -1310,7 +1401,7 @@ export class SpiderV2Manager {
         let dialogDone = false;
 
         while (!dialogDone) {
-          if (rt.forgotten || !rt.lock.isLeader() || rt.syncGeneration !== gen) return;
+          if (!rt.isActiveLeader() || rt.syncGeneration !== gen) return;
           const reqOffsetId = phase === 'TOP' ? topOffsetId : downOffsetId;
           const res = await this.transport.fetchDialogHistoryPage(rt.ownerUid, dialogId, {
             offsetId: reqOffsetId,
@@ -1462,7 +1553,7 @@ export class SpiderV2Manager {
         if (transientAborted) break;
       }
 
-      if (transientAborted || rt.forgotten || !rt.lock.isLeader() || rt.syncGeneration !== gen) {
+      if (transientAborted || !rt.isActiveLeader() || rt.syncGeneration !== gen) {
         return;
       }
 
@@ -1470,7 +1561,7 @@ export class SpiderV2Manager {
         rt.telegramCatchupRunning = false;
         await this.runSafePartialMaintenanceIfDue(rt);
         setTimeout(() => {
-          if (!rt.forgotten && rt.lock.isLeader() && rt.syncGeneration === gen) {
+          if (rt.isActiveLeader() && rt.syncGeneration === gen) {
             void this.runTelegramControlCatchup(rt, sinceUnix, gen);
           }
         }, CATCHUP_CONTINUATION_DELAY_MS);
@@ -1507,7 +1598,7 @@ export class SpiderV2Manager {
   async onRelayPollFinished(ownerUid: bigint, cleanComplete: boolean): Promise<void> {
     if (ownerUid === 0n) return;
     const rt = this.runtimes.get(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return;
     if (!cleanComplete) {
       await this.runSafePartialMaintenanceIfDue(rt);
       return;
@@ -1533,7 +1624,7 @@ export class SpiderV2Manager {
   }
 
   private async maybeCompleteSync(rt: AccountRuntime): Promise<void> {
-    if (!this.hasVerifiedServerTime() || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!this.hasVerifiedServerTime() || !rt.isActiveLeader()) return;
     const now = this.serverNowSeconds();
     const mono = monotonicSec();
     const hasBoxes = this.hasAnyRelayBoxes(rt);
@@ -1569,7 +1660,7 @@ export class SpiderV2Manager {
   }
 
   private async executeMarkSynced(rt: AccountRuntime): Promise<void> {
-    if (rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt.isActiveLeader()) return;
     let preKeyBefore = 0;
     let preKeyAfter = 0;
     const upgradedDialogs: bigint[] = [];
@@ -1578,7 +1669,7 @@ export class SpiderV2Manager {
     const now = this.serverNowSeconds();
 
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       preKeyBefore = rt.engine.deviceState().currentPreKeyId;
       rt.engine.markSynced();
       await this.flushOrReload(rt);
@@ -1622,13 +1713,13 @@ export class SpiderV2Manager {
   }
 
   private async runSafePartialMaintenanceIfDue(rt: AccountRuntime): Promise<void> {
-    if (!this.hasVerifiedServerTime() || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!this.hasVerifiedServerTime() || !rt.isActiveLeader()) return;
     const now = this.serverNowSeconds();
     if (now - rt.lastPartialMaintSec < 3600) return;
     rt.lastPartialMaintSec = now;
     let rotated = false;
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       rotated = rt.engine.maybeRotatePreKey(false);
       for (const wCid of rt.store.listChatIds()) {
         rt.engine.maintenance(wCid);
@@ -1665,7 +1756,7 @@ export class SpiderV2Manager {
   async onChatOpened(ownerUid: bigint, dialogId: bigint): Promise<void> {
     if (ownerUid === 0n || dialogId === 0n) return;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return;
 
     const wCid = wireChatId(ownerUid, dialogId);
     const outbox: PendingOutboxDispatch[] = [];
@@ -1675,7 +1766,7 @@ export class SpiderV2Manager {
     let needInitialAnnounce = false;
 
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
       const wasV1 = rt.engine.canSendV1(wCid);
       if (rt.engine.checkV2Upgrade(wCid)) {
@@ -1712,11 +1803,11 @@ export class SpiderV2Manager {
   async sendAnnounceV2(ownerUid: bigint, dialogId: bigint, needEpoch = false): Promise<string | undefined> {
     if (ownerUid === 0n || dialogId === 0n) return undefined;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return undefined;
+    if (!rt || !rt.isActiveLeader()) return undefined;
     const wCid = wireChatId(ownerUid, dialogId);
     let wire: string | undefined;
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
       wire = rt.engine.buildAnnounce(wCid, needEpoch);
     });
@@ -1729,9 +1820,9 @@ export class SpiderV2Manager {
 
   async initFreshV2Chat(ownerUid: bigint, dialogId: bigint, confirmNewDevices = false): Promise<void> {
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return;
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       const wCid = wireChatId(ownerUid, dialogId);
       await rt.store.rememberDialogMapping(wCid, dialogId);
       rt.engine.initFreshV2Chat(wCid, confirmNewDevices);
@@ -1756,7 +1847,7 @@ export class SpiderV2Manager {
       return undefined;
     }
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return undefined;
+    if (!rt || !rt.isActiveLeader()) return undefined;
 
     const wCid = wireChatId(ownerUid, dialogId);
     const dm = dialogId > 0n;
@@ -1774,7 +1865,7 @@ export class SpiderV2Manager {
     let bufferedKeysToReplay: string[] | undefined;
 
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
 
       if (type === TYPE_ANNOUNCE_V2) {
@@ -1930,13 +2021,13 @@ export class SpiderV2Manager {
   ): Promise<boolean> {
     if (ownerUid === 0n || dialogId === 0n) return false;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return false;
+    if (!rt || !rt.isActiveLeader()) return false;
     const wCid = wireChatId(ownerUid, dialogId);
     let res: V2RotateResult | undefined;
     let sendableSeq = 0;
 
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
       res = rt.engine.rotateEpoch(wCid, bypassRateLimit);
       await this.flushOrReload(rt);
@@ -1971,12 +2062,12 @@ export class SpiderV2Manager {
     packets: readonly string[],
     extraRelayKeys?: Uint8Array[],
   ): Promise<void> {
-    if (packets.length === 0 || rt.forgotten || !rt.lock.isLeader()) return;
+    if (packets.length === 0 || !rt.isActiveLeader()) return;
     const epCopy = epochId.slice();
     const epHex = toHex(epCopy);
 
     for (const pkt of packets) {
-      if (!pkt || rt.forgotten || !rt.lock.isLeader()) continue;
+      if (!pkt || !rt.isActiveLeader()) continue;
 
       // 1. Durable backup-channel write targeting PREVIOUS boxes only (excludeEpochHex!)
       const relayDurable = await this.transport.postControlRelayDurable(
@@ -2014,7 +2105,7 @@ export class SpiderV2Manager {
   ): Promise<void> {
     let sendableSeq = 0;
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       if (rt.engine.confirmEpochPacketSent(wCid, epochId, pkt)) {
         await this.flushOrReload(rt);
         const active = rt.engine.activeSendEpoch(wCid);
@@ -2041,14 +2132,14 @@ export class SpiderV2Manager {
   ): Promise<void> {
     if (ownerUid === 0n || dialogId === 0n) return;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return;
     const wCid = wireChatId(ownerUid, dialogId);
     let vouchWire: string | undefined;
     let onV2 = false;
     let sendableSeq = 0;
 
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
       rt.engine.approveDevice(wCid, userId, deviceId, ed25519Pub);
       await this.flushOrReload(rt);
@@ -2087,7 +2178,7 @@ export class SpiderV2Manager {
   ): Promise<void> {
     if (ownerUid === 0n || dialogId === 0n) return;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return;
     const wCid = wireChatId(ownerUid, dialogId);
     let vouchWire: string | undefined;
     let onV2 = false;
@@ -2095,7 +2186,7 @@ export class SpiderV2Manager {
     const immediateOutbox: PendingOutboxDispatch[] = [];
 
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
       rt.engine.rejectDevice(wCid, userId, deviceId);
       const wasV1 = rt.engine.canSendV1(wCid);
@@ -2137,13 +2228,13 @@ export class SpiderV2Manager {
   async removeUserDevices(ownerUid: bigint, dialogId: bigint, removedUserId: bigint): Promise<void> {
     if (ownerUid === 0n || dialogId === 0n || removedUserId <= 0n) return;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return;
     const wCid = wireChatId(ownerUid, dialogId);
     let removedAny = false;
     let onV2 = false;
 
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       const cs = rt.engine.chat(wCid);
       const devIds: bigint[] = [];
       for (const p of cs.knownDevices.values()) {
@@ -2164,9 +2255,9 @@ export class SpiderV2Manager {
   async setConfirmNewDevices(ownerUid: bigint, dialogId: bigint, enabled: boolean): Promise<void> {
     if (ownerUid === 0n || dialogId === 0n) return;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return;
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       const wCid = wireChatId(ownerUid, dialogId);
       await rt.store.rememberDialogMapping(wCid, dialogId);
       rt.engine.setConfirmNewDevices(wCid, enabled);
@@ -2185,9 +2276,9 @@ export class SpiderV2Manager {
   ): Promise<void> {
     if (ownerUid === 0n || dialogId === 0n) return;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return;
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       const wCid = wireChatId(ownerUid, dialogId);
       await rt.store.rememberDialogMapping(wCid, dialogId);
       rt.engine.notePeerCapsLevel(wCid, userId, deviceId, capsLevel, ed25519Pub, trusted);
@@ -2199,13 +2290,13 @@ export class SpiderV2Manager {
   async migrateGroupToSupergroup(ownerUid: bigint, fromDialogId: bigint, toDialogId: bigint): Promise<boolean> {
     if (ownerUid === 0n || fromDialogId >= 0n || toDialogId >= 0n || fromDialogId === toDialogId) return false;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return false;
+    if (!rt || !rt.isActiveLeader()) return false;
     const fromWire = wireChatId(ownerUid, fromDialogId);
     const toWire = wireChatId(ownerUid, toDialogId);
     let wasV2 = false;
 
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       const oldCs = rt.engine.chat(fromWire);
       wasV2 = oldCs.protocolVersion >= 2;
       if (!wasV2) return;
@@ -2261,7 +2352,7 @@ export class SpiderV2Manager {
     if (!rt || rt.forgotten || !cacheKey) return;
     rt.sentWireLru.delete(cacheKey);
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       await rt.store.removeSentCache(cacheKey);
     });
   }
@@ -2278,7 +2369,7 @@ export class SpiderV2Manager {
   ): Promise<V2SendResult | undefined> {
     if (ownerUid === 0n || sourceDialogId === 0n) return undefined;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) {
+    if (!rt || !rt.isActiveLeader()) {
       return {
         ok: false,
         error: 'not_leader',
@@ -2312,7 +2403,7 @@ export class SpiderV2Manager {
     const now = BigInt(this.serverNowSeconds());
 
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) {
+      if (!rt.isActiveLeader()) {
         res = {
           ok: false,
           error: 'not_leader',
@@ -2441,33 +2532,16 @@ export class SpiderV2Manager {
     if (ownerUid === 0n || dialogId === 0n || !wire) return undefined;
     const rt = await this.ensureAccountLoaded(ownerUid);
     if (!rt || rt.forgotten) return undefined;
-    if (!rt.lock.isLeader()) {
-      // Standby window can still read already-archived records without mutating chains
-      const cached = rt.store.getArchive(wireIdBytes(wire));
-      if (cached && cached.chatId === wireChatId(ownerUid, dialogId)) {
-        return {
-          status: 'FROM_ARCHIVE',
-          body: cached.body,
-          isMedia: cached.isMedia,
-          senderUserId: cached.senderUserId,
-          senderDeviceId: cached.senderDeviceId,
-          msgIndex: -1,
-          v2Auth: cached.v2Auth,
-          archiveFailed: false,
-          needRotation: false,
-          snapshotRollbackDetected: false,
-          duplicateIndexAnomaly: false,
-          trustedLock: cached.trustedLock ?? true,
-          legacyFormat: cached.legacyFormat ?? false,
-        };
-      }
-      return undefined;
+    if (!rt.isActiveLeader()) {
+      // The leader may have archived this message after the last archive reload in this window
+      await this.archive.get(ownerUid, wireIdHex(wire)).catch(() => undefined);
+      return this.peekArchiveSync(ownerUid, dialogId, wireIdBytes(wire));
     }
 
     const wCid = wireChatId(ownerUid, dialogId);
     let res: V2RecvResult | undefined;
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
       rt.store.setSingleArchiveContext(arcCtx);
       try {
@@ -2488,15 +2562,20 @@ export class SpiderV2Manager {
     dialogId: bigint,
     items: readonly V2BatchRecvItem[],
     ctxByWireHex?: Map<string, V2ArchiveWriteContext>,
-  ): Promise<V2RecvResult[]> {
+  ): Promise<(V2RecvResult | undefined)[]> {
     if (ownerUid === 0n || dialogId === 0n || items.length === 0) return [];
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return [];
+    if (!rt || rt.forgotten) return [];
+    if (!rt.isActiveLeader()) {
+      return Promise.all(items.map((item) => (
+        this.receiveSingle(ownerUid, dialogId, item.context, item.wire, item.transportSenderUid, item.viewOnce, 0)
+      )));
+    }
 
     const wCid = wireChatId(ownerUid, dialogId);
     let results: V2RecvResult[] = [];
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
       if (ctxByWireHex) {
         for (const [k, v] of ctxByWireHex.entries()) {
@@ -2544,7 +2623,7 @@ export class SpiderV2Manager {
     const parsed = parseMessageV2(wire);
     if (!parsed) return;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return;
 
     const epHex = toHex(parsed.epochId);
     const wireHex = wireIdHex(wire);
@@ -2576,7 +2655,7 @@ export class SpiderV2Manager {
     epHex: string,
     msgDate: number,
   ): Promise<void> {
-    if (rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt.isActiveLeader()) return;
     const wCid = wireChatId(rt.ownerUid, dialogId);
     const hasEp = () => rt.engine.chat(wCid).epochs.has(epHex);
 
@@ -2592,7 +2671,7 @@ export class SpiderV2Manager {
       if (peerRes === 'OK') {
         let offsetId = 0;
         for (let page = 0; page < SEARCH_EPOCH_MAX_PAGES; page++) {
-          if (hasEp() || rt.forgotten || !rt.lock.isLeader()) return;
+          if (hasEp() || !rt.isActiveLeader()) return;
           const res = await this.transport.fetchDialogHistoryPage(rt.ownerUid, dialogId, page === 0 && msgDate > 0
             ? { offsetDate: msgDate + 300, addOffset: -10, limit: CATCHUP_PAGE_SIZE }
             : { offsetId, limit: CATCHUP_PAGE_SIZE });
@@ -2615,7 +2694,7 @@ export class SpiderV2Manager {
       }
     }
 
-    if (hasEp() || rt.forgotten || !rt.lock.isLeader()) return;
+    if (hasEp() || !rt.isActiveLeader()) return;
 
     // 3. Rate-limited NEED_EPOCH announce (never for ancient >30d history)
     const now = this.serverNowSeconds();
@@ -2628,7 +2707,7 @@ export class SpiderV2Manager {
   }
 
   private async onEpochInstalled(rt: AccountRuntime, dialogId: bigint, epochId: Uint8Array): Promise<void> {
-    if (rt.forgotten || !rt.lock.isLeader()) return;
+    if (!rt.isActiveLeader()) return;
     const epHex = toHex(epochId);
     const pending = await rt.store.takePendingWiresForEpoch(dialogId, epHex);
     if (pending.length === 0) return;
@@ -2654,14 +2733,15 @@ export class SpiderV2Manager {
     const results = await this.receiveBatch(rt.ownerUid, dialogId, batch, ctxMap);
     const decrypted: V2DecryptedPendingItem[] = [];
     for (let i = 0; i < pending.length && i < results.length; i++) {
-      if (results[i].status === 'OK' || results[i].status === 'FROM_ARCHIVE') {
+      const result = results[i];
+      if (result?.status === 'OK' || result?.status === 'FROM_ARCHIVE') {
         decrypted.push({
           dialogId,
           msgId: pending[i].msgId,
           wireHex: pending[i].wireHex,
           senderId: pending[i].senderId,
           date: pending[i].date,
-          result: results[i],
+          result,
         });
       }
     }
@@ -2675,13 +2755,13 @@ export class SpiderV2Manager {
   async consumeViewOnce(ownerUid: bigint, dialogId: bigint, msgId: number, explicitWireId?: Uint8Array): Promise<boolean> {
     if (ownerUid === 0n || dialogId === 0n) return false;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || rt.forgotten || !rt.lock.isLeader()) return false;
+    if (!rt || !rt.isActiveLeader()) return false;
     const wireId = explicitWireId ?? rt.viewOnceWireByMsg.get(`${dialogId}:${msgId}`);
     rt.viewOnceWireByMsg.delete(`${dialogId}:${msgId}`);
     if (!wireId) return false;
     let consumed = false;
     await rt.enqueue(async () => {
-      if (rt.forgotten || !rt.lock.isLeader()) return;
+      if (!rt.isActiveLeader()) return;
       consumed = rt.engine.consumeViewOnce(wireChatId(ownerUid, dialogId), wireId);
       await this.flushOrReload(rt);
     });
@@ -2859,10 +2939,10 @@ export class SpiderV2Manager {
   async forgetChatKeys(ownerUid: bigint, dialogId: bigint): Promise<void> {
     if (ownerUid === 0n || dialogId === 0n) return;
     const rt = this.runtimes.get(ownerUid);
-    if (!rt || rt.forgotten) return;
+    if (!rt || !rt.isActiveLeader()) return;
     const wCid = wireChatId(ownerUid, dialogId);
     await rt.enqueue(async () => {
-      if (rt.forgotten) return;
+      if (!rt.isActiveLeader()) return;
       const cs = rt.engine.chat(wCid);
       for (const epHex of Array.from(cs.epochs.keys())) {
         rt.epochToDialog.delete(epHex);

@@ -920,7 +920,7 @@ export class SpiderRelayEngine {
 
     if (item.type === RELAY_TYPE_HELLO) {
       if (item.envelope.length >= 1) {
-        await this.capsStore.note(item.userId, item.deviceId, item.envelope[0]);
+        await this.capsStore.note(item.userId, item.deviceId, item.envelope[0], key.ownerUid);
         this.v2Bridge?.onPeerCaps?.(key.ownerUid, key.dialogId, item.userId, item.deviceId, item.envelope[0]);
       }
       return;

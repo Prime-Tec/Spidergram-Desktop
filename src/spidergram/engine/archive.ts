@@ -1049,6 +1049,11 @@ export class SpiderArchiveStore {
     return this.getOrCreateKey(ownerUid);
   }
 
+  /** Returns the archive key without creating one, so that it is safe in a window that does not own the account. */
+  async findArchiveKey(ownerUid: bigint): Promise<Uint8Array | undefined> {
+    return this.keyCache.get(ownerUid.toString()) ?? this.readKey(ownerUid);
+  }
+
   /** Returns the cached archive key synchronously (undefined until loadAccount/ensureArchiveKey runs). */
   getArchiveKeySync(ownerUid: bigint): Uint8Array | undefined {
     return this.keyCache.get(ownerUid.toString());
@@ -1103,34 +1108,42 @@ export class SpiderArchiveStore {
     return !this.hasKeyError(ownerUid) && !this.hasWriteError(ownerUid);
   }
 
-  private async getOrCreateKey(ownerUid: bigint): Promise<Uint8Array> {
+  private async readKey(ownerUid: bigint): Promise<Uint8Array | undefined> {
     const uidStr = ownerUid.toString();
-    const cached = this.keyCache.get(uidStr);
-    if (cached) return cached;
+    let errorText = 'Не удалось получить доступ к ключу локального архива.';
     try {
       const rawB64 = await this.secureStore.load(`${KEY_PREFIX}${uidStr}`);
-      if (rawB64 !== undefined) {
-        const decoded = fromBase64(rawB64);
-        if (decoded.length === ARCHIVE_KEY_BYTES) {
-          this.keyCache.set(uidStr, decoded);
-          this.keyErrors.delete(uidStr);
-          return decoded;
-        }
-        // Existing DPAPI key slot was corrupted: surface error, do NOT silently rotate over old records!
-        this.keyErrors.set(uidStr, 'Не удалось расшифровать ключ локального архива.');
-        throw new Error('corrupt archive key');
-      }
-      const fresh = randomBytes(ARCHIVE_KEY_BYTES);
-      await this.secureStore.save(`${KEY_PREFIX}${uidStr}`, toBase64(fresh));
-      this.keyCache.set(uidStr, fresh);
+      if (rawB64 === undefined) return undefined;
+      errorText = 'Не удалось расшифровать ключ локального архива.';
+      const key = fromBase64(rawB64);
+      if (key.length !== ARCHIVE_KEY_BYTES) throw new Error('corrupt archive key');
+      this.keyCache.set(uidStr, key);
       this.keyErrors.delete(uidStr);
-      return fresh;
+      return key;
     } catch (err) {
-      if (!this.keyErrors.has(uidStr)) {
-        this.keyErrors.set(uidStr, 'Не удалось получить доступ к ключу локального архива.');
-      }
+      this.keyErrors.set(uidStr, errorText);
       throw err;
     }
+  }
+
+  private async getOrCreateKey(ownerUid: bigint): Promise<Uint8Array> {
+    const existing = await this.findArchiveKey(ownerUid);
+    if (existing) return existing;
+    return this.createKey(ownerUid);
+  }
+
+  private async createKey(ownerUid: bigint): Promise<Uint8Array> {
+    const uidStr = ownerUid.toString();
+    const fresh = randomBytes(ARCHIVE_KEY_BYTES);
+    try {
+      await this.secureStore.save(`${KEY_PREFIX}${uidStr}`, toBase64(fresh));
+    } catch (err) {
+      this.keyErrors.set(uidStr, 'Не удалось получить доступ к ключу локального архива.');
+      throw err;
+    }
+    this.keyCache.set(uidStr, fresh);
+    this.keyErrors.delete(uidStr);
+    return fresh;
   }
 
   private memOf(ownerUid: bigint): Map<string, SpiderArchiveRecord> {
@@ -1145,73 +1158,82 @@ export class SpiderArchiveStore {
 
   /** Warms the in-memory decrypted map and per-chat backfill flags for synchronous reads. */
   async loadAccount(ownerUid: bigint): Promise<void> {
-    if (ownerUid === 0n) return;
+    return this.loadAccountOnce(ownerUid, false);
+  }
+
+  /** Same as `loadAccount`, but never writes: neither an archive key nor backfill flags. */
+  async loadAccountReadOnly(ownerUid: bigint): Promise<void> {
+    return this.loadAccountOnce(ownerUid, true);
+  }
+
+  private async loadAccountOnce(ownerUid: bigint, isReadOnly: boolean): Promise<void> {
     const uidStr = ownerUid.toString();
-    if (this.loadedAccounts.has(uidStr)) return;
+    if (ownerUid === 0n || this.loadedAccounts.has(uidStr)) return undefined;
     const existing = this.loadPromises.get(uidStr);
     if (existing) return existing;
-    const promise = (async () => {
-      let key: Uint8Array;
+    const promise = this.enqueueWrite(ownerUid, async () => {
+      let key: Uint8Array | undefined;
       try {
-        key = await this.getOrCreateKey(ownerUid);
+        key = isReadOnly ? await this.findArchiveKey(ownerUid) : await this.getOrCreateKey(ownerUid);
       } catch {
         // Error is recorded in keyErrors so UI surfaces it and key pruning stays blocked.
-        return;
       }
-      const rows = await this.backend.getAllRows(ownerUid);
-      const m = this.memOf(ownerUid);
-      for (const row of rows) {
-        if (m.has(row.wireHex)) continue;
-        const wireId = fromHex(row.wireHex);
-        if (!wireId || wireId.length !== ARCHIVE_WIRE_ID_BYTES) continue;
-        const rec = openArchiveRecord(key, ownerUid, wireId, row.blob);
-        if (rec) {
-          m.set(row.wireHex, rec);
-        }
-      }
-      const states = await this.backend.getAllBackfillStates(ownerUid);
-      const doneSet = new Set<string>();
-      const backfillFixed = await this.backend.getMeta(ownerUid, 'backfill_v2_fixed');
-      if (backfillFixed !== '1') {
-        // One-time migration: older Desktop builds could mark backfill complete without
-        // paging GetHistory; reset existing markers once so 90-day backfill runs cleanly.
-        const nowSec = Math.floor(Date.now() / 1000);
-        for (const st of states) {
-          if (st.done || st.minMid > 0) {
-            await this.backend.setBackfillState(ownerUid, {
-              dialogId: st.dialogId,
-              minMid: 0,
-              done: false,
-              updatedAt: nowSec,
-            });
-          }
-        }
-        await this.backend.setMeta(ownerUid, 'backfill_complete', '0');
-        await this.backend.setMeta(ownerUid, 'backfill_v2_fixed', '1');
-      } else {
-        for (const st of states) {
-          if (st.done) doneSet.add(st.dialogId);
-        }
-      }
-      this.completedDialogs.set(uidStr, doneSet);
-      this.loadedAccounts.add(uidStr);
-    })().finally(() => {
+      if (key) await this.loadAccountLocked(ownerUid, key, isReadOnly);
+    }).finally(() => {
       this.loadPromises.delete(uidStr);
     });
     this.loadPromises.set(uidStr, promise);
     return promise;
   }
 
-  /** Forces a fresh reload of an account's archive cache & backfill flags from disk (used on window handover). */
-  async reloadAccount(ownerUid: bigint): Promise<void> {
-    if (ownerUid === 0n) return;
+  /** Rereads the archive key, records and backfill flags. The previous state stays when the disk cannot be read. */
+  async reloadAccount(ownerUid: bigint, isReadOnly = false): Promise<void> {
+    if (ownerUid === 0n) return undefined;
+    return this.enqueueWrite(ownerUid, async () => {
+      const key = await this.readKey(ownerUid) ?? (isReadOnly ? undefined : await this.createKey(ownerUid));
+      if (key) await this.loadAccountLocked(ownerUid, key, isReadOnly);
+    });
+  }
+
+  private async loadAccountLocked(ownerUid: bigint, key: Uint8Array, isReadOnly: boolean): Promise<void> {
     const uidStr = ownerUid.toString();
-    const pending = this.writeChains.get(uidStr);
-    if (pending) await pending;
-    this.loadedAccounts.delete(uidStr);
-    this.memCache.delete(uidStr);
-    this.completedDialogs.delete(uidStr);
-    await this.loadAccount(ownerUid);
+    const rows = await this.backend.getAllRows(ownerUid);
+    const mem = new Map<string, SpiderArchiveRecord>();
+    for (const row of rows) {
+      const wireId = fromHex(row.wireHex);
+      if (!wireId || wireId.length !== ARCHIVE_WIRE_ID_BYTES) continue;
+      const rec = openArchiveRecord(key, ownerUid, wireId, row.blob);
+      if (rec) {
+        mem.set(row.wireHex, rec);
+      }
+    }
+    const states = await this.backend.getAllBackfillStates(ownerUid);
+    const doneSet = new Set<string>();
+    const backfillFixed = await this.backend.getMeta(ownerUid, 'backfill_v2_fixed');
+    if (backfillFixed !== '1' && !isReadOnly) {
+      // One-time migration: older Desktop builds could mark backfill complete without
+      // paging GetHistory; reset existing markers once so 90-day backfill runs cleanly.
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const st of states) {
+        if (st.done || st.minMid > 0) {
+          await this.backend.setBackfillState(ownerUid, {
+            dialogId: st.dialogId,
+            minMid: 0,
+            done: false,
+            updatedAt: nowSec,
+          });
+        }
+      }
+      await this.backend.setMeta(ownerUid, 'backfill_complete', '0');
+      await this.backend.setMeta(ownerUid, 'backfill_v2_fixed', '1');
+    } else if (backfillFixed === '1') {
+      for (const st of states) {
+        if (st.done) doneSet.add(st.dialogId);
+      }
+    }
+    this.memCache.set(uidStr, mem);
+    this.completedDialogs.set(uidStr, doneSet);
+    this.loadedAccounts.add(uidStr);
   }
 
   /** Synchronous read from warm cache (for decryptApiMessageInPlace). */
@@ -1232,8 +1254,8 @@ export class SpiderArchiveStore {
   private async getUnlocked(ownerUid: bigint, wireHex: string): Promise<SpiderArchiveRecord | undefined> {
     const cached = this.getSync(ownerUid, wireHex);
     if (cached) return cached;
-    const key = await this.getOrCreateKey(ownerUid);
-    const row = await this.backend.getRow(ownerUid, wireHex);
+    const key = await this.findArchiveKey(ownerUid);
+    const row = key && await this.backend.getRow(ownerUid, wireHex);
     if (!row) return undefined;
     const wireId = fromHex(wireHex);
     if (!wireId || wireId.length !== ARCHIVE_WIRE_ID_BYTES) return undefined;
@@ -1254,7 +1276,7 @@ export class SpiderArchiveStore {
         if (rec.dialogId === dialogId && rec.msgId === msgId) return rec;
       }
     }
-    await this.loadAccount(ownerUid);
+    await this.loadAccountReadOnly(ownerUid);
     const loaded = this.memCache.get(ownerUid.toString());
     if (loaded) {
       for (const rec of loaded.values()) {
@@ -1494,7 +1516,7 @@ export class SpiderArchiveStore {
     ownerUid: bigint,
     opts?: { dialogId?: bigint; sinceUnix?: number; excludedDialogs?: Set<bigint> },
   ): Promise<SpiderArchiveRecord[]> {
-    await this.loadAccount(ownerUid);
+    await this.loadAccountReadOnly(ownerUid);
     const m = this.memOf(ownerUid);
     const out: SpiderArchiveRecord[] = [];
     for (const r of m.values()) {

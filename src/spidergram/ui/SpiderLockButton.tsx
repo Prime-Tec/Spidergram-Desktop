@@ -31,7 +31,10 @@ const SpiderLockButton = ({ chatId, threadId, peer }: OwnProps) => {
   const handleClick = (e: React.MouseEvent) => {
     e.preventDefault();
     const eff = spidergramRuntime.getSecurityEffective(chatId);
-    if (!state.hasKey || state.pendingCount > 0 || e.shiftKey || (state.isSendingEncrypted && eff.alwaysEncrypt)) {
+    if (
+      state.isStandbyWindow || !state.hasKey || state.pendingCount > 0 || e.shiftKey
+      || (state.isSendingEncrypted && eff.alwaysEncrypt)
+    ) {
       setIsModalOpen(true);
     } else {
       void spidergramRuntime.toggleChatEncryption(chatId, threadId, peer);

@@ -30,6 +30,7 @@ describe('A5 Runtime Enforcement (alwaysEncrypt, noScreenshots lifecycle, 3 noti
     await spidergramRuntime.forgetAccount(1001n);
     spidergramRuntime.setCurrentUser('1001');
     await spidergramRuntime.ensureLoaded();
+    await spidergramRuntime.v2.ensureAccountLoaded(1001n);
   });
 
   it('alwaysEncrypt blocks unlocking the lock and blocks plaintext when key is absent', async () => {

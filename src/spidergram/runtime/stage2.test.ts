@@ -278,6 +278,7 @@ describe('Spidergram Desktop Stage 2: parity with Android spider.35', () => {
       '@type': 'updateConnectionState',
       connectionState: 'connectionStateReady',
     });
+    await spidergramRuntime.v2.ensureAccountLoaded(ownerUid);
     await spidergramRuntime.auto.ensureIdentity(ownerUid);
     await spidergramRuntime.keyStore.generate(ownerUid, -88101n);
 

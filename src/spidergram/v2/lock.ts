@@ -120,6 +120,7 @@ export class AccountCoreLock {
   private releaseWebLock?: () => void;
   private channel?: BroadcastChannel;
   private unloadHandler?: () => void;
+  private isWaitingForWebLock = false;
   private standbyRetryTimer?: ReturnType<typeof setInterval>;
 
   constructor(
@@ -146,17 +147,7 @@ export class AccountCoreLock {
 
     const webName = `spidergram-v2-core-${this.ownerUid.toString()}`;
     const releaseWeb = await this.provider.acquireWebLock(webName, true);
-    if (releaseWeb) {
-      const procOk = await this.provider.acquireProcessLock(this.ownerUid, this.instanceId);
-      if (procOk) {
-        this.releaseWebLock = releaseWeb;
-        this.held = true;
-        this.attachLifecycleListeners();
-        this.onLeadershipChanged?.(true);
-        return true;
-      }
-      releaseWeb();
-    }
+    if (releaseWeb && await this.completeAcquisition(releaseWeb)) return true;
 
     // Another window or process currently owns the v2 core: start passive takeover watcher
     this.startStandbyTakeover(webName);
@@ -164,26 +155,40 @@ export class AccountCoreLock {
     return false;
   }
 
+  /** Turns a granted web lock into ownership, or gives the web lock back. */
+  private async completeAcquisition(releaseWeb: () => void): Promise<boolean> {
+    if (this.closed || this.held) {
+      releaseWeb();
+      return false;
+    }
+    const hasProcessLock = await this.provider.acquireProcessLock(this.ownerUid, this.instanceId).catch(() => false);
+    if (!hasProcessLock || this.closed) {
+      if (hasProcessLock) await this.releaseProcessLock();
+      releaseWeb();
+      return false;
+    }
+    this.clearStandbyTimer();
+    this.releaseWebLock = releaseWeb;
+    this.held = true;
+    this.attachLifecycleListeners();
+    this.onLeadershipChanged?.(true);
+    return true;
+  }
+
+  private async releaseProcessLock(): Promise<void> {
+    await this.provider.releaseProcessLock(this.ownerUid, this.instanceId).catch(() => undefined);
+  }
+
   private startStandbyTakeover(webName: string): void {
     if (this.closed) return;
     // 1. Wait on blocking Web Lock so takeover is instant when sibling tab/window closes
-    void this.provider.acquireWebLock(webName, false).then(async (releaseWeb) => {
-      if (this.closed || !releaseWeb) {
-        releaseWeb?.();
-        return;
-      }
-      const procOk = await this.provider.acquireProcessLock(this.ownerUid, this.instanceId);
-      if (procOk && !this.closed) {
-        this.clearStandbyTimer();
-        this.releaseWebLock = releaseWeb;
-        this.held = true;
-        this.attachLifecycleListeners();
-        this.onLeadershipChanged?.(true);
-      } else {
-        releaseWeb();
-        this.ensureStandbyPoll(webName);
-      }
-    });
+    if (!this.isWaitingForWebLock) {
+      this.isWaitingForWebLock = true;
+      void this.provider.acquireWebLock(webName, false).then(async (releaseWeb) => {
+        this.isWaitingForWebLock = false;
+        if (releaseWeb && !await this.completeAcquisition(releaseWeb)) this.ensureStandbyPoll(webName);
+      });
+    }
     // 2. Also listen on BroadcastChannel for explicit release notifications
     if (typeof BroadcastChannel !== 'undefined' && !this.channel) {
       try {
@@ -207,22 +212,9 @@ export class AccountCoreLock {
         this.clearStandbyTimer();
         return;
       }
-      void this.provider.acquireWebLock(webName, true).then(async (releaseWeb) => {
-        if (!releaseWeb || this.closed || this.held) {
-          releaseWeb?.();
-          return;
-        }
-        const procOk = await this.provider.acquireProcessLock(this.ownerUid, this.instanceId);
-        if (procOk && !this.closed) {
-          this.clearStandbyTimer();
-          this.releaseWebLock = releaseWeb;
-          this.held = true;
-          this.attachLifecycleListeners();
-          this.onLeadershipChanged?.(true);
-        } else {
-          releaseWeb();
-        }
-      });
+      void this.provider.acquireWebLock(webName, true).then((releaseWeb) => (
+        releaseWeb && this.completeAcquisition(releaseWeb)
+      ));
     }, 2000);
   }
 
@@ -242,6 +234,19 @@ export class AccountCoreLock {
     window.addEventListener('unload', this.unloadHandler);
   }
 
+  /** Gives the account back after a failed takeover and keeps trying to get it later. */
+  async stepDownToStandby(): Promise<void> {
+    if (this.closed || !this.held) return;
+    this.held = false;
+    const releaseWeb = this.releaseWebLock;
+    this.releaseWebLock = undefined;
+    // The process lock goes first, otherwise the next window gets the web lock but is refused by the process lock
+    await this.releaseProcessLock();
+    releaseWeb?.();
+    this.ensureStandbyPoll(`spidergram-v2-core-${this.ownerUid.toString()}`);
+    this.onLeadershipChanged?.(false);
+  }
+
   async release(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -258,7 +263,7 @@ export class AccountCoreLock {
     } finally {
       this.releaseWebLock = undefined;
     }
-    await this.provider.releaseProcessLock(this.ownerUid, this.instanceId).catch(() => undefined);
+    await this.releaseProcessLock();
     if (wasLeader && typeof BroadcastChannel !== 'undefined') {
       try {
         const ch = this.channel ?? new BroadcastChannel(`spidergram-v2-leader-${this.ownerUid.toString()}`);

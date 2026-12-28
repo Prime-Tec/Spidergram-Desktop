@@ -823,6 +823,8 @@ describe('Step 3.3: Desktop speed benchmark (v1 baseline vs v2 send & open-chat 
     v1RtB.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' });
     await v1RtA.ensureLoaded();
     await v1RtB.ensureLoaded();
+    await v1RtA.v2.ensureAccountLoaded(aliceUid);
+    await v1RtB.v2.ensureAccountLoaded(bobUid);
     const k = await v1RtA.keyStore.generate(aliceUid, bobUid);
     await v1RtB.keyStore.importKey(bobUid, aliceUid, exportSpiderKey(k), 'imported');
     const bobChat = makeDmChat(bobUid);
@@ -884,7 +886,7 @@ describe('Step 3.3: Desktop speed benchmark (v1 baseline vs v2 send & open-chat 
     const t0V2Open = performance.now();
     const batchRes = await pair.bob.v2.receiveBatch(pair.bobUid, pair.aliceUid, batchItems);
     const v2Open200Ms = performance.now() - t0V2Open;
-    expect(batchRes.every((r) => r.status === 'OK')).toBe(true);
+    expect(batchRes.every((r) => r?.status === 'OK')).toBe(true);
 
     // Emit structured benchmark line for report capture
     console.log('SPIDERGRAM_DESKTOP_BENCHMARK=' + JSON.stringify({

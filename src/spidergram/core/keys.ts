@@ -3,6 +3,7 @@
  * plain-topic toggles, backed by a pluggable SecureStoreBackend (Windows DPAPI in Tauri).
  * Ported from Android SpiderKeys.java (808ec7f3).
  */
+import { AccountSlotStore, parseUid } from './accountSlots';
 import { fromBase64, fromBase64UrlNoPad, toBase64, toBase64UrlNoPad, toHex } from './bytes';
 import { deriveAeadKey, deriveKeyFingerprint, deriveKeyId } from './codec';
 import { KEY_BYTES, randomBytes } from './crypto';
@@ -136,22 +137,76 @@ function compareKeysDesc(a: SpiderChatKey, b: SpiderChatKey): number {
 
 const KEYS_SLOT = 'spider_keys_v2';
 
-export class SpiderKeyStore {
-  private readonly backend: SecureStoreBackend;
+function parseAccountRecord(ownerUid: bigint, acc: StoredAccountData): AccountRecord {
+  const rec: AccountRecord = {
+    chats: new Map(),
+    byId: new Map(),
+    pruned: new Set(),
+    plainTopics: new Map(),
+    readOnly: new Set(),
+  };
+  if (acc.pruned) {
+    for (const id of acc.pruned) rec.pruned.add(id | 0);
+  }
+  if (acc.readOnly) {
+    for (const id of acc.readOnly) rec.readOnly.add(id | 0);
+  }
+  if (acc.plainTopics) {
+    for (const [didStr, topics] of Object.entries(acc.plainTopics)) {
+      rec.plainTopics.set(BigInt(didStr), new Set(topics.map((t) => BigInt(t))));
+    }
+  }
+  if (acc.chats) {
+    for (const [didStr, entry] of Object.entries(acc.chats)) {
+      const dialogId = BigInt(didStr);
+      const keys: SpiderChatKey[] = [];
+      for (const item of entry.keys) {
+        const secret = fromBase64(item.s);
+        if (secret.length === KEY_BYTES) {
+          const k = makeSpiderChatKey(ownerUid, dialogId, secret, BigInt(item.c));
+          keys.push(k);
+          rec.byId.set(k.keyId, k);
+        }
+      }
+      keys.sort(compareKeysDesc);
+      if (keys.length > 0 || !entry.send) {
+        rec.chats.set(dialogId, { send: Boolean(entry.send), keys });
+      }
+    }
+  }
+  return rec;
+}
+
+function serializeAccountRecord(rec: AccountRecord): StoredAccountData {
+  const chats: Record<string, StoredChatEntry> = {};
+  for (const [dialogId, chat] of rec.chats.entries()) {
+    chats[dialogId.toString()] = {
+      send: chat.send,
+      keys: chat.keys.map((k) => ({ s: toBase64(k.secret), c: k.created.toString() })),
+    };
+  }
+  const plainTopics: Record<string, string[]> = {};
+  for (const [dialogId, topics] of rec.plainTopics.entries()) {
+    if (topics.size > 0) {
+      plainTopics[dialogId.toString()] = Array.from(topics, (t) => t.toString());
+    }
+  }
+  return {
+    chats,
+    pruned: Array.from(rec.pruned).slice(-MAX_PRUNED_IDS),
+    plainTopics,
+    readOnly: rec.readOnly.size > 0 ? Array.from(rec.readOnly) : undefined,
+  };
+}
+
+export class SpiderKeyStore extends AccountSlotStore<AccountRecord> {
   private readonly accounts = new Map<bigint, AccountRecord>();
-  private loaded = false;
-  private nowFn: () => bigint;
+  private readonly nowFn: () => bigint;
   private pruneGuard?: (ownerUid: bigint, dialogId: bigint) => boolean;
-  private onMutated?: () => void;
 
   constructor(backend: SecureStoreBackend, nowFn: () => bigint = () => BigInt(Math.floor(Date.now() / 1000))) {
-    this.backend = backend;
+    super(backend, KEYS_SLOT);
     this.nowFn = nowFn;
-  }
-
-  /** Optional callback fired after persisting key changes so sibling windows can refresh. */
-  setOnMutated(cb: (() => void) | undefined): void {
-    this.onMutated = cb;
   }
 
   /** Optional guard: returns true only when old keys for (ownerUid, dialogId) are safe to prune. */
@@ -163,84 +218,33 @@ export class SpiderKeyStore {
     return this.nowFn();
   }
 
-  async load(): Promise<void> {
-    if (this.loaded) return;
-    const raw = await this.backend.load(KEYS_SLOT);
-    this.accounts.clear();
-    if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, StoredAccountData>;
-      for (const [uidStr, acc] of Object.entries(parsed)) {
-        const ownerUid = BigInt(uidStr);
-        const rec = this.getOrCreateAccount(ownerUid);
-        if (acc.pruned) {
-          for (const id of acc.pruned) rec.pruned.add(id | 0);
-        }
-        if (acc.readOnly) {
-          for (const id of acc.readOnly) rec.readOnly.add(id | 0);
-        }
-        if (acc.plainTopics) {
-          for (const [didStr, topics] of Object.entries(acc.plainTopics)) {
-            rec.plainTopics.set(BigInt(didStr), new Set(topics.map((t) => BigInt(t))));
-          }
-        }
-        if (acc.chats) {
-          for (const [didStr, entry] of Object.entries(acc.chats)) {
-            const dialogId = BigInt(didStr);
-            const keys: SpiderChatKey[] = [];
-            for (const item of entry.keys) {
-              const secret = fromBase64(item.s);
-              if (secret.length === KEY_BYTES) {
-                const k = makeSpiderChatKey(ownerUid, dialogId, secret, BigInt(item.c));
-                keys.push(k);
-                rec.byId.set(k.keyId, k);
-              }
-            }
-            keys.sort(compareKeysDesc);
-            if (keys.length > 0) {
-              rec.chats.set(dialogId, { send: Boolean(entry.send), keys });
-            }
-          }
-        }
-      }
-    }
-    this.loaded = true;
-    await this.pruneExpired();
+  protected parseAccount(ownerUid: bigint, data: object): AccountRecord {
+    return parseAccountRecord(ownerUid, data as StoredAccountData);
   }
 
-  /** Reloads keys from SecureStoreBackend (used by standby windows & on leadership handover). */
-  async reload(): Promise<void> {
-    this.loaded = false;
-    await this.load();
+  protected applyAccount(ownerUid: bigint, account: AccountRecord | undefined): void {
+    if (account) {
+      this.accounts.set(ownerUid, account);
+    } else {
+      this.accounts.delete(ownerUid);
+    }
   }
 
-  private async persist(): Promise<void> {
-    const out: Record<string, StoredAccountData> = {};
-    for (const [ownerUid, rec] of this.accounts.entries()) {
-      if (rec.chats.size === 0 && rec.pruned.size === 0 && rec.plainTopics.size === 0) {
-        continue;
-      }
-      const chats: Record<string, StoredChatEntry> = {};
-      for (const [dialogId, chat] of rec.chats.entries()) {
-        chats[dialogId.toString()] = {
-          send: chat.send,
-          keys: chat.keys.map((k) => ({ s: toBase64(k.secret), c: k.created.toString() })),
-        };
-      }
-      const plainTopics: Record<string, string[]> = {};
-      for (const [dialogId, topics] of rec.plainTopics.entries()) {
-        if (topics.size > 0) {
-          plainTopics[dialogId.toString()] = Array.from(topics, (t) => t.toString());
-        }
-      }
-      out[ownerUid.toString()] = {
-        chats,
-        pruned: Array.from(rec.pruned).slice(-MAX_PRUNED_IDS),
-        plainTopics,
-        readOnly: rec.readOnly.size > 0 ? Array.from(rec.readOnly) : undefined,
-      };
-    }
-    await this.backend.save(KEYS_SLOT, JSON.stringify(out));
-    this.onMutated?.();
+  protected serializeAccount(ownerUid: bigint): StoredAccountData {
+    return serializeAccountRecord(this.getOrCreateAccount(ownerUid));
+  }
+
+  protected sharedAccountUids(shared: Record<string, unknown>): bigint[] {
+    return Object.keys(shared).map(parseUid).filter((uid) => uid !== undefined);
+  }
+
+  protected pickShared(shared: Record<string, unknown>, ownerUid: bigint) {
+    return shared[ownerUid.toString()] as Record<string, unknown> | undefined;
+  }
+
+  protected omitShared(shared: Record<string, unknown>, ownerUid: bigint) {
+    const { [ownerUid.toString()]: _, ...rest } = shared;
+    return Object.keys(rest).length > 0 ? rest : undefined;
   }
 
   private getOrCreateAccount(ownerUid: bigint): AccountRecord {
@@ -315,13 +319,14 @@ export class SpiderKeyStore {
   }
 
   async markReadOnlyForSending(ownerUid: bigint, keyId: number): Promise<void> {
-    if (ownerUid === 0n) return;
-    const rec = this.getOrCreateAccount(ownerUid);
-    const id = keyId | 0;
-    if (!rec.readOnly.has(id)) {
-      rec.readOnly.add(id);
-      await this.persist();
-    }
+    return this.enqueueWrite(ownerUid, undefined, async () => {
+      const rec = this.getOrCreateAccount(ownerUid);
+      const id = keyId | 0;
+      if (!rec.readOnly.has(id)) {
+        rec.readOnly.add(id);
+        await this.persistAccountLocked(ownerUid);
+      }
+    });
   }
 
   isTopicPlain(ownerUid: bigint, dialogId: bigint, topicId: bigint): boolean {
@@ -334,41 +339,50 @@ export class SpiderKeyStore {
   }
 
   async setTopicPlain(ownerUid: bigint, dialogId: bigint, topicId: bigint, plain: boolean): Promise<void> {
-    if (ownerUid === 0n || topicId === 0n) return;
-    const rec = this.getOrCreateAccount(ownerUid);
-    let set = rec.plainTopics.get(dialogId);
-    if (plain) {
-      if (!set) {
-        set = new Set();
-        rec.plainTopics.set(dialogId, set);
+    if (topicId === 0n) return;
+    return this.enqueueWrite(ownerUid, undefined, async () => {
+      const rec = this.getOrCreateAccount(ownerUid);
+      let set = rec.plainTopics.get(dialogId);
+      if (plain) {
+        if (!set) {
+          set = new Set();
+          rec.plainTopics.set(dialogId, set);
+        }
+        set.add(topicId);
+      } else if (set) {
+        set.delete(topicId);
+        if (set.size === 0) rec.plainTopics.delete(dialogId);
       }
-      set.add(topicId);
-    } else if (set) {
-      set.delete(topicId);
-      if (set.size === 0) rec.plainTopics.delete(dialogId);
-    }
-    await this.persist();
+      await this.persistAccountLocked(ownerUid);
+    });
   }
 
   async setSendEnabled(ownerUid: bigint, dialogId: bigint, send: boolean): Promise<void> {
-    const rec = this.accounts.get(ownerUid);
-    const chat = rec?.chats.get(dialogId);
-    if (!chat) return;
-    chat.send = send;
-    await this.persist();
+    return this.enqueueWrite(ownerUid, undefined, async () => {
+      const rec = this.accounts.get(ownerUid);
+      const chat = rec?.chats.get(dialogId);
+      if (!chat) return;
+      chat.send = send;
+      await this.persistAccountLocked(ownerUid);
+    });
   }
 
   async generate(ownerUid: bigint, dialogId: bigint, createdOverride?: bigint): Promise<SpiderChatKey> {
-    if (ownerUid === 0n) throw new Error('missing ownerUid');
-    const known = this.keysForChat(ownerUid, dialogId);
-    const now = createdOverride ?? this.now();
-    const created = known.length === 0 ? now : (now > known[0].created ? now : known[0].created + 1n);
-    const key = makeSpiderChatKey(ownerUid, dialogId, randomBytes(KEY_BYTES), created);
-    await this.addKey(key, true);
-    return key;
+    return this.enqueueRequiredWrite(ownerUid, async () => {
+      const known = this.keysForChat(ownerUid, dialogId);
+      const now = createdOverride ?? this.now();
+      const created = known.length === 0 ? now : (now > known[0].created ? now : known[0].created + 1n);
+      const key = makeSpiderChatKey(ownerUid, dialogId, randomBytes(KEY_BYTES), created);
+      await this.addKeyLocked(key, true);
+      return key;
+    });
   }
 
   async addKey(key: SpiderChatKey, enableSending: boolean): Promise<boolean> {
+    return this.enqueueWrite(key.ownerUid, false, () => this.addKeyLocked(key, enableSending));
+  }
+
+  private async addKeyLocked(key: SpiderChatKey, enableSending: boolean): Promise<boolean> {
     const rec = this.getOrCreateAccount(key.ownerUid);
     const existing = rec.byId.get(key.keyId);
     if (existing && existing.dialogId !== key.dialogId) {
@@ -379,7 +393,7 @@ export class SpiderKeyStore {
         const chat = rec.chats.get(key.dialogId);
         if (chat) {
           chat.send = true;
-          await this.persist();
+          await this.persistAccountLocked(key.ownerUid);
         }
       }
       return false;
@@ -390,7 +404,7 @@ export class SpiderKeyStore {
     rec.chats.set(key.dialogId, { send: enableSending || Boolean(chat?.send), keys: nextKeys });
     rec.byId.set(key.keyId, key);
     rec.pruned.delete(key.keyId);
-    await this.persist();
+    await this.persistAccountLocked(key.ownerUid);
     return true;
   }
 
@@ -399,45 +413,51 @@ export class SpiderKeyStore {
     if (!secret || ownerUid === 0n) {
       throw new Error('format');
     }
-    const key = makeSpiderChatKey(ownerUid, dialogId, secret, this.now());
-    const existing = this.byKeyId(ownerUid, key.keyId);
-    if (existing && existing.dialogId !== dialogId) {
-      throw new Error('other_chat');
-    }
-    if (existing) return existing;
-    await this.addKey(key, true);
-    return key;
+    return this.enqueueRequiredWrite(ownerUid, async () => {
+      const key = makeSpiderChatKey(ownerUid, dialogId, secret, this.now());
+      const existing = this.byKeyId(ownerUid, key.keyId);
+      if (existing && existing.dialogId !== dialogId) {
+        throw new Error('other_chat');
+      }
+      if (existing) return existing;
+      await this.addKeyLocked(key, true);
+      return key;
+    });
   }
 
   async removeChat(ownerUid: bigint, dialogId: bigint): Promise<void> {
-    const rec = this.accounts.get(ownerUid);
-    if (!rec) return;
-    const chat = rec.chats.get(dialogId);
-    if (chat) {
-      for (const k of chat.keys) {
-        rec.byId.delete(k.keyId);
-        rec.readOnly.delete(k.keyId);
+    return this.enqueueWrite(ownerUid, undefined, async () => {
+      const rec = this.accounts.get(ownerUid);
+      if (!rec) return;
+      const chat = rec.chats.get(dialogId);
+      if (chat) {
+        for (const k of chat.keys) {
+          rec.byId.delete(k.keyId);
+          rec.readOnly.delete(k.keyId);
+        }
+        rec.chats.delete(dialogId);
       }
-      rec.chats.delete(dialogId);
-    }
-    rec.plainTopics.delete(dialogId);
-    await this.persist();
+      rec.plainTopics.delete(dialogId);
+      await this.persistAccountLocked(ownerUid);
+    });
   }
 
   /** Removes legacy v1 keys of a chat once it has upgraded to v2 and archive backfill is complete, keeping send/topic prefs. */
   async pruneAllForV2Chat(ownerUid: bigint, dialogId: bigint): Promise<boolean> {
-    const rec = this.accounts.get(ownerUid);
-    if (!rec) return false;
-    const chat = rec.chats.get(dialogId);
-    if (!chat || chat.keys.length === 0) return false;
-    for (const k of chat.keys) {
-      rec.byId.delete(k.keyId);
-      rec.readOnly.delete(k.keyId);
-      rec.pruned.add(k.keyId);
-    }
-    chat.keys = [];
-    await this.persist();
-    return true;
+    return this.enqueueWrite(ownerUid, false, async () => {
+      const rec = this.accounts.get(ownerUid);
+      if (!rec) return false;
+      const chat = rec.chats.get(dialogId);
+      if (!chat || chat.keys.length === 0) return false;
+      for (const k of chat.keys) {
+        rec.byId.delete(k.keyId);
+        rec.readOnly.delete(k.keyId);
+        rec.pruned.add(k.keyId);
+      }
+      chat.keys = [];
+      await this.persistAccountLocked(ownerUid);
+      return true;
+    });
   }
 
   /** True if the user explicitly turned off sending in this chat via the lock button. */
@@ -448,27 +468,30 @@ export class SpiderKeyStore {
 
   /** Records the user's send toggle even when all legacy v1 keys were pruned (v2 chats). */
   async setSendEnabledForV2(ownerUid: bigint, dialogId: bigint, send: boolean): Promise<void> {
-    if (ownerUid === 0n || dialogId === 0n) return;
-    const rec = this.getOrCreateAccount(ownerUid);
-    const chat = rec.chats.get(dialogId);
-    if (chat) {
-      chat.send = send;
-    } else {
-      rec.chats.set(dialogId, { send, keys: [] });
-    }
-    await this.persist();
+    if (dialogId === 0n) return;
+    return this.enqueueWrite(ownerUid, undefined, async () => {
+      const rec = this.getOrCreateAccount(ownerUid);
+      const chat = rec.chats.get(dialogId);
+      if (chat) {
+        chat.send = send;
+      } else {
+        rec.chats.set(dialogId, { send, keys: [] });
+      }
+      await this.persistAccountLocked(ownerUid);
+    });
   }
 
-  async forgetAccount(ownerUid: bigint): Promise<void> {
-    if (this.accounts.delete(ownerUid)) {
-      await this.persist();
-    }
+  async pruneExpired(targetOwnerUid?: bigint): Promise<boolean> {
+    return this.enqueueOp(() => this.pruneExpiredLocked(targetOwnerUid));
   }
 
-  async pruneExpired(): Promise<boolean> {
+  private async pruneExpiredLocked(targetOwnerUid?: bigint): Promise<boolean> {
     const cutoff = this.now() - SPIDER_KEY_KEEP_SECONDS;
-    let changed = false;
+    let anyChanged = false;
     for (const [ownerUid, rec] of this.accounts.entries()) {
+      if (targetOwnerUid !== undefined && ownerUid !== targetOwnerUid) continue;
+      if (!this.canWrite(ownerUid)) continue;
+      let accountChanged = false;
       for (const [dialogId, chat] of rec.chats.entries()) {
         if (chat.keys.length <= 1) continue;
         if (this.pruneGuard && !this.pruneGuard(ownerUid, dialogId)) continue;
@@ -483,7 +506,7 @@ export class SpiderKeyStore {
             rec.byId.delete(k.keyId);
             rec.readOnly.delete(k.keyId);
             rec.pruned.add(k.keyId);
-            changed = true;
+            accountChanged = true;
           } else {
             kept.push(k);
             if (isSendable) keptSendable = true;
@@ -491,10 +514,11 @@ export class SpiderKeyStore {
         }
         chat.keys = kept;
       }
+      if (accountChanged) {
+        anyChanged = true;
+        await this.persistAccountLocked(ownerUid);
+      }
     }
-    if (changed) {
-      await this.persist();
-    }
-    return changed;
+    return anyChanged;
   }
 }

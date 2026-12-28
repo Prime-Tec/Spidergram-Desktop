@@ -3,7 +3,9 @@ import 'fake-indexeddb/auto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import {
+  describe, expect, it, vi,
+} from 'vitest';
 
 import type { ApiChat, ApiMessage, ApiUpdate } from '../../api/types';
 import { ApiMediaFormat } from '../../api/types';
@@ -45,6 +47,7 @@ import {
   OVERRIDE_INHERIT,
   OVERRIDE_ON,
 } from '../engine/securityPrefs';
+import { createMemoryAccountLockProvider } from '../v2/lock';
 import { SpidergramDesktopRuntime } from './spidergramRuntime';
 
 const FAST_KDF = { memKiB: 1024, iterations: 1, parallelism: 1 };
@@ -124,7 +127,7 @@ describe('A4 Full End-to-End Backup, Scheduler, Folder, Persistent Media, Repeat
 
     rt1.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' } as ApiUpdate);
     rt1.setCurrentUser(uid.toString());
-    await new Promise((r) => setTimeout(r, 40));
+    await rt1.v2.ensureAccountLoaded(uid);
 
     // Seed encrypted chat key + strict global & per-chat A5 settings
     const chatKey = makeSpiderChatKey(uid, peerUid, randomBytes(32), 1735500000n);
@@ -308,6 +311,7 @@ describe('A4 Full End-to-End Backup, Scheduler, Folder, Persistent Media, Repeat
 
     // 6. CLEAN INSTALL: wipe account & start a brand-new SpidergramRuntime (like fresh PC)
     await rt1.forgetAccount(uid);
+    expect(rt1.v2.storeFor(uid)).toBeUndefined();
 
     const rt2 = new SpidergramDesktopRuntime();
     await rt2.ensureLoaded();
@@ -338,10 +342,11 @@ describe('A4 Full End-to-End Backup, Scheduler, Folder, Persistent Media, Repeat
     }) as never);
     rt2.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' } as ApiUpdate);
     rt2.setCurrentUser(uid.toString());
-    await new Promise((r) => setTimeout(r, 50));
 
     // Probe finds .spiderbackup in Saved Messages on clean install!
-    expect(rt2.getSecurityStatusSummary().backupFoundInSavedMessages).toBe(true);
+    await vi.waitFor(() => {
+      expect(rt2.getSecurityStatusSummary().backupFoundInSavedMessages).toBe(true);
+    }, { timeout: 5000 });
 
     // 7. RESTORE from backup
     const restore1 = await rt2.restoreBackupParts([backupBytes], code);
@@ -522,14 +527,20 @@ describe('A4 Full End-to-End Backup, Scheduler, Folder, Persistent Media, Repeat
   it('automatically downloads and imports .spiderhistory transfer packets received in Saved Messages', async () => {
     const uid = 808111n;
     const peerUid = 808222n;
-    const oldDev = new SpidergramDesktopRuntime();
-    const newDev = new SpidergramDesktopRuntime();
+    // Two computers: neither the account lock nor the disk is shared
+    const createDevice = () => new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+      store: createMemorySecureStore(),
+      archiveBackend: new MemoryWalArchiveBackend(),
+    });
+    const oldDev = createDevice();
+    const newDev = createDevice();
     await oldDev.ensureLoaded();
     await newDev.ensureLoaded();
 
     oldDev.setCurrentUser(uid.toString());
     newDev.setCurrentUser(uid.toString());
-    await new Promise((r) => setTimeout(r, 40));
+    await oldDev.v2.ensureAccountLoaded(uid);
+    await newDev.v2.ensureAccountLoaded(uid);
 
     const oldId = await oldDev.auto.ensureIdentity(uid);
     const newId = await newDev.auto.ensureIdentity(uid);
@@ -602,9 +613,10 @@ describe('A4 Full End-to-End Backup, Scheduler, Folder, Persistent Media, Repeat
         },
       } as unknown as ApiMessage,
     } as unknown as ApiUpdate);
-    await new Promise((r) => setTimeout(r, 80));
 
-    expect(newDev.archive.getSync(uid, toHex(histRec.wireId))).toBeDefined();
+    await vi.waitFor(() => {
+      expect(newDev.archive.getSync(uid, toHex(histRec.wireId))).toBeDefined();
+    }, { timeout: 5000 });
     await oldDev.forgetAccount(uid);
     await newDev.forgetAccount(uid);
   }, 20_000);

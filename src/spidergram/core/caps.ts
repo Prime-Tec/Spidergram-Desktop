@@ -8,6 +8,8 @@
  */
 import type { SecureStoreBackend } from './keys';
 
+import { AccountSlotStore, deletePrefixedKeys, omitAccountEntries, parseUid, pickAccountEntries } from './accountSlots';
+
 export const CAPS_PACK = 2;
 export const CAPS_NO_COPY = 3;
 export const CAPS_PARTS = 3;
@@ -29,63 +31,60 @@ interface StoredCaps {
   since: Record<string, string>;
 }
 
-export class SpiderCapsStore {
-  private readonly backend: SecureStoreBackend;
+export class SpiderCapsStore extends AccountSlotStore<StoredCaps> {
   private readonly levels = new Map<string, number>();
   private readonly since = new Map<string, bigint>();
-  private loaded = false;
-  private nowFn: () => bigint;
+  private readonly nowFn: () => bigint;
 
   constructor(backend: SecureStoreBackend, nowFn: () => bigint = () => BigInt(Math.floor(Date.now() / 1000))) {
-    this.backend = backend;
+    super(backend, CAPS_SLOT);
     this.nowFn = nowFn;
   }
 
-  async load(): Promise<void> {
-    if (this.loaded) return;
-    const raw = await this.backend.load(CAPS_SLOT);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as StoredCaps;
-        if (parsed.levels) {
-          for (const [k, v] of Object.entries(parsed.levels)) {
-            this.levels.set(k, v);
-          }
-        }
-        if (parsed.since) {
-          for (const [k, v] of Object.entries(parsed.since)) {
-            this.since.set(k, BigInt(v));
-          }
-        }
-      } catch {
-        // Ignore corrupted caps cache
-      }
-    }
-    this.loaded = true;
+  protected parseAccount(_ownerUid: bigint, data: Partial<StoredCaps>): StoredCaps {
+    const { levels = {}, since = {} } = data;
+    Object.values(since).forEach(BigInt);
+    return { levels, since };
   }
 
-  async reload(): Promise<void> {
-    this.levels.clear();
-    this.since.clear();
-    this.loaded = false;
-    await this.load();
+  protected applyAccount(ownerUid: bigint, account: StoredCaps | undefined): void {
+    deletePrefixedKeys(this.since, `${ownerUid}:`);
+    if (!account) return;
+    for (const [k, v] of Object.entries(account.levels)) this.raiseLevel(k, v);
+    for (const [k, v] of Object.entries(account.since)) this.since.set(k, BigInt(v));
   }
 
-  private async persist(): Promise<void> {
-    const out: StoredCaps = {
-      levels: Object.fromEntries(this.levels.entries()),
-      since: Object.fromEntries(Array.from(this.since.entries(), ([k, v]) => [k, v.toString()])),
+  protected serializeAccount(ownerUid: bigint): StoredCaps {
+    const since = pickAccountEntries(Object.fromEntries(this.since), `${ownerUid}:`);
+    return {
+      levels: Object.fromEntries(this.levels),
+      since: Object.fromEntries(Object.entries(since).map(([k, v]) => [k, v.toString()])),
     };
-    await this.backend.save(CAPS_SLOT, JSON.stringify(out));
   }
 
-  async note(userId: bigint, deviceId: bigint, level: number): Promise<void> {
-    const k = `${userId}:${deviceId}`;
-    const prev = this.levels.get(k);
-    if (prev === undefined || prev < level) {
-      this.levels.set(k, level);
-      await this.persist();
-    }
+  protected sharedAccountUids(shared: Partial<StoredCaps>): bigint[] {
+    return Object.keys(shared.since ?? {}).map((k) => parseUid(k.split(':')[0])).filter((uid) => uid !== undefined);
+  }
+
+  // Protocol levels describe other people's devices and are not tied to an account, so every account takes all of them
+  protected pickShared(shared: Partial<StoredCaps>, ownerUid: bigint) {
+    return { levels: shared.levels, since: pickAccountEntries(shared.since, `${ownerUid}:`) };
+  }
+
+  protected omitShared(shared: Partial<StoredCaps>, ownerUid: bigint) {
+    return { levels: shared.levels, since: omitAccountEntries(shared.since, `${ownerUid}:`) };
+  }
+
+  private raiseLevel(device: string, level: number): boolean {
+    if ((this.levels.get(device) ?? 0) >= level) return false;
+    this.levels.set(device, level);
+    return true;
+  }
+
+  async note(userId: bigint, deviceId: bigint, level: number, ownerUid: bigint): Promise<void> {
+    return this.enqueueWrite(ownerUid, undefined, async () => {
+      if (this.raiseLevel(`${userId}:${deviceId}`, level)) await this.persistAccountLocked(ownerUid);
+    });
   }
 
   levelOf(userId: bigint, deviceId: bigint): number {
@@ -99,8 +98,12 @@ export class SpiderCapsStore {
     let first = this.since.get(ck);
     if (first === undefined) {
       first = this.nowFn();
-      this.since.set(ck, first);
-      void this.persist();
+      const startedAt = first;
+      this.enqueueWrite(ownerUid, undefined, async () => {
+        if (this.since.has(ck)) return;
+        this.since.set(ck, startedAt);
+        await this.persistAccountLocked(ownerUid);
+      }).catch(() => undefined);
     }
     if (this.nowFn() - first > PATIENCE_SECONDS) {
       return true;
@@ -124,17 +127,5 @@ export class SpiderCapsStore {
       }
     }
     return true;
-  }
-
-  async forgetAccount(ownerUid: bigint): Promise<void> {
-    const prefix = `${ownerUid}:`;
-    let changed = false;
-    for (const k of Array.from(this.since.keys())) {
-      if (k.startsWith(prefix)) {
-        this.since.delete(k);
-        changed = true;
-      }
-    }
-    if (changed) await this.persist();
   }
 }
