@@ -327,6 +327,31 @@ describe('scheduled messages through the mailbox server', () => {
     expect(alice.listTexts()).toEqual([]);
   });
 
+  it('«send now» while a change is still on its way: Telegram is asked after the server has sent it', async () => {
+    const {
+      alice, bob, telegram, mailbox, pass, poll,
+    } = world;
+    await alice.schedule('было', now() + HOUR);
+    await pass(30);
+    let isPressed = false;
+    mailbox.onAsk = async ({ op }) => {
+      if (op !== 'hold' || isPressed) return;
+      isPressed = true;
+      await alice.sendNow();
+    };
+    const waitingThen: Promise<number>[] = [];
+    telegram.onAsk = (method) => {
+      if (method === 'sendScheduledMessages') waitingThen.push(mailbox.waiting());
+    };
+    await alice.edit('стало');
+    await pass(30);
+    expect(isPressed).toBe(true);
+    expect(await Promise.all(waitingThen)).toEqual([0]);
+    await poll(bob);
+    expect(bob.texts()).toEqual(['стало']);
+    expect(telegram.scheduled).toEqual([]);
+  });
+
   it('moved to an earlier time without Telegram', async () => {
     const {
       alice, bob, telegram, pass, poll,

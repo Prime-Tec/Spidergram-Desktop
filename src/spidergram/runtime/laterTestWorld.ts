@@ -27,7 +27,7 @@ export class Mailbox {
   isDown = false;
   /** What was asked, in order. */
   asked: Record<string, unknown>[] = [];
-  onAsk?: (request: Record<string, unknown>) => void;
+  onAsk?: (request: Record<string, unknown>) => void | Promise<void>;
   /** The request arrives, its answer does not. */
   shouldLoseAnswer?: (request: Record<string, unknown>) => boolean;
   private pending = 0;
@@ -42,7 +42,7 @@ export class Mailbox {
         const request = JSON.parse(body) as Record<string, unknown>;
         if (this.isDown) throw new Error('no connection');
         this.asked.push(request);
-        this.onAsk?.(request);
+        await this.onAsk?.(request);
         const [status, answer] = this.url ? await this.askReal(body) : this.answer(request);
         if (this.shouldLoseAnswer?.(request)) throw new Error('lost');
         return { status, body: JSON.stringify(answer), dateUnix: now() };
