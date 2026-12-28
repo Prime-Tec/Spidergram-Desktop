@@ -533,6 +533,9 @@ async function createWorld() {
 
 let world: Awaited<ReturnType<typeof createWorld>>;
 
+// Some go through a month minute by minute
+vi.setConfig({ testTimeout: REAL_URL ? 300_000 : 60_000, hookTimeout: 60_000 });
+
 beforeEach(async () => {
   vi.stubGlobal('self', globalThis);
   vi.useFakeTimers({

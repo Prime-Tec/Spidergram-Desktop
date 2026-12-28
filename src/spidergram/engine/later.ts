@@ -1145,7 +1145,8 @@ export class SpiderLaterEngine {
       if (!await this.save()) return this.backOff(e);
     }
     const { answer, error } = await this.ask({
-      op: 'hold', own: this.secret(e), v: e.askedV, k: e.askedKey, at: e.askedAt, d: e.askedItem,
+      // 1 means at once, whatever the clock of the server says
+      op: 'hold', own: this.secret(e), v: e.askedV, k: e.askedKey, at: e.now ? 1 : e.askedAt, d: e.askedItem,
     });
     if (!answer) {
       if (!error || error === 'busy') return this.backOff(e);
