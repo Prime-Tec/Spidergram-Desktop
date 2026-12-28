@@ -188,8 +188,7 @@ describe('scheduled messages through the mailbox server', () => {
     await pass(30);
     const [{ text: before }] = telegram.listed(ALICE);
     await alice.win.v2.rotateEpoch(ALICE, BOB, true);
-    alice.win.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' });
-    await pass(90);
+    await pass(20);
     const [{ text: after }] = telegram.listed(ALICE);
     expect(after).not.toBe(before);
     expect(alice.mark()).toBe(LATER_ON_SERVER);

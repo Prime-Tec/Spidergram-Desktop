@@ -682,7 +682,7 @@ export class SpiderLaterEngine {
     const once = () => {
       if (isGone || state !== this.state) return;
       isGone = true;
-      if (!this.host.isTelegramDown()) this.live(e).telegramMs = Date.now();
+      if (e.mid && !this.host.isTelegramDown()) this.live(e).telegramMs = Date.now();
       go();
     };
     this.live(e).after.push(once);
@@ -967,6 +967,17 @@ export class SpiderLaterEngine {
     this.plan(0);
   }
 
+  /** Keys have changed: what waits under an older one is sealed again at once. */
+  onKeys(): void {
+    if (!this.isActive()) return;
+    for (const e of this.all()) if (!e.done && e.made && this.isOldKey(e)) this.soon(e);
+  }
+
+  private isOldKey(e: LaterEntry): boolean {
+    const box = this.host.boxOf(BigInt(e.dialogId));
+    return Boolean(box && box !== e.box && e.plain);
+  }
+
   private soon(e: LaterEntry): void {
     const live = this.live(e);
     live.nextMs = 0;
@@ -1196,17 +1207,13 @@ export class SpiderLaterEngine {
   /** The chat has a new key: whoever was removed must not read it, whoever has joined shall. */
   private async sealAgain(e: LaterEntry, now: number): Promise<void> {
     const live = this.live(e);
-    const isStale = () => {
-      const box = this.host.boxOf(BigInt(e.dialogId));
-      return Boolean(box && box !== e.box && e.plain);
-    };
-    if (!isStale() || e.at - now < 60 || Date.now() < live.sealMs) return;
+    if (!this.isOldKey(e) || e.at - now < 60 || Date.now() < live.sealMs) return;
     // Telegram would still send the old ciphertext, and older builds would show both
     if ((e.mid || e.tried) && this.host.isTelegramDown()) return;
     const isAsked = e.asked;
     try {
       const isDone = await this.reseal(e, () => (
-        isStale() ? { plain: e.plain!, isMedia: Boolean(e.media) } : undefined
+        this.isOldKey(e) ? { plain: e.plain!, isMedia: Boolean(e.media) } : undefined
       ));
       if (!isDone) return;
       e.asked = isAsked; // the person has not asked for anything: a change made on another device wins

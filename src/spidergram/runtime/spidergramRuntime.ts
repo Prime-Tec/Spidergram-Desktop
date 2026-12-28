@@ -614,7 +614,10 @@ export class SpidergramDesktopRuntime {
         await this.sendControlWire(ownerUid, dialogId, wire);
       },
       getGroupAdmins: async (_ownerUid, dialogId) => this.fetchGroupAdmins(dialogId),
-      onStateChanged: () => this.notifyUi(),
+      onStateChanged: () => {
+        this.later.onKeys();
+        this.notifyUi();
+      },
       onNewKeyReceived: (ownerUid, dialogId, key) => {
         void this.v2.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.aeadKey);
         void this.relay.sendHelloIfNeeded(key);
@@ -680,6 +683,7 @@ export class SpidergramDesktopRuntime {
         isGroupAdmin: (ownerUid, dialogId, userId) => this.isKnownGroupAdmin(ownerUid, dialogId, userId),
         isTelegramConnected: () => this.telegramConnected,
         onSendableEpochReady: (ownerUid, dialogId) => {
+          this.later.onKeys();
           this.broadcastStateSync(ownerUid);
           void this.retryPendingV2Sends(ownerUid, dialogId);
           this.notifyUi();
