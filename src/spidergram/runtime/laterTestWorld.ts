@@ -14,6 +14,10 @@ type Letter = {
   own: string; v: number; k: string; at: number; d: string; state: 'held' | 'sent' | 'gone'; seq?: number;
 };
 
+// The tests replace the other timers
+const realSetImmediate = (globalThis as unknown as { setImmediate: (go: (value?: unknown) => void) => void })
+  .setImmediate;
+
 export const now = () => Math.floor(Date.now() / 1000);
 
 /** Ops send, poll, hold, drop and held, as `relay-yc/index.py` answers them. */
@@ -58,7 +62,7 @@ export class Mailbox {
   async settle() {
     while (this.pending > 0) {
       await new Promise((resolve) => {
-        setImmediate(resolve);
+        realSetImmediate(resolve);
       });
     }
   }
@@ -324,7 +328,7 @@ export class Phone {
     win.registerUpdateEmitter((update) => {
       if (win === this.win) this.apply(structuredClone(update));
     });
-    win.registerRawApiCaller((method: string, params: unknown) => new Promise((resolve, reject) => {
+    win.registerRawApiCaller(((method: string, params: unknown) => new Promise((resolve, reject) => {
       const go = () => {
         if (win !== this.win) return;
         this.telegram.onAsk?.(method);
@@ -338,7 +342,7 @@ export class Phone {
       };
       if (this.isOnline) go();
       else this.queue.push(go);
-    }));
+    })) as never);
     win.setCurrentUser(this.uid.toString());
     win.onWorkerUpdate({
       '@type': 'updateConnectionState',
