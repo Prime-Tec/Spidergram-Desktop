@@ -17,12 +17,16 @@ import {
   type DecryptedArchiveMedia,
   openArchiveMediaBlob,
   openArchiveRecord,
+  openStoreBlob,
   recordChannelState,
   sealArchiveMediaBlob,
   sealArchiveRecord,
+  sealStoreBlob,
   type SpiderArchiveRecord,
 } from '../core/archiveCodec';
-import { fromBase64, fromHex, toBase64, toHex } from '../core/bytes';
+import {
+  fromBase64, fromHex, toBase64, toHex, utf8Decode, utf8Encode,
+} from '../core/bytes';
 import { randomBytes } from '../core/crypto';
 import type { SecureStoreBackend } from '../core/keys';
 
@@ -990,6 +994,9 @@ export class SpiderArchiveStore {
   private readonly loadPromises = new Map<string, Promise<void>>();
   private readonly backend: ArchiveBackend;
 
+  /** Wire ids of messages whose time has not come: they are not part of the history. */
+  private waitingWires: (ownerUid: bigint) => ReadonlySet<string> = () => new Set();
+
   constructor(private readonly secureStore: SecureStoreBackend, backend?: ArchiveBackend) {
     this.backend = backend ?? (typeof indexedDB !== 'undefined' ? new IndexedDbArchiveBackend() : new MemoryWalArchiveBackend());
   }
@@ -1014,6 +1021,31 @@ export class SpiderArchiveStore {
     if (ownerUid === 0n) return;
     const msg = err instanceof Error ? err.message : String(err ?? 'archive write error');
     this.writeErrors.set(ownerUid.toString(), msg);
+  }
+
+  setWaitingWires(waitingWires: (ownerUid: bigint) => ReadonlySet<string>): void {
+    this.waitingWires = waitingWires;
+  }
+
+  /** Keeps a small text under the archive key. It is erased together with the archive, and never creates the key anew. */
+  async putSecretText(ownerUid: bigint, name: string, text: string): Promise<void> {
+    return this.enqueueWrite(ownerUid, async () => {
+      const key = await this.findArchiveKey(ownerUid);
+      if (!key) throw new Error('no archive key');
+      const sealed = sealStoreBlob(key, name, ownerUid, undefined, utf8Encode(text));
+      await this.backend.setMeta(ownerUid, name, toBase64(sealed));
+    });
+  }
+
+  /** Undefined if there is none; throws if it cannot be opened, so that nobody writes over it. */
+  async getSecretText(ownerUid: bigint, name: string): Promise<string | undefined> {
+    const key = await this.findArchiveKey(ownerUid);
+    if (!key) return undefined;
+    const sealed = await this.backend.getMeta(ownerUid, name);
+    if (!sealed) return undefined;
+    const plain = openStoreBlob(key, name, ownerUid, undefined, fromBase64(sealed));
+    if (!plain) throw new Error(`cannot open ${name}`);
+    return utf8Decode(plain);
   }
 
   /** Serialises all mutations for one account in strict FIFO order; a failed op never breaks the queue. */
@@ -1348,6 +1380,20 @@ export class SpiderArchiveStore {
     });
   }
 
+  /** My message for later has gone out from the mailbox server, which only its author's devices archive beforehand. */
+  async markRelayOnly(ownerUid: bigint, wireHex: string, date: number): Promise<void> {
+    return this.enqueueWrite(ownerUid, async () => {
+      const existing = await this.getUnlocked(ownerUid, wireHex);
+      if (!existing || existing.msgId > 0) return;
+      await this.putUnlocked(ownerUid, {
+        ...existing,
+        date,
+        flags: existing.flags | ARCHIVE_FLAG_RELAY_ONLY,
+        lockKind: existing.lockKind === ARCHIVE_LOCK_TELEGRAM ? ARCHIVE_LOCK_RELAY_ONLY : existing.lockKind,
+      });
+    });
+  }
+
   async deleteByWireHexes(ownerUid: bigint, wireHexes: string[]): Promise<void> {
     if (ownerUid === 0n || wireHexes.length === 0) return;
     return this.enqueueWrite(ownerUid, async () => {
@@ -1519,7 +1565,9 @@ export class SpiderArchiveStore {
     await this.loadAccountReadOnly(ownerUid);
     const m = this.memOf(ownerUid);
     const out: SpiderArchiveRecord[] = [];
-    for (const r of m.values()) {
+    const waiting = this.waitingWires(ownerUid);
+    for (const [wireHex, r] of m) {
+      if (waiting.has(wireHex)) continue;
       if (opts?.dialogId !== undefined && r.dialogId !== opts.dialogId) continue;
       if (opts?.sinceUnix !== undefined && r.date < opts.sinceUnix) continue;
       if (opts?.excludedDialogs?.has(r.dialogId)) continue;
@@ -1587,9 +1635,10 @@ export class SpiderArchiveStore {
   latestDateSync(ownerUid: bigint): number {
     const m = this.memCache.get(ownerUid.toString());
     if (!m) return 0;
+    const waiting = this.waitingWires(ownerUid);
     let max = 0;
-    for (const r of m.values()) {
-      if (r.date > max) max = r.date;
+    for (const [wireHex, r] of m) {
+      if (r.date > max && !waiting.has(wireHex)) max = r.date;
     }
     return max;
   }

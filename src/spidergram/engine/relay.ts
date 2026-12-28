@@ -5,10 +5,14 @@
  * Strictly honors Android SpiderRelay.java (808ec7f3) polling intervals — NEVER polls more
  * frequently than Android to stay within the Yandex Cloud YDB free tier.
  */
+import type { SecureStoreBackend, SpiderChatKey, SpiderKeyStore } from '../core/keys';
+import type { V2RelayBox } from '../v2/manager';
+import type { SpiderAutoEngine } from './auto';
+
 import { fromBase64, toBase64, toHex } from '../core/bytes';
 import { DESKTOP_CAPS_LEVEL, type SpiderCapsStore } from '../core/caps';
+import { SPIDER_CONTROL, unwrapBytes, wrapBytes } from '../core/codec';
 import { randomBytes, sha256 } from '../core/crypto';
-import type { SecureStoreBackend, SpiderChatKey, SpiderKeyStore } from '../core/keys';
 import {
   deriveRelayDeviceName, hideRelayItem, isHiddenRelayItem, LIVE_NO_TELEGRAM, LIVE_QUIET,
   OBJECT_ID_BYTES, openRelayLive, packRelayReactions, parseRelayItem, RELAY_FLAG_CONTENT,
@@ -17,11 +21,8 @@ import {
   type RelayLive, type RelayReaction, sealRelayItem, sealRelayLive, unhideRelayItem,
   unpackRelayReactions, verifyRelayItem, wireIdHex,
 } from '../core/relayCodec';
-import { SPIDER_CONTROL, unwrapBytes, wrapBytes } from '../core/codec';
 import { relayHttpGetBytes, relayHttpPost, relayHttpPutBytes } from '../desktop/bridge';
 import { TYPE_ANNOUNCE_V2, TYPE_KEYS_V2, TYPE_MEMBERS_V2, TYPE_VOUCH_V2 } from '../v2/codec';
-import type { V2RelayBox } from '../v2/manager';
-import type { SpiderAutoEngine } from './auto';
 
 export const SPIDER_RELAY_URL = 'https://functions.yandexcloud.net/d4e91natrhc78fg4tu0p';
 
@@ -110,7 +111,8 @@ export interface RelayDeliveredLive {
 export interface RelayCallbacks {
   onRelayMessage?(msg: RelayDeliveredMessage): void;
   onRelayEdit?(ownerUid: bigint, dialogId: bigint, replyWireHex: string, newWire: string, item: RelayItem): void;
-  onRelayDelete?(ownerUid: bigint, dialogId: bigint, wireIds: string[], senderUid: bigint): void;
+  /** `isContent`: Telegram could not be asked to delete them, so its copies are hidden here. */
+  onRelayDelete?(ownerUid: bigint, dialogId: bigint, wireIds: string[], senderUid: bigint, isContent: boolean): void;
   onRelayRead?(ownerUid: bigint, dialogId: bigint, wireIds: string[], readerUid: bigint, contentRead: boolean): void;
   onRelayReaction?(ownerUid: bigint, dialogId: bigint, replyWireHex: string, senderUid: bigint, reactions: RelayReaction[]): void;
   onRelayBoard?(ownerUid: bigint, dialogId: bigint, senderUid: bigint, date: number, envelope: Uint8Array): void;
@@ -426,6 +428,34 @@ export class SpiderRelayEngine {
     this.lastActivitySec = Math.floor(Date.now() / 1000);
     const json = JSON.parse(res.body) as { seq?: number };
     return json.seq;
+  }
+
+  /** The letter that `sendItem` would put into this mailbox, for the server to put there later: its key and itself. */
+  sealItem(key: RelayBoxTarget, item: Omit<RelayItem, 'userId' | 'deviceId'>): { k: string; d: string } | undefined {
+    const signer = this.resolveOwnRelaySigner(key.ownerUid);
+    if (!signer) return undefined;
+    const signed = sealRelayItem(
+      { ...item, userId: signer.userId, deviceId: signer.deviceId }, key.relayKey, signer.ed25519Priv,
+    );
+    return { k: toBase64(key.relayKey), d: toBase64(hideRelayItem(signed, key.relayKey, key.itemKey)) };
+  }
+
+  /** One request about messages for later: the answer, or what the server has against it, or nothing if it is not there. */
+  async ask(request: Record<string, unknown>): Promise<{ answer?: Record<string, unknown>; error?: string }> {
+    try {
+      const res = await this.http.post(this.url, JSON.stringify(request));
+      if (res.dateUnix) this.v2Bridge?.onServerTime(res.dateUnix);
+      let body: Record<string, unknown> | undefined;
+      try {
+        body = JSON.parse(res.body) as Record<string, unknown>;
+      } catch {
+        body = undefined;
+      }
+      if (res.status === 200) return { answer: body };
+      return { error: typeof body?.error === 'string' && body.error ? body.error : `HTTP ${res.status}` };
+    } catch {
+      return {};
+    }
   }
 
   /**
@@ -971,7 +1001,9 @@ export class SpiderRelayEngine {
     if (item.type === RELAY_TYPE_DELETE) {
       const ids = splitWireIds(item.envelope);
       if (ids.length > 0) {
-        this.callbacks.onRelayDelete?.(key.ownerUid, key.dialogId, ids, item.userId);
+        this.callbacks.onRelayDelete?.(
+          key.ownerUid, key.dialogId, ids, item.userId, (item.flags & RELAY_FLAG_CONTENT) !== 0,
+        );
       }
       return;
     }

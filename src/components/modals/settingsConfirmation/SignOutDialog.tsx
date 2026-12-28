@@ -35,6 +35,7 @@ const SignOutDialog = ({ isOpen, onClose }: OwnProps) => {
   const [isWalletCheckDone, markWalletCheckDone, unmarkWalletCheckDone] = useFlag();
   const [isWalletCheckTimedOut, setIsWalletCheckTimedOut] = useState(false);
   const [hasSpiderData, setHasSpiderData] = useState(false);
+  const [laterCount, setLaterCount] = useState(0);
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
   const walletCheckIdRef = useRef(0);
   const isWalletAvailable = useSelector(selectIsWalletAvailable);
@@ -76,6 +77,7 @@ const SignOutDialog = ({ isOpen, onClose }: OwnProps) => {
   useEffect(() => {
     if (isOpen) {
       if (isWalletAvailable) checkWallets();
+      setLaterCount(spidergramRuntime.getLaterCount());
       const uid = spidergramRuntime.getCurrentUserId();
       if (uid !== 0n) {
         if (spidergramRuntime.keyStore.hasAnyKeys(uid)) {
@@ -133,6 +135,13 @@ const SignOutDialog = ({ isOpen, onClose }: OwnProps) => {
             Создать копию перед выходом
           </Button>
         </div>
+      )}
+      {laterCount > 0 && (
+        <p className="mt-2">
+          {`Отложенных сообщений, которые ждут на сервере Spidergram: ${laterCount}. `}
+          Они уйдут в срок и после выхода, а отменить или изменить их с этого устройства будет уже нельзя.
+          Лишние отмените до выхода.
+        </p>
       )}
       {isBackupModalOpen && (
         <SpiderBackupModal onClose={() => setIsBackupModalOpen(false)} />

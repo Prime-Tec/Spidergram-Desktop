@@ -1,11 +1,11 @@
 /**
  * Wire formats inside Spidergram encrypted messages:
- * Body, SpiderExtras (all 12 tags), SpiderMedia.Descriptor, SpiderParts.Part,
+ * Body, SpiderExtras (all tags), SpiderMedia.Descriptor, SpiderParts.Part,
  * SpiderNoCopy.Rule, SpiderStickers.Info, SpiderBoard (Poll, Tasks, Letter).
  * Ported verbatim from Android Spidergram commit 808ec7f3.
  */
 import {
-  asciiBytes, BeReader, BeWriter, bytesEqual, readBe64, sliceBytes, toHex,
+  asciiBytes, be32, BeReader, BeWriter, bytesEqual, concatBytes, fromHex, readBe64, sliceBytes, toHex,
 } from './bytes';
 import { sha256 } from './crypto';
 import { encryptedFileLength, SPIDER_FILE_KEY_BYTES } from './file';
@@ -35,6 +35,7 @@ export const TAG_PART = 10;
 export const TAG_RICH = 11;
 export const TAG_EFFECT = 12;
 export const TAG_CONFIRM_DEVICES = 13;
+export const TAG_LATER = 14;
 
 export const MEDIA_FORMAT = 1;
 export const MEDIA_FORMAT_PACKED = 2;
@@ -569,6 +570,34 @@ export interface SpiderReplyFrom {
   messageId: number;
 }
 
+/** What a message for later says about itself. */
+export interface SpiderLaterTag {
+  /** What its author's devices name it with on the server while it waits there. Once it has gone out it opens nothing. */
+  own: Uint8Array;
+  /** Wire ids (hex) of the versions that came before this one, oldest first: of all of them only this one is shown. */
+  before: string[];
+}
+
+export const LATER_OWN_BYTES = 32;
+/** Older versions named by one message (the newest are kept). */
+export const LATER_MAX_BEFORE = 32;
+
+export function packLaterTag(later: SpiderLaterTag): Uint8Array {
+  const before = later.before.slice(-LATER_MAX_BEFORE).map((hex) => fromHex(hex)!);
+  // The number in front is reserved for flags
+  return concatBytes(be32(0), later.own, ...before);
+}
+
+export function unpackLaterTag(value: Uint8Array): SpiderLaterTag | undefined {
+  const rest = value.length - 4 - LATER_OWN_BYTES;
+  if (rest < 0 || rest % WIRE_ID_BYTES !== 0 || rest / WIRE_ID_BYTES > LATER_MAX_BEFORE) return undefined;
+  const before: string[] = [];
+  for (let at = 4 + LATER_OWN_BYTES; at < value.length; at += WIRE_ID_BYTES) {
+    before.push(toHex(value.subarray(at, at + WIRE_ID_BYTES)));
+  }
+  return { own: value.slice(4, 4 + LATER_OWN_BYTES), before };
+}
+
 export interface SpiderExtras {
   quote?: SpiderQuote;
   forward?: SpiderForward;
@@ -585,6 +614,8 @@ export interface SpiderExtras {
   /** Raw TL-serialized TL_iv.RichMessage bytes (validated & decoded via GramJS in UI layer). */
   richRaw?: Uint8Array;
   effect?: bigint;
+  /** It was written for a set time (`engine/later.ts`). */
+  later?: SpiderLaterTag;
 }
 
 export function isExtrasEmpty(e: SpiderExtras | undefined): boolean {
@@ -593,7 +624,7 @@ export function isExtrasEmpty(e: SpiderExtras | undefined): boolean {
     && (!e.groupId || e.groupId === 0n)
     && !e.sticker && !e.noCopy && !e.confirmDevices && !e.part && !e.richRaw
     && (!e.effect || e.effect === 0n)
-    && !e.poll && !e.todo
+    && !e.poll && !e.todo && !e.later
     && !e.replyOption && !e.replyTask;
 }
 
@@ -668,6 +699,9 @@ export function packExtras(e: SpiderExtras): Uint8Array {
   if (e.todo) {
     out.writeInt32(TAG_LIST).writeByteArray(packSpiderTasks(e.todo));
   }
+  if (e.later) {
+    out.writeInt32(TAG_LATER).writeByteArray(packLaterTag(e.later));
+  }
   return out.toByteArray();
 }
 
@@ -694,6 +728,8 @@ export function unpackExtras(bytes: Uint8Array | undefined): SpiderExtras {
           e.part = unpackPart(value);
         } else if (tag === TAG_RICH) {
           if (value.length > 0) e.richRaw = value;
+        } else if (tag === TAG_LATER) {
+          e.later = unpackLaterTag(value);
         } else if (tag === TAG_QUOTE) {
           const v = new TlReader(value);
           const offset = Math.max(0, v.readInt32());

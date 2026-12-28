@@ -1,4 +1,4 @@
-import { memo } from '../../lib/teact/teact';
+import { memo, useEffect, useState } from '../../lib/teact/teact';
 
 import { spidergramRuntime } from '../runtime/spidergramRuntime';
 
@@ -7,6 +7,7 @@ import './spidergram.css';
 type OwnProps = {
   chatId: string;
   messageId: number;
+  isScheduled?: boolean;
 };
 
 /**
@@ -16,8 +17,17 @@ type OwnProps = {
  *    unverified author ("автор не подтверждён"), or unsigned admin history transfer.
  *  - Unsent outgoing messages show lock strictly according to B4 send-time intent.
  */
-const SpiderMessageBadge = ({ chatId, messageId }: OwnProps) => {
-  const meta = spidergramRuntime.getMessageMeta(chatId, messageId);
+const SpiderMessageBadge = ({ chatId, messageId, isScheduled }: OwnProps) => {
+  const [laterMark, setLaterMark] = useState<string | undefined>();
+
+  useEffect(() => {
+    if (!isScheduled) return undefined;
+    const update = () => setLaterMark(spidergramRuntime.getLaterMark(chatId, messageId));
+    update();
+    return spidergramRuntime.subscribeUi(update);
+  }, [chatId, messageId, isScheduled]);
+
+  const meta = spidergramRuntime.getMessageMeta(chatId, messageId, isScheduled);
   if (!meta || (!meta.encrypted && !meta.pendingSendEncrypted)) {
     return undefined;
   }
@@ -36,6 +46,11 @@ const SpiderMessageBadge = ({ chatId, messageId }: OwnProps) => {
 
   return (
     <span className="spider-msg-indicators">
+      {isScheduled && laterMark && (
+        <span className="spider-msg-pill is-admin" title="Сервер Spidergram отправит это сообщение в срок">
+          {laterMark}
+        </span>
+      )}
       {meta.authorUnverified && (
         <span className="spider-msg-pill is-warn" title="Подпись автора не подтверждена">
           ⚠ автор не подтверждён

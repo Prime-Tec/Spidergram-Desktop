@@ -52,26 +52,30 @@ describe('Spidergram Desktop Stage 1: leak protection, forwarding, scheduled, no
     await spidergramRuntime.keyStore.generate(OWNER_UID, -99102n);
   });
 
-  it('scheduled encrypted message does NOT mirror to Yandex relay and rejects offline relay send', async () => {
+  it('scheduled encrypted message is never sent at once through the mailbox, with or without Telegram', async () => {
     const relaySpy = vi.spyOn(spidergramRuntime.relay, 'sendItem').mockResolvedValue(true);
+    const askSpy = vi.spyOn(spidergramRuntime.relay, 'ask').mockResolvedValue({ error: 'busy' });
     try {
+      const scheduledAt = Math.floor(Date.now() / 1000) + 3600;
       const pre = await spidergramRuntime.beforeCallApi('sendMessage', [{
         chat: ENC_CHAT_A,
         text: 'Отложенный секрет',
-        scheduledAt: Math.floor(Date.now() / 1000) + 3600,
+        scheduledAt,
       }] as never);
-
-      expect(pre.handled).toBe(false);
-      if (!pre.handled) {
-        const nextParams = (pre.args as Array<{ text?: string; scheduledAt?: number }>)[0];
-        expect(looksEncrypted(nextParams.text!)).toBe(true);
-        expect(nextParams.scheduledAt).toBeGreaterThan(0);
-        // CRITICAL: scheduled message must NEVER have afterSend mirrorToRelay
-        expect(pre.afterSend).toBeUndefined();
-      }
+      expect(pre.handled).toBe(true);
+      const scheduledCalls = () => sentCalls.filter(({ fn, args }) => (
+        fn === 'sendMessage' && (args[0] as { scheduledAt?: number }).scheduledAt === scheduledAt
+      ));
+      await vi.waitFor(() => expect(scheduledCalls()).toHaveLength(1));
+      const { localMessage, ...sent } = scheduledCalls()[0].args[0] as { text: string; localMessage?: unknown };
+      expect(looksEncrypted(sent.text)).toBe(true);
+      expect(localMessage).toBeDefined();
+      expect(JSON.stringify(sent)).not.toContain('Отложенный секрет');
+      await vi.waitFor(() => expect(askSpy).toHaveBeenCalledWith(expect.objectContaining({ op: 'hold', at: scheduledAt })));
+      expect(JSON.stringify(askSpy.mock.calls)).not.toContain('Отложенный секрет');
       expect(relaySpy).not.toHaveBeenCalled();
 
-      // Offline scheduled text message must fail-closed (not send immediately via relay!)
+      // Without Telegram what only it can carry is refused, and text waits on the server
       spidergramRuntime.onWorkerUpdate({
         '@type': 'updateConnectionState',
         connectionState: 'connectionStateBroken',
@@ -79,8 +83,15 @@ describe('Spidergram Desktop Stage 1: leak protection, forwarding, scheduled, no
       await expect(spidergramRuntime.beforeCallApi('sendMessage', [{
         chat: ENC_CHAT_A,
         text: 'Офлайн отложка',
-        scheduledAt: Math.floor(Date.now() / 1000) + 3600,
+        scheduledAt: scheduledAt + 1,
+        scheduleRepeatPeriod: 86400,
       }] as never)).rejects.toThrow(/отложенные/i);
+      expect((await spidergramRuntime.beforeCallApi('sendMessage', [{
+        chat: ENC_CHAT_A,
+        text: 'Офлайн отложка',
+        scheduledAt: scheduledAt + 2,
+      }] as never)).handled).toBe(true);
+      await vi.waitFor(() => expect(askSpy).toHaveBeenCalledWith(expect.objectContaining({ op: 'hold', at: scheduledAt + 2 })));
       expect(relaySpy).not.toHaveBeenCalled();
 
       // Restore online state
@@ -103,6 +114,7 @@ describe('Spidergram Desktop Stage 1: leak protection, forwarding, scheduled, no
       expect(relaySpy).not.toHaveBeenCalled();
     } finally {
       relaySpy.mockRestore();
+      askSpy.mockRestore();
     }
   });
 

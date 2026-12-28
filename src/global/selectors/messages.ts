@@ -39,6 +39,7 @@ import { getTranslationCacheKey, parseTranslationCacheKey } from '../../util/key
 import { isIpRevealingMedia } from '../../util/media/ipRevealingMedia';
 import { getServerTime } from '../../util/serverTime';
 import { getDocumentExtension } from '../../components/common/helpers/documentInfo';
+import { spidergramRuntime } from '../../spidergram/runtime/spidergramRuntime';
 import { API_GENERAL_ID_LIMIT } from '../../limits';
 import {
   canSendReaction,
@@ -718,8 +719,13 @@ export function selectCanEditMessage<T extends GlobalState>(global: T, message: 
   const hasMessageEditRight = isOwnMessage(message) || (isChannel && getHasAdminRight(chat, 'editMessages'));
   const isUploading = selectUploadProgress(global, message) !== undefined;
 
-  return !isMessageLocal(message) && !isActionMessage(message) && !isUploading
+  return (!isMessageLocal(message) || selectCanChangeLater(message)) && !isActionMessage(message) && !isUploading
     && isMessageEditable && hasMessageEditRight;
+}
+
+/** Telegram has not accepted the scheduled message yet, but it already waits on the mailbox server. */
+function selectCanChangeLater({ chatId, id, isScheduled }: ApiMessage) {
+  return Boolean(isScheduled && spidergramRuntime.canChangeLater(chatId, id));
 }
 
 // This selector is slow and not to be used within lists (e.g. Message component)
@@ -770,7 +776,8 @@ export function selectAllowedMessageActionsSlow<T extends GlobalState>(
   const canNotDeleteBoostMessage = isBoostMessage && isOwn
     && !getHasAdminRight(chat, 'deleteMessages');
 
-  const canDelete = (!isLocal || isFailed) && !isServiceNotification && !canNotDeleteBoostMessage && (
+  const canDelete = (!isLocal || isFailed || selectCanChangeLater(message))
+    && !isServiceNotification && !canNotDeleteBoostMessage && (
     isPrivate
     || isOwn
     || isBasicGroup

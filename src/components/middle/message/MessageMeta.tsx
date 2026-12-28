@@ -224,7 +224,7 @@ const MessageMeta = ({
         )}
         {message.isEdited && !shouldShowPrimaryEditedDate && `${lang('MessageMetaEdited')} `}
         {message.isVideoProcessingPending && !shouldShowPrimaryEditedDate && `${lang('MessageMetaApproximate')} `}
-        <SpiderMessageBadge chatId={message.chatId} messageId={message.id} />
+        <SpiderMessageBadge chatId={message.chatId} messageId={message.id} isScheduled={message.isScheduled} />
         {date}
       </span>
       {outgoingStatus && (

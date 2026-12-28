@@ -45,7 +45,9 @@ import {
   ARCHIVE_LOCK_TELEGRAM,
   type SpiderArchiveRecord,
 } from '../core/archiveCodec';
-import { fromHex, toHex } from '../core/bytes';
+import {
+  fromBase64, fromHex, toBase64, toHex,
+} from '../core/bytes';
 import {
   CAPS_NO_COPY,
   CAPS_PACK,
@@ -125,6 +127,7 @@ import {
   packBody,
   packMediaDescriptor,
   type SpiderExtras,
+  type SpiderLaterTag,
   type SpiderPart,
   unpackBody,
   unpackMediaDescriptor,
@@ -139,6 +142,7 @@ import {
 } from '../core/keys';
 import {
   packRelayReactions,
+  RELAY_FLAG_CONTENT,
   RELAY_FLAG_OBJECT,
   RELAY_FLAG_RELAY_ONLY,
   RELAY_TYPE_BOARD,
@@ -220,6 +224,14 @@ import {
   SpiderFoldersManager,
   SpiderGhostEngine,
   SpiderGifsManager,
+  LATER_OLD_TEXT,
+  type LaterChat,
+  type LaterEntry,
+  type LaterHost,
+  laterId,
+  SpiderLaterEngine,
+  SpiderUnwantedStore,
+  WHEN_ONLINE,
   type SpiderLookData,
   SpiderMusicManager,
   NOTIFY_NAME_AND_TEXT,
@@ -282,6 +294,43 @@ function isV2ControlType(ctrlType: number): boolean {
     || ctrlType === TYPE_VOUCH_V2;
 }
 
+/** What the calls about scheduled messages have in common. */
+interface ScheduledCallParams {
+  chat: ApiChat;
+  message?: ApiMessage;
+  scheduledAt?: number;
+  scheduleRepeatPeriod?: number;
+  ids?: number[];
+  messageIds?: number[];
+}
+
+/** What Telegram has told about its list of scheduled messages. */
+interface ScheduledChange {
+  chatId: string;
+  /** These are in it. */
+  messages?: ApiMessage[];
+  /** These have left it. */
+  ids?: number[];
+  isSent?: boolean;
+}
+
+const TEXT_SCHEDULED_NEEDS_TELEGRAM = 'Spidergram: такие отложенные сообщения требуют подключения к Telegram';
+const LATER_STORE_NAME = 'later';
+const TEXT_REPLACED = '🔒 Прежний вариант отложенного сообщения';
+
+function copyMessage(msg: ApiMessage): ApiMessage {
+  return { ...msg, content: { ...msg.content } };
+}
+
+/** Telegram numbers the scheduled messages of a chat apart from its other messages. */
+function messageKey(msg: Pick<ApiMessage, 'chatId' | 'id' | 'isScheduled'>): string {
+  return msg.isScheduled && Number.isInteger(msg.id) ? `${msg.chatId}:s${msg.id}` : `${msg.chatId}:${msg.id}`;
+}
+
+function isChatMessageNumber(msg: Pick<ApiMessage, 'id' | 'isScheduled'>): boolean {
+  return Number.isInteger(msg.id) && msg.id > 0 && !msg.isScheduled;
+}
+
 export interface SpiderMessageMeta {
   encrypted: boolean;
   relayOnly: boolean;
@@ -302,6 +351,7 @@ export interface SpiderMessageMeta {
   pendingSendEncrypted?: boolean;
   /** View-once media flag so reading/opening consumes its one-time v2 key. */
   viewOnce?: boolean;
+  later?: SpiderLaterTag;
 }
 
 export interface SpiderUpdateUiState {
@@ -448,6 +498,7 @@ export class SpidergramDesktopRuntime {
   private readonly pendingUnknownMsgByWire = new Map<string, {
     chatId: string;
     msgId: number;
+    isScheduled?: boolean;
     isOutgoing: boolean;
     replyInfo?: ApiMessageReplyInfo;
     /** Original content, which links the message to its Telegram file. */
@@ -518,6 +569,10 @@ export class SpidergramDesktopRuntime {
   private readonly pendingBroadcasts = new Map<string, { archiveChanged: boolean }>();
   private readonly standbyReloadState = new Map<string, { running: boolean; rerun: boolean; reloadArchive: boolean }>();
   private readonly leaderServicesActivated = new Set<string>();
+  private readonly later: SpiderLaterEngine;
+  private readonly unwanted: SpiderUnwantedStore;
+  /** Keys of messages that a newer version has replaced. */
+  private readonly hiddenMessages = new Set<string>();
 
   setPartCipherLimitForTests(bytes: bigint): void {
     this.partCipherLimitBytes = bytes > 0n ? bytes : DEFAULT_PART_CIPHER_LIMIT;
@@ -531,6 +586,9 @@ export class SpidergramDesktopRuntime {
     this.keyStore = new SpiderKeyStore(this.store);
     this.capsStore = new SpiderCapsStore(this.store);
     this.archive = new SpiderArchiveStore(this.store, deps?.archiveBackend);
+    this.later = new SpiderLaterEngine(this.createLaterHost());
+    this.archive.setWaitingWires((ownerUid) => this.later.waitingWires(ownerUid));
+    this.unwanted = new SpiderUnwantedStore(this.archive, (ownerUid) => this.v2.isLeader(ownerUid));
     this.backup = new SpiderBackupManager(this.store, this.archive);
     this.noCopy = new SpiderNoCopyManager(this.store);
     this.securityPrefs = new SpiderSecurityPrefsStore(this.store);
@@ -573,8 +631,8 @@ export class SpidergramDesktopRuntime {
       onRelayEdit: (ownerUid, dialogId, replyWireHex, newWire, item) => {
         void this.handleRelayEdit(ownerUid, dialogId, replyWireHex, newWire, item.userId, Number(item.date));
       },
-      onRelayDelete: (ownerUid, dialogId, wireIds) => {
-        this.handleRelayDelete(ownerUid, dialogId, wireIds);
+      onRelayDelete: (ownerUid, dialogId, wireIds, senderUid, isContent) => {
+        this.handleRelayDelete(ownerUid, dialogId, wireIds, senderUid, isContent);
       },
       onRelayReaction: (ownerUid, dialogId, replyWireHex, _senderUid, reactions) => {
         this.handleRelayReaction(ownerUid, dialogId, replyWireHex, reactions);
@@ -636,7 +694,11 @@ export class SpidergramDesktopRuntime {
             this.broadcastStateSync(ownerUid, { archiveChanged: true });
           }
         },
-        reloadAccountState: (ownerUid) => this.noCopy.reload({ ownerUid }),
+        reloadAccountState: async (ownerUid) => {
+          await this.noCopy.reload({ ownerUid });
+          await this.unwanted.load(ownerUid);
+          if (!this.v2.isLeader(ownerUid)) await this.later.reload(ownerUid);
+        },
         migrateAccountState: (ownerUid) => this.noCopy.migrateAccount(ownerUid),
         onLeadershipChanged: (ownerUid, isLeader) => {
           if (isLeader) {
@@ -1150,6 +1212,9 @@ export class SpidergramDesktopRuntime {
           case 'incoming':
             if (isLeader) void this.processSiblingMessage(ownerUid, ev.data.message as ApiMessage);
             break;
+          case 'scheduled':
+            if (isLeader) this.noteScheduled(ownerUid, ev.data.change as ScheduledChange);
+            break;
           case 'archived':
             if (!isLeader) void this.showArchivedPendingMessages(ownerUid);
             break;
@@ -1258,7 +1323,10 @@ export class SpidergramDesktopRuntime {
 
   isMessageEncrypted(webChatId: string | undefined, msg: Partial<ApiMessage> | undefined): boolean {
     if (!webChatId || !msg) return false;
-    if (msg.id !== undefined && this.msgMeta.get(`${webChatId}:${msg.id}`)?.encrypted) return true;
+    if (msg.id !== undefined
+      && this.msgMeta.get(messageKey({ chatId: webChatId, id: msg.id, isScheduled: msg.isScheduled }))?.encrypted) {
+      return true;
+    }
     const text = msg.content?.text?.text;
     return Boolean(text && looksEncrypted(text));
   }
@@ -1322,6 +1390,8 @@ export class SpidergramDesktopRuntime {
     if (ownerUid !== this.currentUserId || !this.v2.isLeader(ownerUid)) return;
     this.startBackupScheduler(ownerUid);
     this.relay.setContext({ ownerUid, telegramConnected: this.telegramConnected });
+    await this.later.start(ownerUid);
+    if (ownerUid !== this.currentUserId || !this.v2.isLeader(ownerUid)) return;
     this.relay.start();
     this.circle.startPolling(ownerUid, false);
     this.scheduleArchiveBackfill(ownerUid);
@@ -1332,6 +1402,7 @@ export class SpidergramDesktopRuntime {
   private deactivateLeaderServicesForAccount(ownerUid: bigint): void {
     if (!this.leaderServicesActivated.delete(ownerUid.toString()) || ownerUid !== this.currentUserId) return;
     this.stopBackupScheduler();
+    this.later.stop();
     this.relay.stop();
     this.circle.stopPolling();
   }
@@ -1346,6 +1417,7 @@ export class SpidergramDesktopRuntime {
     }
     if (next <= 0n || next === this.currentUserId) return;
     this.currentUserId = next;
+    this.later.stop();
     this.leaderServicesActivated.clear();
     this.ensureStateSyncChannel(next);
     void this.ensureLoaded().then(async () => {
@@ -1400,6 +1472,8 @@ export class SpidergramDesktopRuntime {
     this.pendingBackupDeliveries.clear();
     this.probedSavedBackupAccounts.delete(uid.toString());
     this.backfillRunning.delete(uid.toString());
+    this.later.stop();
+    this.unwanted.clear();
     this.relay.stop();
     this.circle.stopPolling();
     this.avatars.clear();
@@ -1421,6 +1495,7 @@ export class SpidergramDesktopRuntime {
       this.currentUserId = 0n;
     }
     this.msgMeta.clear();
+    this.hiddenMessages.clear();
     this.mediaMeta.clear();
     this.msgToWireId.clear();
     this.telegramWireToMsgId.clear();
@@ -2190,8 +2265,22 @@ export class SpidergramDesktopRuntime {
     };
   }
 
-  getMessageMeta(webChatId: string, msgId: number): SpiderMessageMeta | undefined {
-    return this.msgMeta.get(`${webChatId}:${msgId}`);
+  getMessageMeta(webChatId: string, msgId: number, isScheduled?: boolean): SpiderMessageMeta | undefined {
+    return this.msgMeta.get(messageKey({ chatId: webChatId, id: msgId, isScheduled }));
+  }
+
+  /** What the mailbox server knows of a scheduled message, in words. */
+  getLaterMark(webChatId: string, msgId: number): string | undefined {
+    return this.later.mark(safeToSpiderDialogId(webChatId), msgId);
+  }
+
+  /** Telegram has not given it a number, but it can be changed or taken back. */
+  canChangeLater(webChatId: string, msgId: number): boolean {
+    return this.later.canChange(safeToSpiderDialogId(webChatId), msgId);
+  }
+
+  getLaterCount(): number {
+    return this.later.waitingOnServer(this.currentUserId);
   }
 
   isChatNoCopyProtected(webChatId: string): boolean {
@@ -2870,6 +2959,12 @@ export class SpidergramDesktopRuntime {
       return this.interceptSendMessage(args as MethodArgs<'sendMessage'>) as Promise<
         { handled: true; response: unknown } | { handled: false; args: MethodArgs<T>; afterSend?: (res: unknown) => void }
       >;
+    }
+
+    if (fnName === 'rescheduleMessage' || fnName === 'sendScheduledMessages' || fnName === 'deleteScheduledMessages'
+      || fnName === 'fetchScheduledHistory') {
+      const result = await this.interceptScheduled(fnName, args as unknown as [ScheduledCallParams]);
+      if (result) return result as { handled: true; response: unknown } | { handled: false; args: MethodArgs<T> };
     }
 
     if (fnName === 'editMessage') {
@@ -3834,8 +3929,9 @@ export class SpidergramDesktopRuntime {
     }
 
     const isScheduled = Boolean(params.scheduledAt);
-    if (isScheduled && !this.telegramConnected) {
-      throw new Error('Spidergram: отложенные сообщения пока требуют подключения к Telegram');
+    const canWait = isScheduled && this.canWaitOnServer(params);
+    if (isScheduled && !canWait && !this.telegramConnected) {
+      throw new Error(TEXT_SCHEDULED_NEEDS_TELEGRAM);
     }
     this.checkScheduledTooFarWarning(chat.id, dialogId, params.scheduledAt);
 
@@ -3917,6 +4013,9 @@ export class SpidergramDesktopRuntime {
         entities: apiEntitiesToTl(params.entities),
         extras,
       });
+      if (canWait && await this.placeLater(params, dialogId, threadId, nextReplyInfo, descBytes, true)) {
+        return { handled: true as const, response: undefined };
+      }
       const sealedContact = await this.sealOutgoingPayload(
         this.currentUserId, sendMode, CONTEXT_MESSAGE, descBytes, true,
         {
@@ -3991,6 +4090,9 @@ export class SpidergramDesktopRuntime {
     }
 
     const body = packBody(plainText, tlEntities, undefined, extras);
+    if (canWait && await this.placeLater(params, dialogId, threadId, nextReplyInfo, body, false)) {
+      return { handled: true as const, response: undefined };
+    }
     const nowSecNum = this.v2.serverNowSeconds();
     const nowSec = BigInt(nowSecNum);
     const replyToId = nextReplyInfo?.type === 'message' ? nextReplyInfo.replyToMsgId : 0;
@@ -4059,7 +4161,7 @@ export class SpidergramDesktopRuntime {
     }
 
     // If Telegram is offline or replying to a relay-only message, send ONLY over Yandex Cloud relay
-    // (never for scheduled messages — until Release В, scheduled messages go strictly via Telegram).
+    // (scheduled ones have either been placed on the server above or go via Telegram).
     if (goesRelayOnly && signerDid && rawEnvForRelay && relayTarget) {
       await this.relay.sendItem(relayTarget, {
         type: RELAY_TYPE_MESSAGE,
@@ -4099,7 +4201,7 @@ export class SpidergramDesktopRuntime {
     }
 
     // Mirror copy to backup relay in background so peers without VPN receive it immediately.
-    // Never mirror scheduled messages to relay: otherwise peers would see them after TELEGRAM_GRACE (8s)!
+    // Those for later must not get into the mailbox before their time
     const mirrorToRelay = isScheduled ? undefined : () => {
       const target = relayTarget ?? this.relay.activeSendTarget(this.currentUserId, dialogId);
       const rawEnv = unwrapBytes(wire);
@@ -4774,8 +4876,17 @@ export class SpidergramDesktopRuntime {
     const isScheduled = Boolean(params.message.isScheduled);
     const wasEncrypted = this.isMessageEncrypted(chat.id, params.message);
     const sendMode = await this.resolveSendMode(this.currentUserId, chat.id, dialogId, 0n);
+    const entry = isScheduled ? this.later.find(dialogId, params.message.id) : undefined;
     if (sendMode.mode === 'plain') {
+      if (entry && !await this.later.giveToTelegram(entry)) return { handled: true as const, response: undefined };
       return { handled: false as const, args };
+    }
+    if (entry) {
+      await this.editLater(entry, params);
+      return { handled: true as const, response: undefined };
+    }
+    if (isScheduled && (params.richMessage || params.attachment)) {
+      throw new Error('Spidergram: такую правку отложенного сообщения нельзя зашифровать');
     }
     if (!wasEncrypted && !isScheduled && params.message.id > 0) {
       return { handled: false as const, args };
@@ -5122,8 +5233,23 @@ export class SpidergramDesktopRuntime {
     if (isApiMessage(obj.topMessage)) {
       batchMsgs.push(obj.topMessage);
     }
+    if (fnName === 'fetchScheduledHistory' && Array.isArray(obj.messages)) {
+      const [{ chat }] = args as MethodArgs<'fetchScheduledHistory'>;
+      obj.messages = await this.completeScheduledList(chat, batchMsgs);
+      return;
+    }
     if (batchMsgs.length > 0) {
       await this.decryptApiMessagesBatch(batchMsgs);
+    }
+    if (Array.isArray(obj.messages) && batchMsgs.some((m) => this.hiddenMessages.has(messageKey(m)))) {
+      obj.messages = obj.messages.filter((m) => !isApiMessage(m) || !this.hiddenMessages.has(messageKey(m)));
+    }
+    if (fnName === 'fetchFullChat' || fnName === 'fetchFullUser') {
+      const [{ id }] = args as [{ id: string }];
+      const fullInfo = obj.fullInfo as { hasScheduledMessages?: boolean } | undefined;
+      if (fullInfo && id && this.later.visible(safeToSpiderDialogId(id)).length > 0) {
+        fullInfo.hasScheduledMessages = true;
+      }
     }
     // v2.4 SpiderFolders: merge local folders (id >= 1000) into fetchChatFolders response
     if (fnName === 'fetchChatFolders' && this.currentUserId !== 0n && obj.byId && typeof obj.byId === 'object') {
@@ -5144,7 +5270,14 @@ export class SpidergramDesktopRuntime {
 
   // ---- Hook 3: onWorkerUpdate ----
 
-  onWorkerUpdate(update: ApiUpdate): void {
+  /** False if nobody should see the update. */
+  onWorkerUpdate(update: ApiUpdate): boolean {
+    this.processWorkerUpdate(update);
+    return update['@type'] !== 'newMessage' || !update.message
+      || !this.hiddenMessages.has(messageKey(update.message as ApiMessage));
+  }
+
+  private processWorkerUpdate(update: ApiUpdate): void {
     switch (update['@type']) {
       case 'updateCurrentUser':
         this.isCurrentUserPremium = Boolean(update.currentUser?.isPremium);
@@ -5164,6 +5297,7 @@ export class SpidergramDesktopRuntime {
         const wasConnected = this.telegramConnected;
         this.telegramConnected = update.connectionState === 'connectionStateReady';
         this.relay.setContext({ telegramConnected: this.telegramConnected });
+        this.later.poke();
         if (this.currentUserId !== 0n) {
           if (this.telegramConnected) {
             void this.v2.onTelegramConnected(this.currentUserId);
@@ -5216,6 +5350,9 @@ export class SpidergramDesktopRuntime {
           const m = update.message as ApiMessage;
           this.handleMessageActionForV2(m);
           this.decryptApiMessageInPlace(m);
+          if (update['@type'] === 'updateScheduledMessageSendSucceeded') {
+            this.later.onNumber(safeToSpiderDialogId(m.chatId), update.localId, m.id);
+          }
           if (update['@type'] === 'updateMessageSendSucceeded') {
             this.flushPendingOutgoingNotes(m);
             const localId = (update as { localId?: number }).localId;
@@ -5247,6 +5384,17 @@ export class SpidergramDesktopRuntime {
           }
         }
         break;
+      case 'updateScheduledMessageSendFailed':
+        this.later.onRefused(safeToSpiderDialogId(update.chatId), update.localId);
+        break;
+      case 'deleteScheduledMessages': {
+        const dialogId = safeToSpiderDialogId(update.chatId);
+        const isSent = Boolean(update.newIds?.length);
+        this.noteScheduled(this.currentUserId, { chatId: update.chatId, ids: update.ids, isSent });
+        // It stays in the list until the mailbox server cannot send it either
+        if (!isSent) update.ids = update.ids.filter((id) => !this.later.find(dialogId, id));
+        break;
+      }
       case 'updateMessageSendFailed': {
         const failedLocalId = (update as { localId?: number }).localId;
         if (typeof failedLocalId === 'number') {
@@ -5262,7 +5410,12 @@ export class SpidergramDesktopRuntime {
       case 'updateMessage':
       case 'updateScheduledMessage':
         if (update.message && update.chatId && update.id) {
-          this.decryptPartialMessageUpdate(update.chatId, update.id, update.message);
+          const isScheduled = update['@type'] === 'updateScheduledMessage' || undefined;
+          if (isScheduled && update.isFromNew && update.isFull) {
+            // Others are only what this app has asked for, not what Telegram has
+            this.noteScheduled(this.currentUserId, { chatId: update.chatId, messages: [copyMessage(update.message)] });
+          }
+          this.decryptPartialMessageUpdate(update.chatId, update.id, update.message, isScheduled);
         }
         break;
       case 'updateCommonBoxMessages':
@@ -5681,7 +5834,9 @@ export class SpidergramDesktopRuntime {
     }
   }
 
-  private decryptPartialMessageUpdate(webChatId: string, msgId: number, partial: Partial<ApiMessage>): void {
+  private decryptPartialMessageUpdate(
+    webChatId: string, msgId: number, partial: Partial<ApiMessage>, isScheduled?: true,
+  ): void {
     const text = partial.content?.text?.text;
     if (!text || !looksEncrypted(text)) return;
     const synthetic = {
@@ -5689,6 +5844,7 @@ export class SpidergramDesktopRuntime {
       chatId: webChatId,
       date: partial.date || Math.floor(Date.now() / 1000),
       editDate: partial.editDate,
+      isScheduled,
       isOutgoing: Boolean(partial.isOutgoing),
       senderId: partial.senderId,
       content: partial.content!,
@@ -5732,7 +5888,7 @@ export class SpidergramDesktopRuntime {
           const senderUid = resolveSenderUid(msg, ownerUid, dialogId);
           const label = CONTROL_LABELS[ctrlType] || '🔑 Служебное сообщение Spidergram';
           msg.content = { text: { text: label } };
-          this.msgMeta.set(`${msg.chatId}:${msg.id}`, {
+          this.msgMeta.set(messageKey(msg), {
             encrypted: true,
             relayOnly: false,
             isControl: true,
@@ -5749,7 +5905,7 @@ export class SpidergramDesktopRuntime {
         continue;
       }
       if (kind === VERSION_MSG_V2) {
-        if (Number.isInteger(msg.id) && msg.id > 0 && msg.date > 0) {
+        if (isChatMessageNumber(msg) && msg.date > 0) {
           this.recordChatAnchor(msg.chatId, msg.id, msg.date);
         }
         if (dialogId > 0n && this.noCopy.isProtected(ownerUid, dialogId)) {
@@ -5773,7 +5929,7 @@ export class SpidergramDesktopRuntime {
         const ctx: V2ArchiveWriteContext = {
           dialogId,
           topicId: topId,
-          msgId: Number.isInteger(msg.id) && msg.id > 0 ? msg.id : 0,
+          msgId: isChatMessageNumber(msg) ? msg.id : 0,
           date: msg.date || this.v2.serverNowSeconds(),
           editDate: msg.editDate || 0,
           replyToMsgId: Number.isInteger(replyMsgId) && replyMsgId > 0 ? replyMsgId : 0,
@@ -5818,7 +5974,7 @@ export class SpidergramDesktopRuntime {
             e.rawText,
             dialogId,
             e.senderUid,
-            Number.isInteger(e.msg.id) ? e.msg.id : 0,
+            isChatMessageNumber(e.msg) ? e.msg.id : 0,
             e.msg.date || 0,
             e.viewOnce,
             isWebChannelChatId(e.msg.chatId) ? 1 : 0,
@@ -5842,6 +5998,7 @@ export class SpidergramDesktopRuntime {
     this.pendingUnknownMsgByWire.set(wireHex, {
       chatId: msg.chatId,
       msgId: msg.id,
+      isScheduled: msg.isScheduled,
       isOutgoing: Boolean(msg.isOutgoing),
       replyInfo: msg.replyInfo?.type === 'message' ? msg.replyInfo : undefined,
       content: msg.content,
@@ -5855,7 +6012,7 @@ export class SpidergramDesktopRuntime {
     // View-once messages are never archived, so the owner window could not hand the text back
     if (!viewOnce) void this.passToLeader(ownerUid, msg).catch(() => undefined);
     msg.content = { text: { text: V2_TEXT_WAITING_KEY } };
-    this.msgMeta.set(`${msg.chatId}:${msg.id}`, {
+    this.msgMeta.set(messageKey(msg), {
       encrypted: true,
       relayOnly: false,
       wireId: wireHex,
@@ -5883,7 +6040,7 @@ export class SpidergramDesktopRuntime {
         const senderUid = resolveSenderUid(msg, ownerUid, dialogId);
         const label = CONTROL_LABELS[ctrlType] || '🔑 Служебное сообщение Spidergram';
         msg.content = { text: { text: label } };
-        this.msgMeta.set(`${msg.chatId}:${msg.id}`, {
+        this.msgMeta.set(messageKey(msg), {
           encrypted: true,
           relayOnly: Boolean(relayInfo?.relayOnly),
           isControl: true,
@@ -5898,7 +6055,7 @@ export class SpidergramDesktopRuntime {
       return this.decryptApiMessageInPlace(msg, relayInfo);
     }
 
-    if (!relayInfo && Number.isInteger(msg.id) && msg.id > 0 && msg.date > 0) {
+    if (!relayInfo && isChatMessageNumber(msg) && msg.date > 0) {
       this.recordChatAnchor(msg.chatId, msg.id, msg.date);
     }
     if (dialogId > 0n && this.noCopy.isProtected(ownerUid, dialogId)) {
@@ -5922,7 +6079,7 @@ export class SpidergramDesktopRuntime {
     const arcCtx: V2ArchiveWriteContext = {
       dialogId,
       topicId: topId,
-      msgId: !relayInfo && Number.isInteger(msg.id) && msg.id > 0 ? msg.id : 0,
+      msgId: !relayInfo && isChatMessageNumber(msg) ? msg.id : 0,
       date: msg.date || this.v2.serverNowSeconds(),
       editDate: msg.editDate || 0,
       replyToMsgId: Number.isInteger(replyMsgId) && replyMsgId > 0 ? replyMsgId : 0,
@@ -5945,7 +6102,7 @@ export class SpidergramDesktopRuntime {
         rawText,
         dialogId,
         senderUid,
-        !relayInfo && Number.isInteger(msg.id) ? msg.id : 0,
+        !relayInfo && isChatMessageNumber(msg) ? msg.id : 0,
         msg.date || 0,
         viewOnce,
         isWebChannelChatId(msg.chatId) ? 1 : 0,
@@ -5974,13 +6131,14 @@ export class SpidergramDesktopRuntime {
     relayInfo: { relayOnly: boolean; objectId?: Uint8Array; objectSize?: number; replacesWireHex?: string } | undefined,
     viewOnce: boolean,
   ): boolean {
+    if (this.hideReplaced(msg, ownerUid, dialogId, senderUid, wid, Boolean(relayInfo))) return true;
     const archivedRec = this.archive.getSync(ownerUid, wid);
     const adminTransferred = Boolean(archivedRec && (archivedRec.flags & ARCHIVE_FLAG_ADMIN_TRANSFERRED) !== 0);
     const untrustedFromArchive = Boolean(archivedRec && (archivedRec.flags & ARCHIVE_FLAG_UNTRUSTED_LOCK) !== 0);
 
     if (res.status === 'SENDER_REJECTED' || res.status === 'INVALID_SIGNATURE') {
       msg.content = { text: { text: V2_TEXT_AUTHOR_UNVERIFIED } };
-      this.msgMeta.set(`${msg.chatId}:${msg.id}`, {
+      this.msgMeta.set(messageKey(msg), {
         encrypted: true,
         relayOnly: Boolean(relayInfo?.relayOnly),
         wireId: wid,
@@ -5993,7 +6151,7 @@ export class SpidergramDesktopRuntime {
 
     if (res.status === 'EXPIRED_KEY' || res.status === 'KEY_ERASED' || res.status === 'DOWNGRADE_REJECTED') {
       msg.content = { text: { text: V2_TEXT_UNAVAILABLE } };
-      this.msgMeta.set(`${msg.chatId}:${msg.id}`, {
+      this.msgMeta.set(messageKey(msg), {
         encrypted: true,
         relayOnly: Boolean(relayInfo?.relayOnly),
         wireId: wid,
@@ -6006,7 +6164,7 @@ export class SpidergramDesktopRuntime {
     if (res.status === 'UNKNOWN_EPOCH') {
       this.rememberPendingMessage(msg, wid, viewOnce);
       msg.content = { text: { text: V2_TEXT_WAITING_KEY } };
-      this.msgMeta.set(`${msg.chatId}:${msg.id}`, {
+      this.msgMeta.set(messageKey(msg), {
         encrypted: true,
         relayOnly: Boolean(relayInfo?.relayOnly),
         wireId: wid,
@@ -6017,7 +6175,7 @@ export class SpidergramDesktopRuntime {
         ownerUid,
         dialogId,
         rawText,
-        Number.isInteger(msg.id) && msg.id > 0 ? msg.id : 0,
+        isChatMessageNumber(msg) ? msg.id : 0,
         senderUid,
         msg.date || 0,
         viewOnce,
@@ -6031,7 +6189,7 @@ export class SpidergramDesktopRuntime {
     }
 
     // Track Telegram copy for deduplication against relay
-    if (!relayInfo && Number.isInteger(msg.id) && msg.id > 0) {
+    if (!relayInfo && isChatMessageNumber(msg)) {
       this.telegramWireToMsgId.set(`${ownerUid}:${wid}`, { chatId: msg.chatId, msgId: msg.id });
       const prevRelayUiId = this.relayWireToUiId.get(`${ownerUid}:${wid}`);
       if (prevRelayUiId !== undefined) {
@@ -6043,7 +6201,7 @@ export class SpidergramDesktopRuntime {
         });
       }
     }
-    this.msgToWireId.set(`${msg.chatId}:${msg.id}`, wid);
+    this.msgToWireId.set(messageKey(msg), wid);
     this.pendingUnknownMsgByWire.delete(wid);
 
     const wChat = wireChatId(ownerUid, dialogId);
@@ -6100,11 +6258,12 @@ export class SpidergramDesktopRuntime {
       this.applyExtras(msg, body.extras, ownerUid, dialogId, wChat, senderUid, meta);
     }
 
-    if (isForwarded && archivedRec && !relayInfo && Number.isInteger(msg.id) && msg.id > 0
+    this.noteVersions(msg, isForwarded, ownerUid, dialogId, senderUid, meta);
+    if (isForwarded && archivedRec && !relayInfo && isChatMessageNumber(msg)
       && !this.v2.isStandbyOrAcquiringSync(ownerUid)) {
       void this.archive.updateMsgId(ownerUid, wid, dialogId, msg.id).catch(() => undefined);
     }
-    this.msgMeta.set(`${msg.chatId}:${msg.id}`, meta);
+    this.msgMeta.set(messageKey(msg), meta);
     return true;
   }
 
@@ -6124,6 +6283,7 @@ export class SpidergramDesktopRuntime {
         id: msgId,
         chatId,
         date: item.date,
+        isScheduled: tracked?.isScheduled,
         isOutgoing: tracked?.isOutgoing ?? (item.senderId === ownerUid),
         senderId: item.senderId.toString(),
         content: { ...tracked?.content, text: { text: '' } },
@@ -6133,22 +6293,28 @@ export class SpidergramDesktopRuntime {
         synth, ownerUid, dialogId, item.senderId, '', item.wireHex, item.result, false, undefined,
         tracked?.viewOnce || item.viewOnce,
       );
-      if (ok) {
-        this.emitUpdate?.({
-          '@type': 'updateMessage',
-          chatId,
-          id: msgId,
-          message: {
-            content: synth.content,
-            replyInfo: synth.replyInfo,
-            forwardInfo: synth.forwardInfo,
-            effectId: synth.effectId,
-            isProtected: synth.isProtected,
-          },
-        });
-      }
+      if (ok) this.showOpened(synth);
     }
     this.notifyUi();
+  }
+
+  /** The message was on the screen with a placeholder. */
+  private showOpened(msg: ApiMessage): void {
+    if (this.hiddenMessages.has(messageKey(msg))) {
+      this.emitUpdate?.({ '@type': 'deleteMessages', chatId: msg.chatId, ids: [msg.id] });
+      return;
+    }
+    const { chatId, id } = msg;
+    const message = {
+      content: msg.content,
+      replyInfo: msg.replyInfo,
+      forwardInfo: msg.forwardInfo,
+      effectId: msg.effectId,
+      isProtected: msg.isProtected,
+    };
+    this.emitUpdate?.(msg.isScheduled
+      ? { '@type': 'updateScheduledMessage', chatId, id, message }
+      : { '@type': 'updateMessage', chatId, id, message });
   }
 
   /** Core incoming decryption pipeline (mirrors Android Spidergram.onMessage). */
@@ -6161,7 +6327,7 @@ export class SpidergramDesktopRuntime {
     const dialogId = safeToSpiderDialogId(msg.chatId);
 
     // Record integer Telegram message anchors (id, date) for chronological placement of relay messages
-    if (!relayInfo && Number.isInteger(msg.id) && msg.id > 0 && msg.date > 0) {
+    if (!relayInfo && isChatMessageNumber(msg) && msg.date > 0) {
       this.recordChatAnchor(msg.chatId, msg.id, msg.date);
     }
 
@@ -6202,7 +6368,7 @@ export class SpidergramDesktopRuntime {
       msg.content = {
         text: { text: label },
       };
-      this.msgMeta.set(`${msg.chatId}:${msg.id}`, {
+      this.msgMeta.set(messageKey(msg), {
         encrypted: true,
         relayOnly: Boolean(relayInfo?.relayOnly),
         isControl: true,
@@ -6238,7 +6404,7 @@ export class SpidergramDesktopRuntime {
       const liveCopy: ApiMessage = { ...msg, content: { ...msg.content } };
       // Show clean non-ciphertext placeholder immediately, then decrypt + atomically commit in rt.enqueue and emit updateMessage
       msg.content = { text: { text: V2_TEXT_WAITING_KEY } };
-      this.msgMeta.set(`${msg.chatId}:${msg.id}`, {
+      this.msgMeta.set(messageKey(msg), {
         encrypted: true,
         relayOnly: Boolean(relayInfo?.relayOnly),
         wireId: wid,
@@ -6252,18 +6418,7 @@ export class SpidergramDesktopRuntime {
           msg.forwardInfo = liveCopy.forwardInfo;
           msg.effectId = liveCopy.effectId;
           msg.isProtected = liveCopy.isProtected;
-          this.emitUpdate?.({
-            '@type': 'updateMessage',
-            chatId: msg.chatId,
-            id: msg.id,
-            message: {
-              content: liveCopy.content,
-              replyInfo: liveCopy.replyInfo,
-              forwardInfo: liveCopy.forwardInfo,
-              effectId: liveCopy.effectId,
-              isProtected: liveCopy.isProtected,
-            },
-          });
+          this.showOpened(liveCopy);
         }
       });
       if (pendingArchiveWrites) pendingArchiveWrites.push(asyncP);
@@ -6338,7 +6493,7 @@ export class SpidergramDesktopRuntime {
     }
 
     // Track Telegram copy for deduplication against relay
-    if (!relayInfo && Number.isInteger(msg.id) && msg.id > 0) {
+    if (!relayInfo && isChatMessageNumber(msg)) {
       this.telegramWireToMsgId.set(`${ownerUid}:${wid}`, { chatId: msg.chatId, msgId: msg.id });
       const prevRelayUiId = this.relayWireToUiId.get(`${ownerUid}:${wid}`);
       if (prevRelayUiId !== undefined) {
@@ -6350,7 +6505,7 @@ export class SpidergramDesktopRuntime {
         });
       }
     }
-    this.msgToWireId.set(`${msg.chatId}:${msg.id}`, wid);
+    this.msgToWireId.set(messageKey(msg), wid);
 
     const wChat = wireChatId(ownerUid, dialogId);
     const meta: SpiderMessageMeta = {
@@ -6406,7 +6561,7 @@ export class SpidergramDesktopRuntime {
     // View-once media is never archived, and only the window that owns the account writes the archive
     if (!viewOnce && !this.v2.isStandbyOrAcquiringSync(ownerUid)) {
       if (fromArchive) {
-        if (!relayInfo && Number.isInteger(msg.id) && msg.id > 0) {
+        if (!relayInfo && isChatMessageNumber(msg)) {
           const upd = this.archive.updateMsgId(ownerUid, wid, dialogId, msg.id);
           if (pendingArchiveWrites) pendingArchiveWrites.push(upd);
           else upd.catch((err) => this.reportArchiveError(ownerUid, 'updateMsgId', err));
@@ -6433,7 +6588,7 @@ export class SpidergramDesktopRuntime {
           wireId: widBytes,
           dialogId,
           topicId: topId,
-          msgId: !relayInfo && Number.isInteger(msg.id) && msg.id > 0 ? msg.id : 0,
+          msgId: !relayInfo && isChatMessageNumber(msg) ? msg.id : 0,
           senderId: senderUid,
           date: msg.date || Math.floor(Date.now() / 1000),
           editDate: msg.editDate || 0,
@@ -6453,7 +6608,9 @@ export class SpidergramDesktopRuntime {
       }
     }
 
-    this.msgMeta.set(`${msg.chatId}:${msg.id}`, meta);
+    if (this.hideReplaced(msg, ownerUid, dialogId, senderUid, wid, Boolean(relayInfo))) return true;
+    this.noteVersions(msg, isForwarded, ownerUid, dialogId, senderUid, meta);
+    this.msgMeta.set(messageKey(msg), meta);
     return true;
   }
 
@@ -6466,6 +6623,7 @@ export class SpidergramDesktopRuntime {
     senderUid: bigint,
     meta: SpiderMessageMeta,
   ): void {
+    meta.later = extras.later;
     if (extras.quote) {
       msg.replyInfo = applyQuoteToReplyInfo(msg.replyInfo, extras.quote);
     }
@@ -6614,8 +6772,13 @@ export class SpidergramDesktopRuntime {
       objectId: delivered.item.objectId,
       objectSize: delivered.item.objectSize ? Number(delivered.item.objectSize) : undefined,
     });
-    if (!ok) return;
+    if (!ok || this.hiddenMessages.has(messageKey(msg))) return;
 
+    if (msg.isOutgoing && delivered.relayOnly) {
+      this.archive.markRelayOnly(delivered.ownerUid, delivered.wireId, msgDate).catch((err) => {
+        this.reportArchiveError(delivered.ownerUid, 'markRelayOnly', err);
+      });
+    }
     this.archive.markRelayPlaced(delivered.ownerUid, delivered.wireId).catch((err) => {
       this.reportArchiveError(delivered.ownerUid, 'markRelayPlaced', err);
     });
@@ -6676,23 +6839,402 @@ export class SpidergramDesktopRuntime {
     });
   }
 
-  private handleRelayDelete(ownerUid: bigint, dialogId: bigint, wireIds: string[]): void {
-    const webChatId = this.resolveWebChatId(ownerUid, dialogId);
+  /** `isContent`: whoever has sent it could not ask Telegram to delete its copies. */
+  private handleRelayDelete(
+    ownerUid: bigint, dialogId: bigint, wireIds: string[], senderUid: bigint, isContent: boolean,
+  ): void {
+    const gone: string[] = [];
+    for (const wid of wireIds) {
+      const record = this.archive.getSync(ownerUid, wid);
+      const isAuthor = record?.dialogId === dialogId && record.senderId === senderUid;
+      const isFromTelegram = this.telegramWireToMsgId.has(`${ownerUid}:${wid}`) || Boolean(record?.msgId);
+      const isFromMailbox = this.relayWireToUiId.has(`${ownerUid}:${wid}`)
+        || Boolean(record && record.flags & ARCHIVE_FLAG_RELAY_ONLY);
+      if (isFromTelegram) {
+        if (!isContent || !isAuthor) continue;
+        this.unwanted.noteOutdated(ownerUid, dialogId, [wid], senderUid);
+      } else if (!isFromMailbox) {
+        this.unwanted.noteOutdated(ownerUid, dialogId, [wid], senderUid); // Telegram may still bring it at its time
+        continue;
+      } else if (dialogId < 0n && !isAuthor) {
+        continue;
+      }
+      gone.push(wid);
+    }
+    this.removeMessages(ownerUid, dialogId, gone);
+  }
+
+  private removeMessages(ownerUid: bigint, dialogId: bigint, wireIds: string[]): void {
+    if (wireIds.length === 0) return;
     this.archive.deleteByWireHexes(ownerUid, wireIds).catch((err) => {
-      this.reportArchiveError(ownerUid, 'relayDelete', err);
+      this.reportArchiveError(ownerUid, 'removeMessages', err);
     });
     const ids: number[] = [];
     for (const wid of wireIds) {
-      const uiId = this.relayWireToUiId.get(`${ownerUid}:${wid}`);
-      if (uiId !== undefined) ids.push(uiId);
+      const shown = this.findMessageByWire(ownerUid, dialogId, wid);
+      if (!shown) continue;
+      ids.push(shown.msgId);
+      this.hiddenMessages.add(`${shown.chatId}:${shown.msgId}`);
+      this.telegramWireToMsgId.delete(`${ownerUid}:${wid}`);
+      this.relayWireToUiId.delete(`${ownerUid}:${wid}`);
     }
     if (ids.length > 0) {
-      this.emitUpdate?.({
-        '@type': 'deleteMessages',
-        chatId: webChatId,
-        ids,
+      this.emitUpdate?.({ '@type': 'deleteMessages', chatId: this.resolveWebChatId(ownerUid, dialogId), ids });
+    }
+  }
+
+  // ---- Scheduled messages (`engine/later.ts`) ----
+
+  /** Its author has replaced or taken back this version. */
+  private hideReplaced(
+    msg: ApiMessage, ownerUid: bigint, dialogId: bigint, senderUid: bigint, wireId: string, isFromMailbox: boolean,
+  ): boolean {
+    if (msg.isScheduled) return false;
+    const isMine = senderUid === ownerUid && !isFromMailbox && isChatMessageNumber(msg)
+      && this.unwanted.isTakenBack(ownerUid, dialogId, wireId);
+    if (!isMine && !this.unwanted.isOutdated(ownerUid, dialogId, wireId, senderUid)) return false;
+    msg.content = { text: { text: TEXT_REPLACED } };
+    msg.replyInfo = undefined;
+    this.hiddenMessages.add(messageKey(msg));
+    this.msgMeta.set(messageKey(msg), { encrypted: true, relayOnly: isFromMailbox, wireId });
+    this.pendingUnknownMsgByWire.delete(wireId);
+    this.archive.deleteByWireHexes(ownerUid, [wireId]).catch(() => undefined);
+    const chat = this.knownPeers.get(msg.chatId) as ApiChat | undefined;
+    if (isMine && chat) {
+      void this.rawCallApi?.('deleteMessages', {
+        chat, messageIds: [msg.id], shouldDeleteForAll: true,
+      }).catch(() => undefined);
+    }
+    return true;
+  }
+
+  /** The author of the message is verified by now, so it may replace what the same author has sent before. */
+  private noteVersions(
+    msg: ApiMessage, isForwarded: boolean, ownerUid: bigint, dialogId: bigint, senderUid: bigint,
+    { wireId, later }: SpiderMessageMeta,
+  ): void {
+    if (msg.isScheduled || isForwarded || !wireId) return;
+    if (senderUid === ownerUid && isChatMessageNumber(msg) && this.later.onWent(dialogId, wireId)) {
+      this.archive.updateMsgId(ownerUid, wireId, dialogId, msg.id).catch((err) => {
+        this.reportArchiveError(ownerUid, 'updateMsgId', err);
       });
     }
+    const older = later?.before.filter((id) => {
+      const record = this.archive.getSync(ownerUid, id);
+      return id !== wireId && (!record || (record.dialogId === dialogId && record.senderId === senderUid));
+    });
+    if (!older?.length) return;
+    this.unwanted.noteOutdated(ownerUid, dialogId, older, senderUid);
+    this.removeMessages(ownerUid, dialogId, older.filter((id) => this.archive.getSync(ownerUid, id)));
+  }
+
+  private toast(message: string): void {
+    this.emitUpdate?.({ '@type': 'error', error: { message } });
+  }
+
+  /** Files, polls and lists, and whatever is repeated or paid for, only Telegram can send later. */
+  private canWaitOnServer(params: MethodArgs<'sendMessage'>[0]): boolean {
+    return !(params.attachment || params.sticker || params.gif || params.audio || params.story || params.dice
+      || params.poll || params.todo || params.scheduleRepeatPeriod || params.messagePriceInStars
+      || params.suggestedPostInfo || params.chat?.type === 'chatTypeChannel'
+      || (params.sendAs && params.sendAs.id !== this.currentUserId.toString()));
+  }
+
+  private async placeLater(
+    params: MethodArgs<'sendMessage'>[0], dialogId: bigint, topicId: bigint,
+    replyInfo: MethodArgs<'sendMessage'>[0]['replyInfo'], body: Uint8Array, isMedia: boolean,
+  ): Promise<boolean> {
+    const chat = params.chat!;
+    const replyId = replyInfo?.type === 'message' ? replyInfo.replyToMsgId : 0;
+    const isReplyInTelegram = Number.isInteger(replyId) && replyId > 0;
+    const topicReply = topicId > 0n
+      ? { type: 'message' as const, replyToMsgId: Number(topicId), replyToTopId: Number(topicId) }
+      : undefined;
+    const entry = this.later.begin({
+      dialogId,
+      topicId,
+      replyTo: isReplyInTelegram ? replyId : 0,
+      replyWire: replyId ? this.msgToWireId.get(`${chat.id}:${replyId}`) : undefined,
+      at: params.scheduledAt!,
+      last: params.lastMessageId ?? 0,
+      chat: toLaterChat(chat),
+      send: {
+        replyInfo: replyId && !isReplyInTelegram ? topicReply : replyInfo,
+        isSilent: params.isSilent,
+        sendAs: params.sendAs,
+        lastMessageId: params.lastMessageId,
+      },
+    });
+    if (entry && await this.later.place(entry, toBase64(body), isMedia)) return true;
+    if (!this.telegramConnected) throw new Error(TEXT_SCHEDULED_NEEDS_TELEGRAM);
+    return false;
+  }
+
+  private async editLater(entry: LaterEntry, params: MethodArgs<'editMessage'>[0]): Promise<void> {
+    if (params.attachment || entry.media) {
+      throw new Error('Spidergram: такую правку отложенного сообщения нельзя зашифровать');
+    }
+    const previous = this.laterBody(entry);
+    const extras: SpiderExtras = { ...(previous && unpackBody(previous).extras), later: undefined, richRaw: undefined };
+    let text = params.text || '';
+    if (params.richMessage) {
+      extras.richRaw = encodeRichMessageSafe(params.richMessage);
+      if (!extras.richRaw) {
+        throw new Error('Spidergram: форматированное сообщение содержит внешние медиа или запрещённые кнопки');
+      }
+      text = text || richMessageToPlainFallback(params.richMessage.blocks);
+    }
+    const body = packBody(text, apiEntitiesToTl(params.entities), undefined, extras);
+    if (!await this.later.edit(entry, toBase64(body))) this.toast(LATER_OLD_TEXT);
+  }
+
+  private async interceptScheduled(
+    fnName: 'rescheduleMessage' | 'sendScheduledMessages' | 'deleteScheduledMessages' | 'fetchScheduledHistory',
+    [params]: [ScheduledCallParams],
+  ): Promise<{ handled: true; response: unknown } | { handled: false; args: unknown[] } | undefined> {
+    const ownerUid = this.currentUserId;
+    if (ownerUid === 0n) return undefined;
+    await this.v2.ensureAccountLoaded(ownerUid);
+    const dialogId = safeToSpiderDialogId(params.chat.id);
+    if (fnName === 'fetchScheduledHistory') {
+      const waiting = this.later.visible(dialogId);
+      return !this.telegramConnected && waiting.length > 0
+        ? { handled: true, response: { messages: waiting.map((e) => this.laterMessage(e)) } }
+        : undefined;
+    }
+
+    const ids = params.messageIds ?? params.ids ?? [params.message!.id];
+    const entries = ids.map((id) => this.later.find(dialogId, id)).filter(Boolean);
+    if (entries.length === 0) return undefined;
+    if (!this.v2.isLeader(ownerUid)) {
+      this.toast(this.standbyText(ownerUid));
+      return { handled: true, response: undefined };
+    }
+    if (fnName === 'rescheduleMessage') {
+      const [entry] = entries;
+      const isDone = await this.later.move(entry, params.scheduledAt!, params.scheduleRepeatPeriod);
+      return isDone || !entry.mid ? { handled: true, response: undefined } : undefined;
+    }
+    for (const entry of entries) {
+      if (fnName === 'deleteScheduledMessages') await this.later.cancel(entry);
+      else await this.later.sendNow(entry);
+    }
+    const others = ids.filter((id) => Number.isInteger(id) && !entries.some((e) => id === e.mid));
+    if (others.length === 0) return { handled: true, response: undefined };
+    return {
+      handled: false,
+      args: [{ ...params, ...(params.messageIds ? { messageIds: others } : { ids: others }) }],
+    };
+  }
+
+  private laterBody(entry: LaterEntry): Uint8Array | undefined {
+    if (entry.plain) return fromBase64(entry.plain);
+    return entry.wire ? this.archive.getSync(this.currentUserId, wireIdHex(entry.wire))?.body : undefined;
+  }
+
+  /** As the list of scheduled messages shows it. */
+  private laterMessage(entry: LaterEntry): ApiMessage {
+    const ownerUid = this.currentUserId;
+    const dialogId = BigInt(entry.dialogId);
+    const msg: ApiMessage = {
+      id: laterId(entry),
+      chatId: entry.chat?.id ?? this.resolveWebChatId(ownerUid, dialogId),
+      date: entry.at,
+      isOutgoing: true,
+      isScheduled: true,
+      senderId: ownerUid.toString(),
+      content: { text: { text: V2_TEXT_UNAVAILABLE } },
+      replyInfo: this.buildRestoredReplyInfo(BigInt(entry.topicId), entry.replyTo),
+    };
+    const body = this.laterBody(entry);
+    if (body && entry.wire) {
+      this.applyV2RecvResultToMessage(msg, ownerUid, dialogId, ownerUid, entry.wire, wireIdHex(entry.wire), {
+        status: 'FROM_ARCHIVE',
+        body,
+        isMedia: Boolean(entry.media),
+        senderUserId: ownerUid,
+        senderDeviceId: 0n,
+        msgIndex: -1,
+        archiveFailed: false,
+        needRotation: false,
+        snapshotRollbackDetected: false,
+        duplicateIndexAnomaly: false,
+        trustedLock: true,
+        legacyFormat: false,
+      }, false, undefined, false);
+    }
+    return msg;
+  }
+
+  /** Telegram has told something about its list; the window that owns the account has to know. */
+  private noteScheduled(ownerUid: bigint, change: ScheduledChange): void {
+    if (ownerUid === 0n || ownerUid !== this.currentUserId) return;
+    if (!this.v2.isLeader(ownerUid)) {
+      this.postToSiblings(ownerUid, { type: 'scheduled', change });
+      return;
+    }
+    if (change.messages) void this.openScheduled(change.chatId, change.messages).catch(() => undefined);
+    if (change.ids) this.later.onUnlisted(safeToSpiderDialogId(change.chatId), change.ids, Boolean(change.isSent));
+  }
+
+  /** Decrypts what Telegram's list has, and tells the engine. */
+  private async openScheduled(chatId: string, messages: ApiMessage[]): Promise<void> {
+    const ownerUid = this.currentUserId;
+    const dialogId = safeToSpiderDialogId(chatId);
+    const wires = messages.map((msg) => msg.content.text?.text);
+    for (const msg of messages) msg.isScheduled = true;
+    await this.decryptApiMessagesBatch(messages);
+    if (ownerUid !== this.currentUserId) return;
+    const chat = this.knownPeers.get(chatId) as ApiChat | undefined;
+    messages.forEach((msg, i) => {
+      const later = this.msgMeta.get(messageKey(msg))?.later;
+      const wire = wires[i];
+      if (!later || !wire || !looksEncrypted(wire) || resolveSenderUid(msg, ownerUid, dialogId) !== ownerUid) return;
+      this.later.onListed({
+        dialogId,
+        mid: msg.id,
+        date: msg.date,
+        wire,
+        later,
+        isOurs: !msg.scheduleRepeatPeriod && msg.date !== WHEN_ONLINE,
+        chat: chat && toLaterChat(chat),
+      });
+    });
+  }
+
+  /** Telegram's list together with what it has not got yet, and without what is over. */
+  private async completeScheduledList(chat: ApiChat, messages: ApiMessage[]): Promise<ApiMessage[]> {
+    const dialogId = safeToSpiderDialogId(chat.id);
+    this.knownPeers.set(chat.id, chat);
+    await this.openScheduled(chat.id, messages);
+    this.later.onList(dialogId, messages.map(({ id }) => id));
+    const waiting = this.later.visible(dialogId);
+    const mine = new Set(waiting.filter((e) => !e.mid || this.later.isAhead(e)
+      || !messages.some(({ id }) => id === e.mid)).map(laterId));
+    return [
+      ...messages.filter(({ id }) => !mine.has(id) && !this.later.isOver(dialogId, id)),
+      ...waiting.filter((e) => mine.has(laterId(e))).map((e) => this.laterMessage(e)),
+    ];
+  }
+
+  private createLaterHost(): LaterHost {
+    const wireText = (wire: string) => ({
+      text: wire,
+      entities: wire.length >= QUOTE_MIN_CHARS
+        ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true } as const]
+        : undefined,
+      noWebPage: true,
+    });
+    const chatOf = (e: LaterEntry) => (
+      this.knownPeers.get(e.chat?.id ?? this.resolveWebChatId(this.currentUserId, BigInt(e.dialogId))) ?? e.chat
+    ) as ApiChat;
+    const callTelegram: RawApiCaller = (fnName, ...args) => (
+      this.rawCallApi ? this.rawCallApi(fnName, ...args) : Promise.reject(new Error('not ready'))
+    );
+    const chatIdOf = (e: LaterEntry) => e.chat?.id ?? this.resolveWebChatId(this.currentUserId, BigInt(e.dialogId));
+
+    return {
+      now: () => this.v2.serverNowSeconds(),
+      isTelegramDown: () => !this.telegramConnected,
+      load: (uid) => this.archive.getSecretText(uid, LATER_STORE_NAME),
+      save: (uid, text) => this.archive.putSecretText(uid, LATER_STORE_NAME, text),
+      ask: (request) => this.relay.ask(request),
+      boxOf: (dialogId) => this.relay.activeSendTarget(this.currentUserId, dialogId)?.boxHex,
+      sealItem: (e, box, wire, isRelayOnly) => {
+        const target = this.relay.allTargetsForDialog(this.currentUserId, BigInt(e.dialogId))
+          .find(({ boxHex }) => boxHex === box);
+        const envelope = unwrapBytes(wire);
+        return target && envelope && this.relay.sealItem(target, {
+          type: RELAY_TYPE_MESSAGE,
+          flags: isRelayOnly ? RELAY_FLAG_RELAY_ONLY : 0,
+          date: BigInt(e.at),
+          topicId: BigInt(e.topicId),
+          replyTo: e.replyTo,
+          replyWire: e.replyWire ? fromHex(e.replyWire) : undefined,
+          envelope,
+        });
+      },
+      seal: async (e, plain, isMedia, tag) => {
+        const ownerUid = this.currentUserId;
+        const dialogId = BigInt(e.dialogId);
+        const topicId = BigInt(e.topicId);
+        const sendMode = await this.resolveSendMode(ownerUid, chatIdOf(e), dialogId, topicId);
+        if (sendMode.mode === 'plain') {
+          throw new SpiderBlockedSendError('no_key', 'Spidergram: шифрование в этом чате выключено');
+        }
+        const sealed = await this.sealOutgoingPayload(
+          ownerUid, sendMode, CONTEXT_MESSAGE, addLaterTag(fromBase64(plain), isMedia, tag), isMedia,
+          { arcCtx: { dialogId, topicId, date: e.at, replyToMsgId: e.replyTo, out: true, channelState: 0 } },
+        );
+        if (!sealed.relayTarget) {
+          throw new SpiderBlockedSendError('no_key', 'Spidergram: ключ шифрования для этого чата ещё не получен');
+        }
+        return { wire: sealed.wire, box: sealed.relayTarget.boxHex };
+      },
+      telegramSend: (e, wire) => callTelegram('sendMessage', {
+        ...(e.send as MethodArgs<'sendMessage'>[0]), ...wireText(wire), chat: chatOf(e), scheduledAt: e.at, localMessage: this.laterMessage(e),
+      }),
+      telegramEdit: (e, wire) => callTelegram('editMessage', {
+        ...wireText(wire), chat: chatOf(e), message: this.laterMessage(e), isAppliedLocally: true,
+      }),
+      telegramSendNow: (e) => callTelegram('sendScheduledMessages', { chat: chatOf(e), ids: [e.mid] }),
+      telegramDelete: (e) => callTelegram('deleteScheduledMessages', { chat: chatOf(e), messageIds: [e.mid] }),
+      telegramList: async (e) => {
+        const res = await callTelegram('fetchScheduledHistory', { chat: chatOf(e) });
+        const messages = (res as { messages?: ApiMessage[] } | undefined)?.messages;
+        if (!messages) return undefined;
+        await this.openScheduled(chatIdOf(e), messages);
+        return messages.map(({ id }) => id);
+      },
+      seek: async (e) => {
+        const params = { chat: chatOf(e), threadId: MAIN_THREAD_ID, limit: 100 } as MethodArgs<'fetchMessages'>[0];
+        const res = await callTelegram('fetchMessages', params).catch(() => undefined);
+        await this.afterCallApi('fetchMessages', [params], res);
+        return Boolean(res);
+      },
+      isShown: (dialogId, wireId) => {
+        const record = this.archive.getSync(this.currentUserId, wireId);
+        return this.telegramWireToMsgId.has(`${this.currentUserId}:${wireId}`)
+          || Boolean(record && record.dialogId === dialogId && record.msgId > 0);
+      },
+      fetchMine: (dialogId) => {
+        void this.relay.pollDialogForKeys(this.currentUserId, dialogId).catch(() => undefined);
+      },
+      takeBack: (dialogId, wireIds) => this.unwanted.takeBack(this.currentUserId, dialogId, wireIds),
+      keep: (dialogId, wireIds) => this.unwanted.keep(this.currentUserId, dialogId, wireIds),
+      tellTakenBack: (dialogId, wireIds) => {
+        const ownerUid = this.currentUserId;
+        const deviceId = this.getOwnSignerDeviceId(ownerUid);
+        if (!deviceId) return;
+        for (const target of this.relay.allTargetsForDialog(ownerUid, dialogId)) {
+          void this.relay.sendItem(target, {
+            type: RELAY_TYPE_DELETE,
+            flags: RELAY_FLAG_RELAY_ONLY | RELAY_FLAG_CONTENT,
+            userId: ownerUid,
+            deviceId,
+            date: BigInt(this.v2.serverNowSeconds()),
+            topicId: 0n,
+            replyTo: 0,
+            envelope: fromHex(wireIds.join(''))!,
+          }).catch(() => undefined);
+        }
+      },
+      forgetWires: (wireIds) => {
+        void this.archive.deleteByWireHexes(this.currentUserId, wireIds).catch(() => undefined);
+      },
+      show: (e) => {
+        const message = this.laterMessage(e);
+        this.emitUpdate?.({ '@type': 'newScheduledMessage', chatId: message.chatId, id: message.id, message });
+      },
+      unlist: (e, id) => {
+        this.emitUpdate?.({ '@type': 'deleteScheduledMessages', chatId: chatIdOf(e), ids: [id] });
+      },
+      changed: () => {
+        if (this.v2.isLeader(this.currentUserId)) this.broadcastStateSync(this.currentUserId);
+        this.notifyUi();
+      },
+      toast: (text) => this.toast(text),
+    };
   }
 
   private handleRelayReaction(
@@ -7280,6 +7822,19 @@ export class SpidergramDesktopRuntime {
 
 export function isRelayUiMessageId(id: number): boolean {
   return id < 0 || !Number.isInteger(id);
+}
+
+function toLaterChat({ id, accessHash, type, title, isForum }: ApiChat): LaterChat {
+  return { id, accessHash, type, title, isForum };
+}
+
+function addLaterTag(plain: Uint8Array, isMedia: boolean, later: SpiderLaterTag): Uint8Array {
+  if (isMedia) {
+    const descriptor = unpackMediaDescriptor(plain)!;
+    return packMediaDescriptor({ ...descriptor, extras: { ...descriptor.extras, later } });
+  }
+  const { text, entities, extras } = unpackBody(plain);
+  return packBody(text, entities, undefined, { ...extras, later });
 }
 
 function safeToSpiderDialogId(webChatId: string): bigint {

@@ -412,7 +412,7 @@ function subscribeToWorker(currentWorker: Worker) {
 
         waitForMainUpdaters(payload.updates);
         for (const update of payload.updates) {
-          spidergramRuntime.onWorkerUpdate(update);
+          if (!spidergramRuntime.onWorkerUpdate(update)) continue;
           // Auth registers login and session persistence handlers before Main loads
           if (pendingUpdates && !AUTH_UPDATES.has(update['@type'])) {
             pendingUpdates.push(update);

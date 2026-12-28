@@ -15,14 +15,14 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ApiChat, ApiMessage } from '../../api/types';
 import { utf8Decode, utf8Encode } from '../core/bytes';
 import { CONTEXT_FORWARD, CONTEXT_MESSAGE, looksEncrypted, parseEnvelope, sealEnvelope, wireChatId } from '../core/codec';
 import { bundleKey, createAnnounce, generateIdentity } from '../core/control';
 import { packBody, unpackBody } from '../core/formats';
 import { createMemorySecureStore, exportSpiderKey, type SecureStoreBackend } from '../core/keys';
-import { wireIdBytes } from '../core/relayCodec';
+import { wireIdBytes, wireIdHex } from '../core/relayCodec';
 import { MemoryWalArchiveBackend, SpiderArchiveStore } from '../engine/archive';
 import { spiderDialogIdToWebChatId } from '../engine/peerId';
 import type { RelayHttpClient } from '../engine/relay';
@@ -713,7 +713,12 @@ describe('Step 3.2: Step 0 fixes + send-path invariants + admin history + sleep 
       text: 'future-v2-message',
       scheduledAt: farFuture,
     }]);
-    expect(schedRes.handled).toBe(false);
+    expect(schedRes.handled).toBe(true);
+    await vi.waitFor(() => {
+      expect(pair.sentToTg.some(({ text }) => (
+        looksEncrypted(text) && alice.archive.getSync(aliceUid, wireIdHex(text))?.date === farFuture
+      ))).toBe(true);
+    });
     expect(alice.getChatUiState(bobChat.id).scheduledTooFarWarning).toBe(V2_TEXT_SCHEDULED_TOO_FAR);
 
     // 4. Call message sealing round-trip & scope binding
