@@ -473,6 +473,8 @@ const QUOTE_MIN_CHARS = 46;
 const NO_COPY_ON_TEXT = '🚫 Spidergram: копировать и пересылать сообщения этого чата теперь нельзя';
 const NO_COPY_OFF_TEXT = '✅ Spidergram: копировать и пересылать сообщения этого чата снова можно';
 const DEFAULT_PART_CIPHER_LIMIT = 2000n * 1024n * 1024n;
+const GROUP_ADMINS_TTL_MS = 5 * 60 * 1000;
+const GROUP_ADMINS_RETRY_COOLDOWN_MS = 30 * 1000;
 
 export class SpidergramDesktopRuntime {
   readonly store: SecureStoreBackend;
@@ -527,6 +529,10 @@ export class SpidergramDesktopRuntime {
   }>();
   /** Cached set of dialogIds where current user is known to be a group admin/creator. */
   private readonly knownAdminDialogs = new Set<bigint>();
+  /** Fresh Telegram group admin lists keyed by "ownerUid:dialogId" with fetch timestamp. */
+  private readonly groupAdminsCache = new Map<string, { admins: Set<bigint>; fetchedAtMs: number }>();
+  private readonly groupAdminsRefreshInFlight = new Set<string>();
+  private readonly groupAdminsRefreshCooldownMs = new Map<string, number>();
   /** Last >25d scheduled warning message shown per chat. */
   private readonly scheduledWarningByChat = new Map<string, string>();
   /** Last admin history import notice for UI toast. */
@@ -703,6 +709,8 @@ export class SpidergramDesktopRuntime {
         ensureDialogPeerResolved: (ownerUid, dialogId) => this.ensureDialogPeerResolvedForV2(ownerUid, dialogId),
         fetchDialogHistoryPage: (ownerUid, dialogId, params) => this.fetchDialogHistoryPageForV2(ownerUid, dialogId, params),
         isGroupAdmin: (ownerUid, dialogId, userId) => this.isKnownGroupAdmin(ownerUid, dialogId, userId),
+        areGroupAdminsKnown: (ownerUid, dialogId) => this.areGroupAdminsKnown(ownerUid, dialogId),
+        refreshGroupAdmins: (ownerUid, dialogId) => this.refreshGroupAdmins(ownerUid, dialogId),
         isTelegramConnected: () => this.telegramConnected,
         onSendableEpochReady: (ownerUid, dialogId) => {
           this.later.onKeys();
@@ -1515,6 +1523,9 @@ export class SpidergramDesktopRuntime {
     this.pendingV2SendsByDialog.clear();
     this.pendingUnknownMsgByWire.clear();
     this.knownAdminDialogs.clear();
+    this.groupAdminsCache.clear();
+    this.groupAdminsRefreshInFlight.clear();
+    this.groupAdminsRefreshCooldownMs.clear();
     this.scheduledWarningByChat.clear();
     this.decryptedMediaCache.clear();
     if (uid === this.currentUserId) {
@@ -5837,10 +5848,38 @@ export class SpidergramDesktopRuntime {
       obj.messages = obj.messages.filter((m) => !isApiMessage(m) || !this.hiddenMessages.has(messageKey(m)));
     }
     if (fnName === 'fetchFullChat' || fnName === 'fetchFullUser') {
-      const [{ id }] = args as [{ id: string }];
-      const fullInfo = obj.fullInfo as { hasScheduledMessages?: boolean } | undefined;
+      const [arg0] = args as [ApiChat | { id: string }];
+      const id = arg0?.id;
+      const fullInfo = obj.fullInfo as {
+        hasScheduledMessages?: boolean;
+        adminMembersById?: Record<string, { userId: string; isAdmin?: boolean; isOwner?: boolean }>;
+        members?: Array<{ userId: string; isAdmin?: boolean; isOwner?: boolean }>;
+      } | undefined;
       if (fullInfo && id && this.later.visible(safeToSpiderDialogId(id)).length > 0) {
         fullInfo.hasScheduledMessages = true;
+      }
+      if (fnName === 'fetchFullChat' && id && this.currentUserId !== 0n) {
+        const dialogId = safeToSpiderDialogId(id);
+        if (dialogId < 0n) {
+          const chatObj = (this.knownPeers.get(id) ?? arg0) as ApiChat | undefined;
+          const admins = this.extractAdminsFromFullInfo(chatObj, fullInfo);
+          if (admins) {
+            this.recordGroupAdmins(this.currentUserId, dialogId, admins);
+          }
+        }
+      }
+    }
+    if (fnName === 'fetchMembers' && this.currentUserId !== 0n) {
+      const [params] = args as [{ chat?: ApiChat; memberFilter?: string }];
+      if (params?.chat && params.memberFilter === 'admin' && Array.isArray(obj.members)) {
+        const dialogId = safeToSpiderDialogId(params.chat.id);
+        if (dialogId < 0n) {
+          const admins = this.extractAdminsFromMemberList(
+            obj.members as Array<{ userId: string; isAdmin?: boolean; isOwner?: boolean }>,
+            true,
+          );
+          this.recordGroupAdmins(this.currentUserId, dialogId, admins);
+        }
       }
     }
     // v2.4 SpiderFolders: merge local folders (id >= 1000) into fetchChatFolders response
@@ -5892,6 +5931,7 @@ export class SpidergramDesktopRuntime {
         this.later.poke();
         if (this.currentUserId !== 0n) {
           if (this.telegramConnected) {
+            this.groupAdminsRefreshCooldownMs.clear();
             void this.v2.onTelegramConnected(this.currentUserId);
             if (this.circle.isEnabled()) {
               void this.circle.ensureJoined(this.currentUserId).then(() => {
@@ -5915,12 +5955,54 @@ export class SpidergramDesktopRuntime {
           }
         }
         break;
-      case 'updateChatMembers':
-        if (this.currentUserId !== 0n && update.id && update.deletedMemberId) {
+      case 'updateChatFullInfo':
+        if (this.currentUserId !== 0n && update.id && update.fullInfo) {
           const dialogId = safeToSpiderDialogId(update.id);
-          const removedUid = safeToSpiderDialogId(update.deletedMemberId);
-          if (dialogId < 0n && removedUid > 0n) {
-            void this.v2.removeUserDevices(this.currentUserId, dialogId, removedUid);
+          if (dialogId < 0n) {
+            const chatObj = this.knownPeers.get(update.id) as ApiChat | undefined;
+            const admins = this.extractAdminsFromFullInfo(chatObj, update.fullInfo as {
+              adminMembersById?: Record<string, { userId: string; isAdmin?: boolean; isOwner?: boolean }>;
+              members?: Array<{ userId: string; isAdmin?: boolean; isOwner?: boolean }>;
+            });
+            if (admins) {
+              this.recordGroupAdmins(this.currentUserId, dialogId, admins);
+            }
+          }
+        }
+        break;
+      case 'updateChatMembers':
+        if (this.currentUserId !== 0n && update.id) {
+          const dialogId = safeToSpiderDialogId(update.id);
+          if (dialogId < 0n) {
+            const cacheKey = `${this.currentUserId}:${dialogId}`;
+            const cached = this.groupAdminsCache.get(cacheKey);
+            if (update.deletedMemberId) {
+              const removedUid = safeToSpiderDialogId(update.deletedMemberId);
+              if (removedUid > 0n) {
+                if (cached) cached.admins.delete(removedUid);
+                if (removedUid === this.currentUserId) this.knownAdminDialogs.delete(dialogId);
+                void this.v2.removeUserDevices(this.currentUserId, dialogId, removedUid);
+              }
+            }
+            if (Array.isArray(update.replacedMembers) && cached) {
+              for (const m of update.replacedMembers) {
+                let mid = 0n;
+                try {
+                  mid = BigInt(m.userId);
+                } catch {
+                  continue;
+                }
+                if (mid <= 0n) continue;
+                if (m.isAdmin || m.isOwner) {
+                  if (Date.now() - cached.fetchedAtMs <= GROUP_ADMINS_TTL_MS) {
+                    cached.admins.add(mid);
+                  }
+                } else {
+                  cached.admins.delete(mid);
+                  if (mid === this.currentUserId) this.knownAdminDialogs.delete(dialogId);
+                }
+              }
+            }
           }
         }
         break;
@@ -6110,8 +6192,12 @@ export class SpidergramDesktopRuntime {
         this.dialogToWebChat.set(`${this.currentUserId}:${dialogId}`, chat.id);
         if (dialogId > 0n) {
           this.circle.meetUser(dialogId);
-        } else if (chat.adminRights) {
+        } else if (chat.isCreator || chat.adminRights) {
           this.knownAdminDialogs.add(dialogId);
+        } else {
+          this.knownAdminDialogs.delete(dialogId);
+          const cached = this.groupAdminsCache.get(`${this.currentUserId}:${dialogId}`);
+          if (cached) cached.admins.delete(this.currentUserId);
         }
         if (dialogId < 0n && chat.migratedTo?.chatId) {
           const toDialogId = safeToSpiderDialogId(chat.migratedTo.chatId);
@@ -8347,18 +8433,99 @@ export class SpidergramDesktopRuntime {
     }
   }
 
-  private isKnownGroupAdmin(ownerUid: bigint, dialogId: bigint, userId: bigint): boolean {
-    if (dialogId >= 0n) return false;
-    if (userId === ownerUid) {
-      if (this.knownAdminDialogs.has(dialogId)) return true;
-      const webChatId = this.resolveWebChatId(ownerUid, dialogId);
-      const chat = this.knownPeers.get(webChatId) as ApiChat | undefined;
-      if (chat && chat.adminRights) {
-        this.knownAdminDialogs.add(dialogId);
-        return true;
+  private extractAdminsFromMemberList(
+    members: ReadonlyArray<{ userId: string; isAdmin?: boolean; isOwner?: boolean }>,
+    fromAdminFilter: boolean,
+  ): Set<bigint> {
+    const set = new Set<bigint>();
+    for (const m of members) {
+      if (!m?.userId) continue;
+      const isAdmin = fromAdminFilter
+        ? (m.isAdmin !== false || Boolean(m.isOwner))
+        : Boolean(m.isAdmin || m.isOwner);
+      if (!isAdmin) continue;
+      try {
+        const uid = BigInt(m.userId);
+        if (uid > 0n) set.add(uid);
+      } catch {
+        // Skip invalid id
       }
     }
+    return set;
+  }
+
+  private extractAdminsFromFullInfo(
+    chat: ApiChat | undefined,
+    fullInfo: {
+      adminMembersById?: Record<string, { userId: string; isAdmin?: boolean; isOwner?: boolean }>;
+      members?: Array<{ userId: string; isAdmin?: boolean; isOwner?: boolean }>;
+    } | undefined,
+  ): Set<bigint> | undefined {
+    if (!fullInfo) return undefined;
+    if (fullInfo.adminMembersById) {
+      return this.extractAdminsFromMemberList(Object.values(fullInfo.adminMembersById), true);
+    }
+    if (Array.isArray(fullInfo.members) && (!chat || chat.type === 'chatTypeBasicGroup')) {
+      return this.extractAdminsFromMemberList(fullInfo.members, false);
+    }
+    return undefined;
+  }
+
+  private recordGroupAdmins(ownerUid: bigint, dialogId: bigint, admins: Set<bigint>): void {
+    if (ownerUid === 0n || dialogId >= 0n) return;
+    const key = `${ownerUid}:${dialogId}`;
+    const copy = new Set(admins);
+    this.groupAdminsCache.set(key, { admins: copy, fetchedAtMs: Date.now() });
+    this.groupAdminsRefreshCooldownMs.delete(key);
+    if (copy.has(ownerUid)) {
+      this.knownAdminDialogs.add(dialogId);
+    } else {
+      this.knownAdminDialogs.delete(dialogId);
+    }
+    void this.v2.onGroupAdminsUpdated(ownerUid, dialogId).catch(() => undefined);
+  }
+
+  private areGroupAdminsKnown(ownerUid: bigint, dialogId: bigint): boolean {
+    if (dialogId >= 0n) return true;
+    const entry = this.groupAdminsCache.get(`${ownerUid}:${dialogId}`);
+    return Boolean(entry && Date.now() - entry.fetchedAtMs <= GROUP_ADMINS_TTL_MS);
+  }
+
+  private isKnownGroupAdmin(ownerUid: bigint, dialogId: bigint, userId: bigint): boolean {
+    if (dialogId >= 0n) return false;
+    const entry = this.groupAdminsCache.get(`${ownerUid}:${dialogId}`);
+    if (entry && Date.now() - entry.fetchedAtMs <= GROUP_ADMINS_TTL_MS) {
+      return entry.admins.has(userId);
+    }
+    if (userId === ownerUid) {
+      const webChatId = this.resolveWebChatId(ownerUid, dialogId);
+      const chat = this.knownPeers.get(webChatId) as ApiChat | undefined;
+      return Boolean(chat && (chat.isCreator || chat.adminRights));
+    }
     return false;
+  }
+
+  private async refreshGroupAdmins(ownerUid: bigint, dialogId: bigint): Promise<boolean> {
+    if (dialogId >= 0n || ownerUid === 0n || ownerUid !== this.currentUserId || !this.rawCallApi || !this.telegramConnected) {
+      return false;
+    }
+    if (this.areGroupAdminsKnown(ownerUid, dialogId)) return true;
+    const key = `${ownerUid}:${dialogId}`;
+    const cooldownUntil = this.groupAdminsRefreshCooldownMs.get(key) ?? 0;
+    if (Date.now() < cooldownUntil || this.groupAdminsRefreshInFlight.has(key)) {
+      return false;
+    }
+    this.groupAdminsRefreshInFlight.add(key);
+    try {
+      const admins = await this.fetchGroupAdmins(dialogId);
+      if (admins) {
+        return true;
+      }
+      this.groupAdminsRefreshCooldownMs.set(key, Date.now() + GROUP_ADMINS_RETRY_COOLDOWN_MS);
+      return false;
+    } finally {
+      this.groupAdminsRefreshInFlight.delete(key);
+    }
   }
 
   private async sendControlWire(ownerUid: bigint, dialogId: bigint, wire: string): Promise<void> {
@@ -8407,25 +8574,35 @@ export class SpidergramDesktopRuntime {
   }
 
   private async fetchGroupAdmins(dialogId: bigint): Promise<Set<bigint> | undefined> {
-    if (dialogId >= 0n || !this.rawCallApi) return undefined;
+    if (dialogId >= 0n || !this.rawCallApi || this.currentUserId === 0n) return undefined;
     const webChatId = this.resolveWebChatId(this.currentUserId, dialogId);
     const peer = this.knownPeers.get(webChatId) as ApiChat | undefined;
-    if (!peer || !isWebChannelChatId(webChatId)) return undefined;
+    if (!peer) return undefined;
     try {
-      const res = await this.rawCallApi('fetchMembers', {
-        chat: peer,
-        memberFilter: 'admin',
-      } as MethodArgs<'fetchMembers'>[0]) as { members?: Array<{ userId: string }> } | undefined;
-      if (res?.members) {
-        const set = new Set<bigint>();
-        for (const m of res.members) {
-          try {
-            set.add(BigInt(m.userId));
-          } catch {
-            // Skip invalid id
-          }
+      if (isWebChannelChatId(webChatId)) {
+        const res = await this.rawCallApi('fetchMembers', {
+          chat: peer,
+          memberFilter: 'admin',
+        } as MethodArgs<'fetchMembers'>[0]) as {
+          members?: Array<{ userId: string; isAdmin?: boolean; isOwner?: boolean }>;
+        } | undefined;
+        if (res?.members) {
+          const set = this.extractAdminsFromMemberList(res.members, true);
+          this.recordGroupAdmins(this.currentUserId, dialogId, set);
+          return set;
         }
-        return set;
+      } else {
+        const res = await this.rawCallApi('fetchFullChat', peer) as {
+          fullInfo?: {
+            adminMembersById?: Record<string, { userId: string; isAdmin?: boolean; isOwner?: boolean }>;
+            members?: Array<{ userId: string; isAdmin?: boolean; isOwner?: boolean }>;
+          };
+        } | undefined;
+        const set = this.extractAdminsFromFullInfo(peer, res?.fullInfo);
+        if (set) {
+          this.recordGroupAdmins(this.currentUserId, dialogId, set);
+          return set;
+        }
       }
     } catch {
       // Ignore if admin list cannot be fetched

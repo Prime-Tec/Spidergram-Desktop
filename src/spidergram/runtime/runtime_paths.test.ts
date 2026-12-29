@@ -16,7 +16,13 @@ import { unpackBody, unpackMediaDescriptor } from '../core/formats';
 import { wireIdHex } from '../core/relayCodec';
 import { MemoryWalArchiveBackend } from '../engine/archive';
 import { defaultSecurityGlobal } from '../engine/securityPrefs';
-import { createMemoryAccountLockProvider } from '../v2';
+import { spiderDialogIdToWebChatId } from '../engine/peerId';
+import {
+  createMemoryAccountLockProvider,
+  InMemoryV2Storage,
+  SpiderV2Engine,
+  VERDICT_APPROVE,
+} from '../v2';
 import { Mailbox, now } from './laterTestWorld';
 import { SpiderBlockedSendError, SpidergramDesktopRuntime } from './spidergramRuntime';
 
@@ -558,6 +564,179 @@ describe('Encrypted runtime path checks', () => {
       expect(mailbox.asked.some((r) => r.op === 'send' || r.op === 'put')).toBe(false);
     } finally {
       URL.revokeObjectURL(blobUrl);
+    }
+  });
+
+  it('resolves group admin roles strictly from fresh Telegram group data and rechecks held control packets', async () => {
+    const GROUP_ID = -550_113n;
+    const ALICE = 931_001n; // Group admin
+    const CAROL = 931_003n; // Ordinary member (non-admin)
+    const DAVE = 931_004n; // New joining member vouched by admin
+    const groupChat: ApiChat = {
+      id: spiderDialogIdToWebChatId(GROUP_ID, true),
+      title: 'Admin Role Group',
+      type: 'chatTypeSuperGroup',
+    } as ApiChat;
+
+    // 1. Fresh Desktop runtime (OWNER) joins group without any trusted devices or cached admins
+    let adminApiResponse: { members: Array<{ userId: string; isAdmin?: true }> } | undefined;
+    let fetchMembersCalls = 0;
+    rt.registerRawApiCaller((async (fn: string, params: Record<string, unknown>) => {
+      if (fn === 'fetchMembers' && params?.memberFilter === 'admin') {
+        fetchMembersCalls++;
+        return adminApiResponse;
+      }
+      return undefined;
+    }) as never);
+    rt.onWorkerUpdate({ '@type': 'updateChat', id: groupChat.id, chat: groupChat });
+    await rt.auto.enableChat(OWNER, GROUP_ID, false);
+    await rt.v2.initFreshV2Chat(OWNER, GROUP_ID, false);
+    const ownerDev = rt.v2.deviceStateSync(OWNER)!;
+    const ownerPreKey = ownerDev.preKeys.get(ownerDev.currentPreKeyId)!;
+
+    // Build peer engines for Alice (admin), Carol (non-admin), and Dave (target of vouch)
+    const aliceEngine = new SpiderV2Engine(ALICE, new InMemoryV2Storage(), () => BigInt(now()));
+    aliceEngine.initFreshV2Chat(GROUP_ID, false);
+    const carolEngine = new SpiderV2Engine(CAROL, new InMemoryV2Storage(), () => BigInt(now()));
+    carolEngine.initFreshV2Chat(GROUP_ID, false);
+    const daveEngine = new SpiderV2Engine(DAVE, new InMemoryV2Storage(), () => BigInt(now()));
+    daveEngine.initFreshV2Chat(GROUP_ID, false);
+
+    // Give both Alice and Carol OWNER's announce so they can seal KEYS_V2 to OWNER
+    const myAnnounceFromRaw: string[] = [];
+    rt.registerRawApiCaller((async (fn: string, params: Record<string, unknown>) => {
+      if (fn === 'sendMessage' && typeof params?.text === 'string') {
+        myAnnounceFromRaw.push(params.text);
+      }
+      if (fn === 'fetchMembers' && params?.memberFilter === 'admin') {
+        fetchMembersCalls++;
+        return adminApiResponse;
+      }
+      return undefined;
+    }) as never);
+    await rt.v2.sendAnnounceV2(OWNER, GROUP_ID, false);
+    expect(myAnnounceFromRaw.length).toBeGreaterThan(0);
+    const ownerAnnWire = myAnnounceFromRaw[myAnnounceFromRaw.length - 1];
+
+    aliceEngine.onAnnounceV2(GROUP_ID, ownerAnnWire, true);
+    aliceEngine.approveDevice(GROUP_ID, OWNER, ownerDev.deviceId, ownerDev.ed25519Pub);
+    const aliceRot = aliceEngine.rotateEpoch(GROUP_ID, true);
+    expect(aliceRot.ok).toBe(true);
+
+    carolEngine.onAnnounceV2(GROUP_ID, ownerAnnWire, true);
+    carolEngine.approveDevice(GROUP_ID, OWNER, ownerDev.deviceId, ownerDev.ed25519Pub);
+    const carolRot = carolEngine.rotateEpoch(GROUP_ID, true);
+    expect(carolRot.ok).toBe(true);
+
+    // 2. While Telegram has NOT returned admins yet (adminApiResponse === undefined),
+    // BOTH Carol's and Alice's KEYS_V2 must be treated as non-admin and held (not trusted yet)
+    adminApiResponse = undefined;
+    for (const pkt of carolRot.packets) {
+      await rt.v2.onControlV2(OWNER, GROUP_ID, CAROL, pkt, now(), false);
+    }
+    for (const pkt of aliceRot.packets) {
+      await rt.v2.onControlV2(OWNER, GROUP_ID, ALICE, pkt, now(), false);
+    }
+    expect(rt.v2.hasSendableV2EpochSync(OWNER, GROUP_ID)).toBe(false);
+    expect(fetchMembersCalls).toBeGreaterThan(0);
+    expect(ownerPreKey).toBeDefined();
+
+    // 3. Telegram delivers authoritative group admin list via updateChatFullInfo: only ALICE is admin
+    rt.onWorkerUpdate({
+      '@type': 'updateChatFullInfo',
+      id: groupChat.id,
+      fullInfo: {
+        adminMembersById: {
+          [ALICE.toString()]: { userId: ALICE.toString(), isAdmin: true },
+        },
+      },
+    } as never);
+    await vi.waitFor(() => {
+      expect(rt.v2.hasSendableV2EpochSync(OWNER, GROUP_ID)).toBe(true);
+    });
+    // Carol (non-admin) must NOT be trusted, while Alice (Telegram-confirmed admin) IS trusted
+    const aliceDev = aliceEngine.deviceState();
+    const carolDev = carolEngine.deviceState();
+    const knownAfter = rt.v2.listDevicesSync(OWNER, GROUP_ID);
+    expect(knownAfter.find((d) => d.userId === ALICE && d.deviceId === aliceDev.deviceId)?.trusted).toBe(true);
+    expect(knownAfter.find((d) => d.userId === CAROL && d.deviceId === carolDev.deviceId)?.trusted).not.toBe(true);
+
+    // 4. VOUCH_V2 from Carol (non-admin) is rejected, while VOUCH_V2 from another Telegram-confirmed admin is accepted
+    const daveAnn = daveEngine.buildAnnounce(GROUP_ID, true);
+    await rt.v2.onControlV2(OWNER, GROUP_ID, DAVE, daveAnn, now(), false);
+    const daveDev = daveEngine.deviceState();
+    const carolVouchDave = carolEngine.buildVouch(GROUP_ID, VERDICT_APPROVE, DAVE, daveDev.deviceId, daveDev.ed25519Pub);
+    await rt.v2.onControlV2(OWNER, GROUP_ID, CAROL, carolVouchDave, now(), false);
+    expect(rt.v2.listDevicesSync(OWNER, GROUP_ID).find((d) => d.userId === DAVE)?.trusted).toBe(false);
+
+    const SECOND_ADMIN = 931_005n;
+    const secondAdminEngine = new SpiderV2Engine(SECOND_ADMIN, new InMemoryV2Storage(), () => BigInt(now()));
+    secondAdminEngine.initFreshV2Chat(GROUP_ID, false);
+    rt.onWorkerUpdate({
+      '@type': 'updateChatFullInfo',
+      id: groupChat.id,
+      fullInfo: {
+        adminMembersById: {
+          [ALICE.toString()]: { userId: ALICE.toString(), isAdmin: true },
+          [SECOND_ADMIN.toString()]: { userId: SECOND_ADMIN.toString(), isAdmin: true },
+        },
+      },
+    } as never);
+    const adminVouchDave = secondAdminEngine.buildVouch(GROUP_ID, VERDICT_APPROVE, DAVE, daveDev.deviceId, daveDev.ed25519Pub);
+    await rt.v2.onControlV2(OWNER, GROUP_ID, SECOND_ADMIN, adminVouchDave, now(), false);
+    expect(rt.v2.listDevicesSync(OWNER, GROUP_ID).find((d) => d.userId === DAVE)?.trusted).toBe(true);
+
+    // 5. Stale admin cache (>5 min): demoted admin must NOT be trusted from stale cache; fresh Telegram response decides
+    const GROUP_STALE = -550_114n;
+    const staleChat: ApiChat = {
+      id: spiderDialogIdToWebChatId(GROUP_STALE, false),
+      title: 'Basic Group Stale Check',
+      type: 'chatTypeBasicGroup',
+    } as ApiChat;
+    let basicGroupAdmins: Array<{ userId: string; isAdmin?: true }> = [{ userId: ALICE.toString(), isAdmin: true }];
+    rt.registerRawApiCaller((async (fn: string, params: Record<string, unknown>) => {
+      if (fn === 'fetchFullChat') {
+        return { fullInfo: { members: basicGroupAdmins } };
+      }
+      if (fn === 'sendMessage' && typeof params?.text === 'string') {
+        myAnnounceFromRaw.push(params.text);
+      }
+      return undefined;
+    }) as never);
+    rt.onWorkerUpdate({ '@type': 'updateChat', id: staleChat.id, chat: staleChat });
+    await rt.auto.enableChat(OWNER, GROUP_STALE, false);
+    await rt.v2.initFreshV2Chat(OWNER, GROUP_STALE, false);
+    // Prime fresh admin cache with ALICE as admin at t0
+    const baseMs = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseMs);
+    try {
+      rt.onWorkerUpdate({
+        '@type': 'updateChatFullInfo',
+        id: staleChat.id,
+        fullInfo: { members: [{ userId: ALICE.toString(), isAdmin: true }] },
+      } as never);
+
+      // Advance time by 10 minutes -> cached admin list is now STALE, and ALICE was demoted in Telegram
+      nowSpy.mockReturnValue(baseMs + 10 * 60 * 1000);
+      basicGroupAdmins = [{ userId: SECOND_ADMIN.toString(), isAdmin: true }];
+
+      await rt.v2.sendAnnounceV2(OWNER, GROUP_STALE, false);
+      const staleAnn = myAnnounceFromRaw[myAnnounceFromRaw.length - 1];
+      aliceEngine.initFreshV2Chat(GROUP_STALE, false);
+      aliceEngine.onAnnounceV2(GROUP_STALE, staleAnn, true);
+      aliceEngine.approveDevice(GROUP_STALE, OWNER, ownerDev.deviceId, ownerDev.ed25519Pub);
+      const demotedRot = aliceEngine.rotateEpoch(GROUP_STALE, true);
+      expect(demotedRot.ok).toBe(true);
+
+      for (const pkt of demotedRot.packets) {
+        await rt.v2.onControlV2(OWNER, GROUP_STALE, ALICE, pkt, now(), false);
+      }
+      // Give recheck microtasks time to complete
+      await new Promise((r) => setTimeout(r, 50));
+      // Demoted ALICE must NOT be accepted via stale cache!
+      expect(rt.v2.hasSendableV2EpochSync(OWNER, GROUP_STALE)).toBe(false);
+    } finally {
+      nowSpy.mockRestore();
     }
   });
 });

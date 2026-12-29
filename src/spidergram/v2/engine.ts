@@ -1055,9 +1055,12 @@ export class SpiderV2Engine {
       return { accepted: false, reason: 'malformed_or_wrong_chat', needRotation: false, preKeyExpired: false };
     }
     const st = this.chat(chatId);
+    const sender = st.knownDevices.get(`${v.userId}:${v.deviceId}`);
+    if (sender && (sender.rejected || !bytesEqual(sender.ed25519Pub, v.ed25519Pub))) {
+      return { accepted: false, reason: 'untrusted_voucher', needRotation: false, preKeyExpired: false };
+    }
     if (!senderIsAdminOrSelf) {
-      const sender = st.knownDevices.get(`${v.userId}:${v.deviceId}`);
-      if (!sender || !sender.trusted || sender.rejected || !bytesEqual(sender.ed25519Pub, v.ed25519Pub)) {
+      if (!sender || !sender.trusted) {
         return { accepted: false, reason: 'untrusted_voucher', needRotation: false, preKeyExpired: false };
       }
     }

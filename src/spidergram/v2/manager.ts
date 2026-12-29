@@ -170,6 +170,10 @@ export interface V2ManagerTransport {
   ): Promise<V2HistoryPageResult>;
   /** Checks whether senderUid is a group admin in dialogId. */
   isGroupAdmin?(ownerUid: bigint, dialogId: bigint, userId: bigint): boolean;
+  /** True when fresh Telegram group admin data is cached for dialogId (false if unknown or stale). */
+  areGroupAdminsKnown?(ownerUid: bigint, dialogId: bigint): boolean;
+  /** Fetches fresh group admin data from Telegram and triggers recheck of held control packets. */
+  refreshGroupAdmins?(ownerUid: bigint, dialogId: bigint): Promise<boolean>;
   /** Checks if MTProto connection is currently ready/connected. */
   isTelegramConnected?(): boolean;
   /** Called whenever a chat gains/confirms a sendable v2 epoch (auto-retry keys_pending & UI refresh). */
@@ -276,6 +280,14 @@ class AccountRuntime {
   readonly sentWireLru = new Map<string, string>();
   readonly inFlightKeyPackets = new Map<string, number>();
   readonly pendingKeysAwaitingMembers = new Map<string, string[]>();
+  /** Group KEYS_V2 / VOUCH_V2 packets held while Telegram group admin data is unknown or stale. */
+  readonly pendingAdminCheckControls = new Map<string, Array<{
+    senderId: bigint;
+    wire: string;
+    messageDate: number;
+    fromRelay: boolean;
+    sourceRelayKey?: Uint8Array;
+  }>>();
   readonly scheduledEpochRefresh = new Map<string, ReturnType<typeof setTimeout>>();
   readonly lastAutoEpochRefreshFailMs = new Map<string, number>();
   /** Tracks per-dialog syncGeneration for which Phase 1 top sweep has already completed. */
@@ -918,6 +930,25 @@ export class SpiderV2Manager {
     return all[0];
   }
 
+  listDevicesSync(ownerUid: bigint, dialogId: bigint): Array<{
+    userId: bigint;
+    deviceId: bigint;
+    trusted: boolean;
+    rejected: boolean;
+    verified: boolean;
+  }> {
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized) return [];
+    const cs = rt.engine.chat(wireChatId(ownerUid, dialogId));
+    return Array.from(cs.knownDevices.values()).map((p) => ({
+      userId: p.userId,
+      deviceId: p.deviceId,
+      trusted: p.trusted,
+      rejected: p.rejected,
+      verified: p.verified,
+    }));
+  }
+
   getPinnedEd25519Sync(ownerUid: bigint, dialogId: bigint, userId: bigint, deviceId: bigint): Uint8Array | undefined {
     const rt = this.runtimes.get(ownerUid);
     if (!rt || rt.forgotten || !rt.initialized) return undefined;
@@ -1243,6 +1274,15 @@ export class SpiderV2Manager {
       this.transport.wakeRelay();
     }
     await this.retryPendingOutboxAndMissingEpochs(rt);
+    if (rt.pendingAdminCheckControls.size > 0 && this.transport.refreshGroupAdmins) {
+      for (const dk of Array.from(rt.pendingAdminCheckControls.keys())) {
+        try {
+          void this.transport.refreshGroupAdmins(ownerUid, BigInt(dk)).catch(() => false);
+        } catch {
+          // Ignore malformed key
+        }
+      }
+    }
     await this.onTelegramSynced(ownerUid);
   }
 
@@ -1860,6 +1900,7 @@ export class SpiderV2Manager {
 
     const wCid = wireChatId(ownerUid, dialogId);
     const dm = dialogId > 0n;
+    const adminsKnown = dm || (this.transport.areGroupAdminsKnown ? this.transport.areGroupAdminsKnown(ownerUid, dialogId) : true);
     const allowTofu = dm || (senderId > 0n && Boolean(this.transport.isGroupAdmin?.(ownerUid, dialogId, senderId)));
 
     let triggerRotate = false;
@@ -1867,11 +1908,22 @@ export class SpiderV2Manager {
     let epochInstalled = false;
     let pruneV1 = false;
     let preKeyExpired = false;
+    let needAdminRefresh = false;
     let sendableEpochSeq = 0;
     let installedEpochId: Uint8Array | undefined;
     let shown: string | undefined;
     const immediateOutbox: PendingOutboxDispatch[] = [];
     let bufferedKeysToReplay: string[] | undefined;
+
+    const holdForAdminCheck = () => {
+      const dk = dialogId.toString();
+      const buf = rt.pendingAdminCheckControls.get(dk) ?? [];
+      if (buf.length < 32 && !buf.some((item) => item.wire === wire)) {
+        buf.push({ senderId, wire, messageDate, fromRelay, sourceRelayKey: sourceRelayKey?.slice() });
+        rt.pendingAdminCheckControls.set(dk, buf);
+      }
+      needAdminRefresh = true;
+    };
 
     await rt.enqueue(async () => {
       if (!rt.isActiveLeader()) return;
@@ -1926,6 +1978,11 @@ export class SpiderV2Manager {
         const res = rt.engine.onVouchV2(wCid, wire, isAdminOrSelf);
         await this.flushOrReload(rt);
         if (!res.accepted) {
+          if (!dm && !isAdminOrSelf && !adminsKnown && res.reason === 'untrusted_voucher') {
+            holdForAdminCheck();
+            shown = '🔑 Spidergram: проверяем права администратора группы';
+            return;
+          }
           shown = '⚠️ Spidergram: служебное сообщение не прошло проверку подписи и проигнорировано';
           return;
         }
@@ -1981,6 +2038,9 @@ export class SpiderV2Manager {
             if (buf.length < 16 && !buf.includes(wire)) buf.push(wire);
             rt.pendingKeysAwaitingMembers.set(dk, buf);
             shown = '🔑 Spidergram: ключ чата обновлён';
+          } else if (!dm && !allowTofu && !adminsKnown && (res.reason === 'unknown_sender' || res.reason === 'sender_untrusted')) {
+            holdForAdminCheck();
+            shown = '🔑 Spidergram: проверяем права администратора группы';
           } else if (res.reason === 'not_for_me' || res.reason === 'epoch_replay' || res.reason === 'epoch_expired' || preKeyExpired) {
             shown = '🔑 Spidergram: ключ чата обновлён';
           } else {
@@ -2019,7 +2079,27 @@ export class SpiderV2Manager {
     } else if ((justUpgraded || immediateOutbox.length > 0) && sendableEpochSeq <= 0) {
       this.transport.onV2StateChanged?.(ownerUid, dialogId);
     }
+    if (needAdminRefresh && this.transport.refreshGroupAdmins) {
+      void this.transport.refreshGroupAdmins(ownerUid, dialogId).catch(() => false);
+    }
     return shown;
+  }
+
+  /** Re-evaluates held group KEYS_V2 / VOUCH_V2 packets once fresh Telegram admin data arrives. */
+  async onGroupAdminsUpdated(ownerUid: bigint, dialogId: bigint): Promise<void> {
+    if (ownerUid === 0n || dialogId >= 0n) return;
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.isActiveLeader()) return;
+    if (this.transport.areGroupAdminsKnown && !this.transport.areGroupAdminsKnown(ownerUid, dialogId)) return;
+    const dk = dialogId.toString();
+    const held = rt.pendingAdminCheckControls.get(dk);
+    if (!held || held.length === 0) return;
+    rt.pendingAdminCheckControls.delete(dk);
+    for (const item of held) {
+      await this.onControlV2(
+        ownerUid, dialogId, item.senderId, item.wire, item.messageDate, item.fromRelay, item.sourceRelayKey,
+      );
+    }
   }
 
   async rotateEpoch(
@@ -3002,6 +3082,7 @@ export class SpiderV2Manager {
     rt.sentWireLru.clear();
     rt.inFlightKeyPackets.clear();
     rt.pendingKeysAwaitingMembers.clear();
+    rt.pendingAdminCheckControls.clear();
     rt.lastAutoEpochRefreshFailMs.clear();
     rt.catchupTopSweptGen.clear();
 
