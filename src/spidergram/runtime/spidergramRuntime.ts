@@ -129,6 +129,7 @@ import {
   packMediaDescriptor,
   type SpiderExtras,
   type SpiderLaterTag,
+  type SpiderMediaDescriptor,
   type SpiderPart,
   unpackBody,
   unpackMediaDescriptor,
@@ -535,6 +536,8 @@ export class SpidergramDesktopRuntime {
   private readonly msgMeta = new Map<string, SpiderMessageMeta>();
   /** Map mediaUrl (e.g. "photo...", "document...", "sticker...") -> encryption metadata */
   private readonly mediaMeta = new Map<string, SpiderEncryptedMediaMeta>();
+  /** Map messageKey -> last decrypted/sealed MediaDescriptor so caption edits preserve fileKey */
+  private readonly mediaDescriptorByMsgKey = new Map<string, SpiderMediaDescriptor>();
   /** Map webChatId -> cached ApiPeer (accessHash etc.) for sending control messages & relay lookups */
   private readonly knownPeers = new Map<string, ApiPeer>();
   /** Map webChatId -> isChannel */
@@ -1520,6 +1523,7 @@ export class SpidergramDesktopRuntime {
     this.msgMeta.clear();
     this.hiddenMessages.clear();
     this.mediaMeta.clear();
+    this.mediaDescriptorByMsgKey.clear();
     this.msgToWireId.clear();
     this.telegramWireToMsgId.clear();
     this.relayWireToUiId.clear();
@@ -3568,6 +3572,15 @@ export class SpidergramDesktopRuntime {
     return { handled: false, args };
   }
 
+  private rememberMediaDescriptor(key: string, desc: SpiderMediaDescriptor): void {
+    this.mediaDescriptorByMsgKey.delete(key);
+    this.mediaDescriptorByMsgKey.set(key, desc);
+    if (this.mediaDescriptorByMsgKey.size > 512) {
+      const oldest = this.mediaDescriptorByMsgKey.keys().next().value;
+      if (oldest !== undefined) this.mediaDescriptorByMsgKey.delete(oldest);
+    }
+  }
+
   private quotesEncryptedMessage(
     chatId: string,
     replyInfo?: { type?: string; replyToMsgId?: number; replyToPeerId?: string },
@@ -5343,7 +5356,7 @@ export class SpidergramDesktopRuntime {
         }
       }
       const viewOnce = Boolean(att.ttlSeconds && att.ttlSeconds > 0);
-      const descBytes = packMediaDescriptor({
+      const editDesc: SpiderMediaDescriptor = {
         kind: isPhoto ? MEDIA_KIND_PHOTO : MEDIA_KIND_DOCUMENT,
         flags: att.shouldSendAsSpoiler ? 1 : 0,
         fileKey,
@@ -5371,13 +5384,15 @@ export class SpidergramDesktopRuntime {
         caption: params.text || '',
         entities: apiEntitiesToTl(params.entities),
         extras: preservedExtras,
-      });
+      };
+      const descBytes = packMediaDescriptor(editDesc);
       const sealedAtt = await this.sealOutgoingPayload(
         this.currentUserId, sendMode, CONTEXT_MESSAGE, descBytes, true,
         { viewOnce, isScheduled, arcCtx: arcCtxBase },
       );
       const wire = sealedAtt.wire;
       const newWireHex = wireIdHex(wire);
+      this.rememberMediaDescriptor(messageKey({ chatId: chat.id, id: params.message.id, isScheduled }), editDesc);
       if (!isScheduled && !viewOnce && !sealedAtt.archiveAlreadyWritten) {
         let eFlags = ARCHIVE_FLAG_OUT | ARCHIVE_FLAG_CHANNEL_KNOWN | ARCHIVE_FLAG_IS_MEDIA;
         if (isWebChannelChatId(chat.id)) eFlags |= ARCHIVE_FLAG_IS_CHANNEL;
@@ -5437,43 +5452,84 @@ export class SpidergramDesktopRuntime {
       };
     }
 
-    const prevMeta = this.msgMeta.get(messageKey({ chatId: chat.id, id: params.message.id, isScheduled }));
+    const msgKey = messageKey({ chatId: chat.id, id: params.message.id, isScheduled });
+    const prevMeta = this.msgMeta.get(msgKey);
     if (prevMeta?.boardId || prevHasBoard) {
       throw new Error('Spidergram: опрос или список задач нельзя изменить обычной текстовой правкой');
     }
 
+    const existingMediaDesc = (prevRecord && (prevRecord.flags & ARCHIVE_FLAG_IS_MEDIA) !== 0
+      ? unpackMediaDescriptor(prevRecord.body)
+      : undefined) ?? this.mediaDescriptorByMsgKey.get(msgKey);
+    const hasMessageMedia = Boolean(
+      params.message.content?.photo || params.message.content?.video || params.message.content?.document
+      || params.message.content?.audio || params.message.content?.voice
+      || params.message.content?.sticker || params.message.content?.contact,
+    );
+
     let plainText = params.text || '';
     let tlEntities = apiEntitiesToTl(params.entities);
-    if (params.richMessage) {
-      const richRaw = encodeRichMessageSafe(params.richMessage);
-      if (!richRaw) {
-        throw new Error('Spidergram: форматированное сообщение содержит внешние медиа или запрещённые кнопки');
+    let body: Uint8Array;
+    let isMediaEdit = false;
+    let updatedMediaDesc: SpiderMediaDescriptor | undefined;
+    const viewOnceEdit = Boolean(params.message.content?.ttlSeconds || prevMeta?.viewOnce);
+
+    if (existingMediaDesc) {
+      if (params.richMessage) {
+        throw new Error('Spidergram: форматированный текст нельзя использовать в подписи к медиа');
       }
-      preservedExtras.richRaw = richRaw;
-      if (!plainText) {
-        plainText = richMessageToPlainFallback(params.richMessage.blocks);
-        tlEntities = [];
+      updatedMediaDesc = {
+        ...existingMediaDesc,
+        caption: plainText,
+        entities: tlEntities,
+        extras: {
+          ...existingMediaDesc.extras,
+          ...preservedExtras,
+          later: undefined,
+          richRaw: undefined,
+        },
+      };
+      body = packMediaDescriptor(updatedMediaDesc);
+      isMediaEdit = true;
+    } else if (hasMessageMedia) {
+      throw new Error('Spidergram: не удалось найти ключ файла для правки подписи');
+    } else {
+      if (params.richMessage) {
+        const richRaw = encodeRichMessageSafe(params.richMessage);
+        if (!richRaw) {
+          throw new Error('Spidergram: форматированное сообщение содержит внешние медиа или запрещённые кнопки');
+        }
+        preservedExtras.richRaw = richRaw;
+        if (!plainText) {
+          plainText = richMessageToPlainFallback(params.richMessage.blocks);
+          tlEntities = [];
+        }
       }
+      body = packBody(plainText, tlEntities, undefined, preservedExtras);
     }
 
-    const body = packBody(plainText, tlEntities, undefined, preservedExtras);
     const sealed = await this.sealOutgoingPayload(
       this.currentUserId,
       sendMode,
       CONTEXT_MESSAGE,
       body,
-      false,
+      isMediaEdit,
       {
+        viewOnce: viewOnceEdit,
         isScheduled,
         arcCtx: arcCtxBase,
       },
     );
     const wire = sealed.wire;
     const newWireHex = wireIdHex(wire);
+    if (updatedMediaDesc) {
+      this.rememberMediaDescriptor(msgKey, updatedMediaDesc);
+    }
 
-    // Archive edited v1 text immediately (v2 already committed archive + chain atomically!)
-    if (!isScheduled && !sealed.archiveAlreadyWritten) {
+    // Archive edited v1 message immediately (v2 already committed archive + chain atomically!)
+    if (!isScheduled && !viewOnceEdit && !sealed.archiveAlreadyWritten) {
       let eFlags = ARCHIVE_FLAG_OUT | ARCHIVE_FLAG_CHANNEL_KNOWN;
+      if (isMediaEdit) eFlags |= ARCHIVE_FLAG_IS_MEDIA;
       if (isRelayMsg) eFlags |= ARCHIVE_FLAG_RELAY_ONLY;
       if (isWebChannelChatId(chat.id)) eFlags |= ARCHIVE_FLAG_IS_CHANNEL;
       if (prevRecord && (prevRecord.flags & ARCHIVE_FLAG_FORWARDED) !== 0) eFlags |= ARCHIVE_FLAG_FORWARDED;
@@ -5533,7 +5589,9 @@ export class SpidergramDesktopRuntime {
           chatId: chat.id,
           id: params.message.id,
           message: {
-            content: { text: { text: plainText, entities: params.entities } },
+            content: isMediaEdit
+              ? { ...params.message.content, text: { text: plainText, entities: params.entities } }
+              : { text: { text: plainText, entities: params.entities } },
             isEdited: true,
             editDate: nowEdit,
           },
@@ -6748,6 +6806,7 @@ export class SpidergramDesktopRuntime {
     if (res.isMedia) {
       const desc = unpackMediaDescriptor(res.body);
       if (!desc) return false;
+      this.rememberMediaDescriptor(messageKey(msg), desc);
       const origDocId = msg.content.document?.id;
       let partLocalId: string | undefined;
       if (desc.part) {
@@ -7048,6 +7107,7 @@ export class SpidergramDesktopRuntime {
     if (opened.media) {
       const desc = unpackMediaDescriptor(opened.body);
       if (!desc) return false;
+      this.rememberMediaDescriptor(messageKey(msg), desc);
       const origDocId = msg.content.document?.id;
       let partLocalId: string | undefined;
       if (desc.part) {

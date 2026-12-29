@@ -348,4 +348,109 @@ describe('Encrypted runtime path checks', () => {
     expect(pollRes.handled).toBe(true);
     expect(SpiderBlockedSendError).toBeDefined();
   });
+
+  it('preserves file key and media descriptor when editing an encrypted media caption', async () => {
+    const blobUrl = URL.createObjectURL(new Blob([new Uint8Array([10, 20, 30, 40])], { type: 'image/jpeg' }));
+    try {
+      const sendPre = await rt.beforeCallApi('sendMessage', [{
+        chat: peerChat,
+        text: 'Старая подпись',
+        attachment: {
+          blobUrl,
+          filename: 'pic.jpg',
+          mimeType: 'image/jpeg',
+          size: 4,
+        } as ApiAttachment,
+      }] as never);
+      expect(sendPre.handled).toBe(false);
+      const wire = ((sendPre as { handled: false; args: [{ text: string }] }).args[0]).text;
+      const key = rt.keyStore.currentForSending(OWNER, PEER)!;
+      const origDesc = unpackMediaDescriptor(
+        openEnvelopeAny(parseEnvelope(wire)!, key.aeadKey, CONTEXT_MESSAGE, wireChatId(OWNER, PEER), OWNER).body,
+      )!;
+      expect(origDesc.fileKey?.length).toBe(32);
+
+      const msg: ApiMessage = {
+        id: 402,
+        chatId: peerChat.id,
+        senderId: OWNER.toString(),
+        isOutgoing: true,
+        date: now(),
+        content: { text: { text: wire } },
+      };
+      rt.decryptApiMessageInPlace(msg);
+      await rt.archive.updateMsgId(OWNER, wireIdHex(wire), PEER, 402);
+
+      // 1. Caption edit in the same session keeps fileKey and media flag
+      const editPre = await rt.beforeCallApi('editMessage', [{
+        chat: peerChat,
+        message: msg,
+        text: 'Новая подпись',
+      }] as never);
+      expect(editPre.handled).toBe(false);
+      const editedWire = ((editPre as { handled: false; args: [{ text: string }] }).args[0]).text;
+      const opened = openEnvelopeAny(parseEnvelope(editedWire)!, key.aeadKey, CONTEXT_MESSAGE, wireChatId(OWNER, PEER), OWNER);
+      expect(opened.media).toBe(true);
+      const desc = unpackMediaDescriptor(opened.body);
+      expect(desc?.caption).toBe('Новая подпись');
+      expect(desc?.fileKey).toEqual(origDesc.fileKey);
+      expect(desc?.kind).toBe(origDesc.kind);
+      expect(desc?.plainSize).toBe(origDesc.plainSize);
+      expect(desc?.cipherSize).toBe(origDesc.cipherSize);
+
+      // 2. Formatted richMessage is refused as a media caption
+      await expect(rt.beforeCallApi('editMessage', [{
+        chat: peerChat,
+        message: msg,
+        text: 'Подпись с блоком',
+        richMessage: { blocks: [{ type: 'paragraph', text: { type: 'plain', text: 'Блок' } }] },
+      }] as never)).rejects.toThrow(/Spidergram/);
+
+      // 3. Caption edit after restart (empty RAM, restored from archive on disk) still keeps fileKey
+      rt.relay.stop();
+      await rt.v2.shutdownAll();
+      rt = await bootRuntime('connectionStateReady');
+      const editAfterRestart = await rt.beforeCallApi('editMessage', [{
+        chat: peerChat,
+        message: {
+          id: 402,
+          chatId: peerChat.id,
+          senderId: OWNER.toString(),
+          isOutgoing: true,
+          date: now(),
+          content: { photo: { id: '402' }, text: { text: 'Новая подпись' } },
+        } as unknown as ApiMessage,
+        text: 'Подпись после перезапуска',
+      }] as never);
+      expect(editAfterRestart.handled).toBe(false);
+      const restartedWire = ((editAfterRestart as { handled: false; args: [{ text: string }] }).args[0]).text;
+      const openedRestart = openEnvelopeAny(
+        parseEnvelope(restartedWire)!,
+        key.aeadKey,
+        CONTEXT_MESSAGE,
+        wireChatId(OWNER, PEER),
+        OWNER,
+      );
+      expect(openedRestart.media).toBe(true);
+      const descRestart = unpackMediaDescriptor(openedRestart.body);
+      expect(descRestart?.caption).toBe('Подпись после перезапуска');
+      expect(descRestart?.fileKey).toEqual(origDesc.fileKey);
+
+      // 4. Media message without descriptor in RAM or archive refuses caption edit instead of dropping file key
+      await expect(rt.beforeCallApi('editMessage', [{
+        chat: peerChat,
+        message: {
+          id: 499,
+          chatId: peerChat.id,
+          senderId: OWNER.toString(),
+          isOutgoing: true,
+          date: now(),
+          content: { photo: { id: '499' }, text: { text: 'Без дескриптора' } },
+        } as unknown as ApiMessage,
+        text: 'Опасная правка',
+      }] as never)).rejects.toThrow(/Spidergram/);
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  });
 });
