@@ -2751,6 +2751,10 @@ export class SpiderV2Manager {
       createdAt: this.serverNowSeconds(),
       wire,
     });
+    if (rt.engine.chat(wireChatId(ownerUid, dialogId)).epochs.has(epHex)) {
+      await this.onEpochInstalled(rt, dialogId, parsed.epochId);
+      return;
+    }
 
     const searchKey = `${dialogId}:${epHex}`;
     const nowMs = monotonicMs();
@@ -2847,7 +2851,9 @@ export class SpiderV2Manager {
     const decrypted: V2DecryptedPendingItem[] = [];
     for (let i = 0; i < pending.length && i < results.length; i++) {
       const result = results[i];
-      if (result?.status === 'OK' || result?.status === 'FROM_ARCHIVE') {
+      if (result?.status === 'UNKNOWN_EPOCH') {
+        await rt.store.putPendingWire(pending[i]).catch(() => undefined);
+      } else if (result?.status === 'OK' || result?.status === 'FROM_ARCHIVE') {
         decrypted.push({
           dialogId,
           msgId: pending[i].msgId,

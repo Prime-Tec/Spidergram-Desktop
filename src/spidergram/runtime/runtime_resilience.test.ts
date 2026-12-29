@@ -395,3 +395,148 @@ describe('Mailbox batch handling and mid-batch errors', () => {
     ]);
   });
 });
+
+describe('Concurrent message and key arrival', () => {
+  const ALICE = 952_001n;
+  const BOB = 952_002n;
+  const aliceChat = makeDmChat(ALICE);
+  const bobChat = makeDmChat(BOB);
+
+  let mailbox: Mailbox;
+  let aliceArchive: FaultyArchiveBackend;
+  let bobArchive: FaultyArchiveBackend;
+  let alice: SpidergramDesktopRuntime;
+  let bob: SpidergramDesktopRuntime;
+  let aliceSent: string[];
+  let bobUpdates: Array<Record<string, unknown>>;
+
+  beforeEach(async () => {
+    vi.stubGlobal('self', globalThis);
+    mailbox = new Mailbox();
+    aliceArchive = new FaultyArchiveBackend();
+    bobArchive = new FaultyArchiveBackend();
+    aliceSent = [];
+    bobUpdates = [];
+
+    const makeRt = async (
+      uid: bigint,
+      peerChat: ApiChat,
+      archive: FaultyArchiveBackend,
+      onSend?: (text: string) => void,
+      onUpdate?: (u: Record<string, unknown>) => void,
+    ) => {
+      const rt = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+        store: makeFaultyStore(new Map(), { failSaves: false }),
+        archiveBackend: archive,
+        relayHttpClient: mailbox.http,
+      });
+      rt.registerUpdateEmitter((u) => onUpdate?.(u as unknown as Record<string, unknown>));
+      rt.registerRawApiCaller((async (fn: string, ...args: unknown[]) => {
+        if (fn === 'sendMessage') {
+          const p = args[0] as { text?: string };
+          if (p?.text) onSend?.(p.text);
+          return { id: 200 };
+        }
+        return undefined;
+      }) as never);
+      rt.setCurrentUser(uid.toString());
+      rt.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' });
+      await rt.ensureLoaded();
+      await rt.v2.ensureAccountLoaded(uid);
+      rt.v2.noteServerTime(now());
+      rt.onWorkerUpdate({ '@type': 'updateChat', id: peerChat.id, chat: peerChat });
+      return rt;
+    };
+
+    alice = await makeRt(ALICE, bobChat, aliceArchive, (t) => aliceSent.push(t));
+    bob = await makeRt(BOB, aliceChat, bobArchive, undefined, (u) => bobUpdates.push(u));
+
+    await alice.v2.initFreshV2Chat(ALICE, BOB, false);
+    await bob.v2.initFreshV2Chat(BOB, ALICE, false);
+    const aAnn = await alice.v2.sendAnnounceV2(ALICE, BOB, true);
+    const bAnn = await bob.v2.sendAnnounceV2(BOB, ALICE, true);
+    await alice.v2.onControlV2(ALICE, BOB, BOB, bAnn!, now(), false);
+    await bob.v2.onControlV2(BOB, ALICE, ALICE, aAnn!, now(), false);
+    for (const w of aliceSent.filter((t) => t !== aAnn)) {
+      await bob.v2.onControlV2(BOB, ALICE, ALICE, w, now(), false);
+    }
+    expect(bob.v2.hasSendableV2EpochSync(BOB, ALICE)).toBe(true);
+  });
+
+  afterEach(async () => {
+    alice.relay.stop();
+    bob.relay.stop();
+    await alice.v2.shutdownAll();
+    await bob.v2.shutdownAll();
+  });
+
+  it('opens a message whose pending record finishes writing after its epoch key has already installed', async () => {
+    // Alice rotates to a new epoch and creates an encrypted message under it
+    aliceSent.length = 0;
+    expect(await alice.v2.rotateEpoch(ALICE, BOB, true)).toBe(true);
+    const keyWires = [...aliceSent];
+    expect(keyWires.length).toBeGreaterThan(0);
+
+    const sendPre = await alice.beforeCallApi('sendMessage', [{
+      chat: bobChat,
+      text: 'Пришло одновременно с ключом',
+    }] as never);
+    expect(sendPre.handled).toBe(false);
+    const msgWire = ((sendPre as { handled: false; args: [{ text: string }] }).args[0]).text;
+
+    // Delay Bob's onUnknownEpoch entry until AFTER the key packet finishes installing
+    // (simulates the real race: message gets UNKNOWN_EPOCH, key installs and runs onEpochInstalled,
+    // then onUnknownEpoch persists the pending wire).
+    let releaseUnknown!: () => void;
+    let unknownEntered!: () => void;
+    const enteredPromise = new Promise<void>((r) => { unknownEntered = r; });
+    const releasePromise = new Promise<void>((r) => { releaseUnknown = r; });
+    const origOnUnknown = bob.v2.onUnknownEpoch.bind(bob.v2);
+    let pausedOnce = false;
+    vi.spyOn(bob.v2, 'onUnknownEpoch').mockImplementation(async (...args) => {
+      if (!pausedOnce) {
+        pausedOnce = true;
+        unknownEntered();
+        await releasePromise;
+      }
+      return origOnUnknown(...args);
+    });
+
+    // 1. Message arrives before the key -> gets UNKNOWN_EPOCH and waits before persisting pending wire
+    const incoming: ApiMessage = {
+      id: 601,
+      chatId: aliceChat.id,
+      senderId: ALICE.toString(),
+      isOutgoing: false,
+      date: now(),
+      content: { text: { text: msgWire } },
+    };
+    await bob.decryptApiMessageAsync(incoming);
+    await enteredPromise;
+
+    // 2. Key arrives and installs (onEpochInstalled runs before the pending wire is written)
+    for (const kw of keyWires) {
+      await bob.decryptApiMessageAsync({
+        id: 600,
+        chatId: aliceChat.id,
+        senderId: ALICE.toString(),
+        isOutgoing: false,
+        date: now(),
+        content: { text: { text: kw } },
+      });
+    }
+
+    // 3. Now onUnknownEpoch persists the pending wire — Bob must still open the message without a restart!
+    bobUpdates.length = 0;
+    releaseUnknown();
+
+    await vi.waitFor(() => {
+      const opened = bobUpdates.find((u) => (
+        u['@type'] === 'updateMessage'
+        && u.id === 601
+        && (u.message as ApiMessage | undefined)?.content?.text?.text === 'Пришло одновременно с ключом'
+      ));
+      expect(opened).toBeDefined();
+    }, { timeout: 1500 });
+  });
+});
