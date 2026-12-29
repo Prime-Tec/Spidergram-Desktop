@@ -8,15 +8,16 @@ import {
 } from 'vitest';
 
 import type { ApiChat, ApiMessage } from '../../api/types';
-import { wireChatId, unwrapBytes } from '../core/codec';
+import { wireChatId, unwrapBytes, SPIDER_CONTROL } from '../core/codec';
 import { createAnnounce, createKeysMessages } from '../core/control';
 import { makeSpiderChatKey } from '../core/keys';
 import { randomBytes } from '../core/crypto';
-import { RELAY_TYPE_CONTROL } from '../core/relayCodec';
+import { fromBase64 } from '../core/bytes';
+import { isHiddenRelayItem, parseRelayItem, RELAY_TYPE_CONTROL, unhideRelayItem } from '../core/relayCodec';
 import { packEffectGzip, packSpiderStickerContainer } from '../core/stickers';
 import { spiderDialogIdToWebChatId } from '../engine/peerId';
 import { MemoryWalArchiveBackend, type V2AtomicCommitPlan } from '../engine/archive';
-import { createMemoryAccountLockProvider } from '../v2';
+import { createMemoryAccountLockProvider, TYPE_ANNOUNCE_V2 } from '../v2';
 import { Mailbox, now } from './laterTestWorld';
 import { SpidergramDesktopRuntime } from './spidergramRuntime';
 
@@ -821,6 +822,8 @@ describe('Forwarded stickers and archive file separation', () => {
     await bob.v2.approveDevice(BOB, GROUP_ID, ALICE, aliceDev.deviceId, aliceDev.ed25519Pub);
     sentCaptures.length = 0;
     await alice.v2.approveDevice(ALICE, GROUP_ID, BOB, bobDev.deviceId, bobDev.ed25519Pub);
+    // Rotate one higher epochSeq on Alice so Alice's group epoch unambiguously wins over Bob's seq=1
+    await alice.v2.rotateEpoch(ALICE, GROUP_ID, true);
     for (const c of sentCaptures.filter((s) => s.chatId === groupChat.id && s.text)) {
       await bob.v2.onControlV2(BOB, GROUP_ID, ALICE, c.text!, now(), false);
     }
@@ -1045,5 +1048,110 @@ describe('Forwarded stickers and archive file separation', () => {
     await bob.decryptApiMessageAsync(bobFileReplay);
     expect(bobFileReplay.content.document?.fileName).toBe('report.txt');
     expect(bobFileReplay.content.sticker).toBeUndefined();
+  });
+});
+
+describe('Single v2 device announcement in mailbox', () => {
+  const OWNER = 955_001n;
+  const PEER = 955_002n;
+  const peerChat = makeDmChat(PEER);
+
+  let mailbox: Mailbox;
+  let files: Map<string, string>;
+  let archive: FaultyArchiveBackend;
+  let locks: ReturnType<typeof createMemoryAccountLockProvider>;
+  let runtimes: SpidergramDesktopRuntime[];
+
+  async function bootWindow(): Promise<SpidergramDesktopRuntime> {
+    const rt = new SpidergramDesktopRuntime(locks, {
+      store: makeFaultyStore(files, { failSaves: false }),
+      archiveBackend: archive,
+      relayHttpClient: mailbox.http,
+    });
+    rt.registerUpdateEmitter(() => undefined);
+    rt.registerRawApiCaller((async () => ({ id: 900 })) as never);
+    rt.setCurrentUser(OWNER.toString());
+    rt.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' });
+    await rt.ensureLoaded();
+    await rt.v2.ensureAccountLoaded(OWNER);
+    rt.v2.noteServerTime(now());
+    rt.onWorkerUpdate({ '@type': 'updateChat', id: peerChat.id, chat: peerChat });
+    runtimes.push(rt);
+    return rt;
+  }
+
+  function countAnnounceV2InMailbox(rt: SpidergramDesktopRuntime): number {
+    const targets = rt.relay.allTargetsForDialog(OWNER, PEER);
+    let count = 0;
+    for (const t of targets) {
+      const kB64 = Buffer.from(t.relayKey).toString('base64');
+      const items = mailbox.boxes.get(kB64) ?? [];
+      for (const b64 of items) {
+        const raw = fromBase64(b64);
+        const v2 = isHiddenRelayItem(raw) ? unhideRelayItem(raw, t.relayKey, t.itemKey) : raw;
+        const parsed = v2 ? parseRelayItem(v2) : undefined;
+        if (
+          parsed?.type === RELAY_TYPE_CONTROL
+          && parsed.envelope.length >= 2
+          && parsed.envelope[0] === SPIDER_CONTROL
+          && parsed.envelope[1] === TYPE_ANNOUNCE_V2
+        ) {
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal('self', globalThis);
+    mailbox = new Mailbox();
+    files = new Map();
+    archive = new FaultyArchiveBackend();
+    locks = createMemoryAccountLockProvider();
+    runtimes = [];
+  });
+
+  afterEach(async () => {
+    for (const r of runtimes) {
+      r.relay.stop();
+      await r.v2.shutdownAll();
+    }
+  });
+
+  it('posts ANNOUNCE_V2 to the mailbox only once across toggle, chat open, restart, and two windows', async () => {
+    const win1 = await bootWindow();
+    expect(win1.v2.isLeader(OWNER)).toBe(true);
+
+    // 1. User enables encryption via toggleChatEncryption, then opens the chat (onChatOpened)
+    const toggle = await win1.toggleChatEncryption(peerChat.id, undefined, peerChat);
+    expect(toggle.ok).toBe(true);
+    await win1.v2.onChatOpened(OWNER, PEER);
+    await win1.v2.sendAnnounceV2(OWNER, PEER, false);
+    expect(countAnnounceV2InMailbox(win1)).toBe(1);
+
+    // 2. Second window opens (standby) and tries to open chat & announce
+    const win2 = await bootWindow();
+    expect(win2.v2.isLeader(OWNER)).toBe(false);
+    await win2.v2.onChatOpened(OWNER, PEER);
+    await win2.v2.sendAnnounceV2(OWNER, PEER, false);
+    expect(countAnnounceV2InMailbox(win1)).toBe(1);
+
+    // 3. Handover to win2 (leader) -> opening chat and announcing must still not duplicate in mailbox
+    win1.relay.stop();
+    await win1.v2.shutdownAll();
+    await vi.waitFor(() => expect(win2.v2.isLeader(OWNER)).toBe(true), { timeout: 1500 });
+    await win2.v2.onChatOpened(OWNER, PEER);
+    await win2.v2.sendAnnounceV2(OWNER, PEER, false);
+    expect(countAnnounceV2InMailbox(win2)).toBe(1);
+
+    // 4. Full restart -> opening chat and announcing must still not duplicate in mailbox
+    win2.relay.stop();
+    await win2.v2.shutdownAll();
+    const win3 = await bootWindow();
+    expect(win3.v2.isLeader(OWNER)).toBe(true);
+    await win3.v2.onChatOpened(OWNER, PEER);
+    await win3.v2.sendAnnounceV2(OWNER, PEER, false);
+    expect(countAnnounceV2InMailbox(win3)).toBe(1);
   });
 });

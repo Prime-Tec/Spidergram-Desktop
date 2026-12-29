@@ -22,7 +22,14 @@ import {
   unpackRelayReactions, verifyRelayItem, wireIdHex,
 } from '../core/relayCodec';
 import { relayHttpGetBytes, relayHttpPost, relayHttpPutBytes } from '../desktop/bridge';
-import { TYPE_ANNOUNCE_V2, TYPE_KEYS_V2, TYPE_MEMBERS_V2, TYPE_VOUCH_V2 } from '../v2/codec';
+import {
+  ANNOUNCE_FLAG_NEED_EPOCH,
+  parseAnnounceV2,
+  TYPE_ANNOUNCE_V2,
+  TYPE_KEYS_V2,
+  TYPE_MEMBERS_V2,
+  TYPE_VOUCH_V2,
+} from '../v2/codec';
 
 export const SPIDER_RELAY_URL = 'https://functions.yandexcloud.net/d4e91natrhc78fg4tu0p';
 
@@ -130,6 +137,7 @@ export interface RelayStatus {
 interface StoredRelayState {
   cursors: Record<string, number>;
   helloSent: string[];
+  announceSent?: string[];
   nextLocalId: number;
   wireToLocal: Record<string, number>;
 }
@@ -160,6 +168,8 @@ export class SpiderRelayEngine {
   private readonly wireToLocal = new Map<string, number>();
   private readonly handled = new Set<string>();
   private readonly inFlight = new Set<string>();
+  private readonly announceSent = new Set<string>();
+  private readonly inFlightControls = new Set<string>();
   private v2ControlOutbox: StoredV2ControlOutboxItem[] = [];
   private v2Bridge?: V2RelayBridge;
   private writeGuard?: (ownerUid: bigint) => boolean;
@@ -217,6 +227,7 @@ export class SpiderRelayEngine {
     this.loaded = false;
     this.cursors.clear();
     this.helloSent.clear();
+    this.announceSent.clear();
     this.v2ControlOutbox = [];
     await this.load();
   }
@@ -239,6 +250,9 @@ export class SpiderRelayEngine {
         }
         if (s.helloSent) {
           for (const k of s.helloSent) this.helloSent.add(k);
+        }
+        if (s.announceSent) {
+          for (const k of s.announceSent) this.announceSent.add(k);
         }
         if (typeof s.nextLocalId === 'number' && s.nextLocalId < 0) {
           this.nextLocalId = s.nextLocalId;
@@ -272,6 +286,7 @@ export class SpiderRelayEngine {
     const out: StoredRelayState = {
       cursors: Object.fromEntries(this.cursors.entries()),
       helloSent: Array.from(this.helloSent).slice(-500),
+      announceSent: Array.from(this.announceSent).slice(-500),
       nextLocalId: this.nextLocalId,
       wireToLocal: Object.fromEntries(wireEntries),
     };
@@ -538,18 +553,28 @@ export class SpiderRelayEngine {
     return true;
   }
 
-  /** Best-effort send of ANNOUNCE_V2 / VOUCH_V2 over current mailboxes. */
+  /** Best-effort send of ANNOUNCE_V2 / VOUCH_V2 over current mailboxes (deduplicated per mailbox). */
   async postV2Control(
     ownerUid: bigint,
     dialogId: bigint,
     wire: string,
     extraRelayKeys?: Uint8Array[],
   ): Promise<void> {
+    if (!this.canPollAccount(ownerUid)) return;
     await this.load();
+    if (!this.canPollAccount(ownerUid)) return;
     const signer = this.resolveOwnRelaySigner(ownerUid);
     if (!signer) return;
     const raw = unwrapBytes(wire);
     if (!raw) return;
+    const isRegularAnnounce = raw.length >= 2 && raw[0] === SPIDER_CONTROL && raw[1] === TYPE_ANNOUNCE_V2
+      ? parseAnnounceV2(wire)
+      : undefined;
+    const announceIdentity = isRegularAnnounce && (isRegularAnnounce.flags & ANNOUNCE_FLAG_NEED_EPOCH) === 0
+      ? `${isRegularAnnounce.deviceId}:${isRegularAnnounce.preKeyId}`
+      : undefined;
+    const wid = wireIdHex(wire);
+
     const targets = this.allTargetsForDialog(ownerUid, dialogId);
     const extraMatched: RelayBoxTarget[] = [];
     if (extraRelayKeys) {
@@ -562,17 +587,40 @@ export class SpiderRelayEngine {
         }
       }
     }
+    let stateChanged = false;
     for (const t of [...targets, ...extraMatched]) {
-      await this.sendItem(t, {
-        type: RELAY_TYPE_CONTROL,
-        flags: 0,
-        userId: signer.userId,
-        deviceId: signer.deviceId,
-        date: BigInt(Math.floor(Date.now() / 1000)),
-        topicId: 0n,
-        replyTo: 0,
-        envelope: raw,
-      }).catch(() => undefined);
+      const dedupKey = announceIdentity
+        ? `a:${ownerUid}:${t.boxHex}:${announceIdentity}`
+        : `w:${ownerUid}:${t.boxHex}:${wid}`;
+      if (this.announceSent.has(dedupKey) || this.inFlightControls.has(dedupKey)) {
+        continue;
+      }
+      this.inFlightControls.add(dedupKey);
+      try {
+        await this.sendItem(t, {
+          type: RELAY_TYPE_CONTROL,
+          flags: 0,
+          userId: signer.userId,
+          deviceId: signer.deviceId,
+          date: BigInt(Math.floor(Date.now() / 1000)),
+          topicId: 0n,
+          replyTo: 0,
+          envelope: raw,
+        });
+        this.announceSent.add(dedupKey);
+        if (this.announceSent.size > 500) {
+          const oldest = this.announceSent.values().next().value;
+          if (oldest) this.announceSent.delete(oldest);
+        }
+        stateChanged = true;
+      } catch {
+        // Best-effort: failed send stays eligible for retry
+      } finally {
+        this.inFlightControls.delete(dedupKey);
+      }
+    }
+    if (stateChanged && this.canPollAccount(ownerUid)) {
+      await this.persist().catch(() => undefined);
     }
   }
 

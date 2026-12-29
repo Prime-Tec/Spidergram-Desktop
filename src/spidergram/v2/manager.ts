@@ -1860,6 +1860,9 @@ export class SpiderV2Manager {
       if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
       wire = rt.engine.buildAnnounce(wCid, needEpoch);
+      if (wire && !needEpoch) {
+        await rt.store.putMeta(`ann_v2:${wCid.toString()}`, String(rt.engine.deviceState().currentPreKeyId));
+      }
     });
     if (wire) {
       await this.transport.sendControlTelegram(ownerUid, dialogId, wire).catch(() => false);
