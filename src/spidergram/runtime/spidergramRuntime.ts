@@ -3258,20 +3258,84 @@ export class SpidergramDesktopRuntime {
       }
     }
 
+    if (fnName === 'pinMessage') {
+      const [params] = args as unknown as [{ chat?: ApiChat; messageId?: number }];
+      if (params?.chat && params.messageId !== undefined && isRelayUiMessageId(params.messageId)) {
+        this.toast('Spidergram: сообщение из запасного канала нельзя закрепить до доставки в Telegram');
+        return { handled: true, response: undefined };
+      }
+    }
+
     if (fnName === 'deleteMessages') {
       const [params] = args as unknown as [{ chat: ApiChat; messageIds: number[] }];
       if (params?.chat && params.messageIds?.length) {
         const dialogId = safeToSpiderDialogId(params.chat.id);
+        const relayIds = params.messageIds.filter((id) => isRelayUiMessageId(id));
         const tgIds = params.messageIds.filter((id) => !isRelayUiMessageId(id));
+
+        // Resolve wireIds for ALL deleted encrypted messages BEFORE removing them from archive
+        const tgWireById = new Map<number, string>();
+        for (const id of tgIds) {
+          const hex = await this.resolveWireHexForMsg(params.chat.id, dialogId, id);
+          if (hex) tgWireById.set(id, hex);
+        }
+        const relayWireHexes: string[] = [];
+        for (const lid of relayIds) {
+          const hex = this.msgToWireId.get(`${params.chat.id}:${lid}`);
+          if (hex) relayWireHexes.push(hex);
+        }
+
+        const allWireHexes = [...relayWireHexes, ...tgWireById.values()];
         if (this.currentUserId !== 0n && tgIds.length > 0) {
           void this.archive.deleteByMsgIds(this.currentUserId, dialogId !== 0n ? dialogId : undefined, tgIds);
         }
-        if (params.messageIds.some((id) => isRelayUiMessageId(id))) {
-          await this.deleteRelayMessages(params.chat.id, params.messageIds.filter((id) => isRelayUiMessageId(id)));
-          if (tgIds.length === 0) {
+        if (this.currentUserId !== 0n && allWireHexes.length > 0) {
+          void this.archive.deleteByWireHexes(this.currentUserId, allWireHexes);
+        }
+
+        const target = dialogId !== 0n ? this.relay.activeSendTarget(this.currentUserId, dialogId) : undefined;
+        const deviceId = this.getOwnSignerDeviceId(this.currentUserId);
+        const wireBytes = allWireHexes
+          .map((hex) => fromHex(hex))
+          .filter((b): b is Uint8Array => Boolean(b && b.length === 16));
+
+        const handledLocallyIds = [...relayIds];
+        let remainingTgIds = tgIds;
+        if (!this.telegramConnected && target && deviceId && tgWireById.size > 0) {
+          for (const id of tgWireById.keys()) handledLocallyIds.push(id);
+          remainingTgIds = tgIds.filter((id) => !tgWireById.has(id));
+        }
+
+        if (target && deviceId && wireBytes.length > 0) {
+          const flat = new Uint8Array(wireBytes.length * 16);
+          wireBytes.forEach((b, i) => flat.set(b, i * 16));
+          const sendPromise = this.relay.sendItem(target, {
+            type: RELAY_TYPE_DELETE,
+            flags: 0,
+            userId: this.currentUserId,
+            deviceId,
+            date: BigInt(this.v2.serverNowSeconds()),
+            topicId: 0n,
+            replyTo: 0,
+            envelope: flat,
+          });
+          if (relayIds.length > 0 || !this.telegramConnected) {
+            await sendPromise.catch(() => undefined);
+          } else {
+            void sendPromise.catch(() => undefined);
+          }
+        }
+
+        if (handledLocallyIds.length > 0) {
+          this.emitUpdate?.({
+            '@type': 'deleteMessages',
+            chatId: params.chat.id,
+            ids: handledLocallyIds,
+          });
+          if (remainingTgIds.length === 0) {
             return { handled: true, response: undefined };
           }
-          const nextArgs = [{ ...params, messageIds: tgIds }] as unknown as MethodArgs<T>;
+          const nextArgs = [{ ...params, messageIds: remainingTgIds }] as unknown as MethodArgs<T>;
           return { handled: false, args: nextArgs };
         }
       }
@@ -3303,6 +3367,37 @@ export class SpidergramDesktopRuntime {
       if (params?.chat && isRelayUiMessageId(params.messageId)) {
         await this.sendRelayReactionsForMessage(params.chat.id, params.messageId, params.reactions ?? []);
         return { handled: true, response: undefined };
+      }
+      if (params?.chat && this.currentUserId !== 0n) {
+        const dialogId = safeToSpiderDialogId(params.chat.id);
+        const wireHex = await this.resolveWireHexForMsg(params.chat.id, dialogId, params.messageId);
+        const target = wireHex && dialogId !== 0n
+          ? this.relay.activeSendTarget(this.currentUserId, dialogId)
+          : undefined;
+        if (wireHex && target) {
+          const rxList = params.reactions ?? [];
+          const mapped: RelayReaction[] = rxList.map((r) => (
+            r.type === 'custom' && 'documentId' in r && r.documentId
+              ? { document: BigInt(r.documentId) }
+              : { emoji: r.type === 'emoji' ? (r.emoticon || '👍') : '👍', document: 0n }
+          ));
+          const rw = fromHex(wireHex);
+          if (rw && rw.length === 16) {
+            if (!this.telegramConnected) {
+              await this.relay.sendReactions(target, 0n, rw, mapped);
+              this.emitUpdate?.({
+                '@type': 'updateMessageReactions',
+                chatId: params.chat.id,
+                id: params.messageId,
+                reactions: {
+                  results: rxList.map((reaction, idx) => ({ reaction, count: 1, chosenOrder: idx })),
+                },
+              });
+              return { handled: true, response: undefined };
+            }
+            void this.relay.sendReactions(target, 0n, rw, mapped).catch(() => undefined);
+          }
+        }
       }
       // v2.4 SpiderTags: local Saved Messages reaction tags without Premium
       if (params?.chat && !this.isCurrentUserPremium && this.currentUserId !== 0n && params.chat.id === this.currentUserId.toString()) {
@@ -4343,6 +4438,17 @@ export class SpidergramDesktopRuntime {
       if (canWait && await this.placeLater(params, dialogId, threadId, nextReplyInfo, descBytes, true)) {
         return { handled: true as const, response: undefined };
       }
+      const nowSecNum = this.v2.serverNowSeconds();
+      const nowSec = BigInt(nowSecNum);
+      const replyToId = nextReplyInfo?.type === 'message' ? nextReplyInfo.replyToMsgId : 0;
+      const replyWireStr = replyToId ? this.msgToWireId.get(`${chat.id}:${replyToId}`) : undefined;
+      const signerDid = this.v2.deviceStateSync(this.currentUserId)?.deviceId
+        ?? this.auto.getIdentity(this.currentUserId)?.bundle.deviceId;
+      const preRelayTarget = this.relay.activeSendTarget(this.currentUserId, dialogId);
+      const goesRelayOnly = !isScheduled
+        && (!this.telegramConnected || isRelayUiMessageId(replyToId))
+        && Boolean(signerDid && preRelayTarget);
+
       const sealedContact = await this.sealOutgoingPayload(
         this.currentUserId, sendMode, CONTEXT_MESSAGE, descBytes, true,
         {
@@ -4351,16 +4457,102 @@ export class SpidergramDesktopRuntime {
           arcCtx: {
             dialogId,
             topicId: threadId,
-            date: this.v2.serverNowSeconds(),
+            msgId: 0,
+            date: nowSecNum,
+            replyToMsgId: replyToId > 0 && Number.isInteger(replyToId) ? replyToId : 0,
+            replyWire: replyWireStr ? fromHex(replyWireStr) : undefined,
             out: true,
+            relayOnly: goesRelayOnly,
             channelState: isWebChannelChatId(chat.id) ? 1 : 0,
           },
         },
       );
       const wire = sealedContact.wire;
+      const relayTarget = sealedContact.relayTarget ?? preRelayTarget;
       const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
         ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
         : undefined;
+      const rawEnvForRelay = unwrapBytes(wire);
+
+      if (!isScheduled && !sealedContact.archiveAlreadyWritten) {
+        let outFlags = ARCHIVE_FLAG_OUT | ARCHIVE_FLAG_CHANNEL_KNOWN | ARCHIVE_FLAG_IS_MEDIA;
+        if (goesRelayOnly) outFlags |= ARCHIVE_FLAG_RELAY_ONLY;
+        if (isWebChannelChatId(chat.id)) outFlags |= ARCHIVE_FLAG_IS_CHANNEL;
+        try {
+          await this.archive.put(this.currentUserId, {
+            wireId: wireIdBytes(wire),
+            dialogId,
+            topicId: threadId,
+            msgId: 0,
+            senderId: this.currentUserId,
+            date: nowSecNum,
+            editDate: 0,
+            replyToMsgId: replyToId > 0 && Number.isInteger(replyToId) ? replyToId : 0,
+            groupedId: 0n,
+            replyWire: replyWireStr ? fromHex(replyWireStr) : undefined,
+            lockKind: goesRelayOnly ? ARCHIVE_LOCK_RELAY_ONLY : ARCHIVE_LOCK_TELEGRAM,
+            flags: outFlags,
+            body: descBytes,
+          });
+        } catch (err) {
+          this.reportArchiveError(this.currentUserId, 'send', err);
+        }
+      }
+
+      if (goesRelayOnly && signerDid && rawEnvForRelay && relayTarget) {
+        await this.relay.sendItem(relayTarget, {
+          type: RELAY_TYPE_MESSAGE,
+          flags: RELAY_FLAG_RELAY_ONLY,
+          userId: this.currentUserId,
+          deviceId: signerDid,
+          date: nowSec,
+          topicId: threadId,
+          replyTo: !isRelayUiMessageId(replyToId) && replyToId > 0 ? replyToId : 0,
+          replyWire: replyWireStr ? fromHex(replyWireStr) : undefined,
+          envelope: rawEnvForRelay,
+        });
+        const wid = wireIdHex(wire);
+        const uiId = this.allocateChronologicalRelayId(this.currentUserId, chat.id, wid, nowSecNum);
+        const synthReplyInfo = this.buildRestoredReplyInfo(threadId, !isRelayUiMessageId(replyToId) && replyToId > 0 ? replyToId : 0)
+          ?? (replyToId ? { type: 'message', replyToMsgId: replyToId } : undefined);
+        const synthMsg: ApiMessage = {
+          id: uiId,
+          chatId: chat.id,
+          date: nowSecNum,
+          isOutgoing: true,
+          senderId: this.currentUserId.toString(),
+          content: { text: { text: wire } },
+          replyInfo: synthReplyInfo,
+        };
+        this.decryptApiMessageInPlace(synthMsg, { relayOnly: true });
+        await this.archive.markRelayPlaced(this.currentUserId, wid).catch((err) => {
+          this.reportArchiveError(this.currentUserId, 'markRelayPlaced', err);
+        });
+        this.emitUpdate?.({
+          '@type': 'newMessage',
+          chatId: chat.id,
+          id: uiId,
+          message: synthMsg,
+        });
+        return { handled: true as const, response: undefined };
+      }
+
+      const mirrorContactToRelay = isScheduled ? undefined : () => {
+        const target = relayTarget ?? this.relay.activeSendTarget(this.currentUserId, dialogId);
+        const rawEnv = unwrapBytes(wire);
+        if (!signerDid || !rawEnv || !target) return;
+        void this.relay.sendItem(target, {
+          type: RELAY_TYPE_MESSAGE,
+          flags: 0,
+          userId: this.currentUserId,
+          deviceId: signerDid,
+          date: nowSec,
+          topicId: threadId,
+          replyTo: replyToId > 0 ? replyToId : 0,
+          envelope: rawEnv,
+        }).catch(() => undefined);
+      };
+
       const nextParams = {
         ...params,
         ...CLEARED_ENCRYPTED_SEND_FIELDS,
@@ -4369,7 +4561,11 @@ export class SpidergramDesktopRuntime {
         entities: wireEntities,
         replyInfo: nextReplyInfo,
       };
-      return { handled: false as const, args: [nextParams, ...rest] as MethodArgs<'sendMessage'> };
+      return {
+        handled: false as const,
+        args: [nextParams, ...rest] as MethodArgs<'sendMessage'>,
+        afterSend: mirrorContactToRelay,
+      };
     }
 
     // Stage 2: Encrypted stickers (with Premium big animation), GIFs, and Music/Audio!
@@ -4909,19 +5105,17 @@ export class SpidergramDesktopRuntime {
     const attrs: TlDocumentAttribute[] = [];
     if (!isPhoto) {
       attrs.push({ type: 'filename', fileName: att.filename || 'file' });
-      if (att.quick) {
-        if (att.mimeType.startsWith('video/')) {
-          attrs.push({
-            type: 'video',
-            duration: att.quick.duration || 0,
-            w: att.quick.width || 0,
-            h: att.quick.height || 0,
-            roundMessage: Boolean(att.voice),
-            supportsStreaming: false,
-          });
-        } else if (att.mimeType.startsWith('image/')) {
-          attrs.push({ type: 'imageSize', w: att.quick.width || 0, h: att.quick.height || 0 });
-        }
+      if (att.mimeType.startsWith('video/') && (att.quick || att.isRoundVideo)) {
+        attrs.push({
+          type: 'video',
+          duration: att.quick?.duration || 0,
+          w: att.quick?.width || (att.isRoundVideo ? 240 : 0),
+          h: att.quick?.height || (att.isRoundVideo ? 240 : 0),
+          roundMessage: Boolean(att.isRoundVideo),
+          supportsStreaming: false,
+        });
+      } else if (att.quick && att.mimeType.startsWith('image/')) {
+        attrs.push({ type: 'imageSize', w: att.quick.width || 0, h: att.quick.height || 0 });
       }
       if (att.voice) {
         attrs.push({
@@ -5545,6 +5739,12 @@ export class SpidergramDesktopRuntime {
       this.rememberMediaDescriptor(msgKey, updatedMediaDesc);
     }
 
+    const effectiveOrigWireHex = origWireHex
+      ?? (prevRecord ? toHex(prevRecord.wireId) : undefined)
+      ?? (params.message.content?.text?.text && looksEncrypted(params.message.content.text.text)
+        ? wireIdHex(params.message.content.text.text)
+        : undefined);
+
     // Archive edited v1 message immediately (v2 already committed archive + chain atomically!)
     if (!isScheduled && !viewOnceEdit && !sealed.archiveAlreadyWritten) {
       let eFlags = ARCHIVE_FLAG_OUT | ARCHIVE_FLAG_CHANNEL_KNOWN;
@@ -5572,35 +5772,38 @@ export class SpidergramDesktopRuntime {
             flags: eFlags,
             body,
           },
-          isRelayMsg && origWireHex ? { replacesWireHex: origWireHex } : undefined,
+          isRelayMsg && effectiveOrigWireHex ? { replacesWireHex: effectiveOrigWireHex } : undefined,
         );
       } catch (err) {
         this.reportArchiveError(this.currentUserId, 'edit', err);
       }
     }
-    if (!isScheduled && isRelayMsg) {
+    if (!isScheduled) {
       this.msgToWireId.set(`${chat.id}:${params.message.id}`, newWireHex);
+    }
+    if (!isScheduled && isRelayMsg) {
       this.relayWireToUiId.set(`${this.currentUserId}:${newWireHex}`, params.message.id);
       await this.archive.markRelayPlaced(this.currentUserId, newWireHex).catch((err) => {
         this.reportArchiveError(this.currentUserId, 'markRelayPlaced', err);
       });
     }
 
+    const signerDid = this.v2.deviceStateSync(this.currentUserId)?.deviceId
+      ?? this.auto.getIdentity(this.currentUserId)?.bundle.deviceId;
+    const rawEnv = unwrapBytes(wire);
+    const relayTarget = sealed.relayTarget ?? this.relay.activeSendTarget(this.currentUserId, dialogId);
+
     if (!isScheduled && (isRelayMsg || !this.telegramConnected)) {
-      const signerDid = this.v2.deviceStateSync(this.currentUserId)?.deviceId
-        ?? this.auto.getIdentity(this.currentUserId)?.bundle.deviceId;
-      const rawEnv = unwrapBytes(wire);
-      const relayTarget = sealed.relayTarget ?? this.relay.activeSendTarget(this.currentUserId, dialogId);
-      if (signerDid && rawEnv && origWireHex && relayTarget) {
+      if (signerDid && rawEnv && effectiveOrigWireHex && relayTarget) {
         await this.relay.sendItem(relayTarget, {
           type: RELAY_TYPE_EDIT,
           flags: 0,
           userId: this.currentUserId,
           deviceId: signerDid,
           date: BigInt(nowEdit),
-          topicId: 0n,
+          topicId: preserveTopic,
           replyTo: 0,
-          replyWire: fromHex(origWireHex),
+          replyWire: fromHex(effectiveOrigWireHex),
           envelope: rawEnv,
         });
         this.emitUpdate?.({
@@ -5619,6 +5822,22 @@ export class SpidergramDesktopRuntime {
       }
     }
 
+    const mirrorEditToRelay = !isScheduled && !isRelayMsg && signerDid && rawEnv && effectiveOrigWireHex && relayTarget
+      ? () => {
+        void this.relay.sendItem(relayTarget, {
+          type: RELAY_TYPE_EDIT,
+          flags: 0,
+          userId: this.currentUserId,
+          deviceId: signerDid,
+          date: BigInt(nowEdit),
+          topicId: preserveTopic,
+          replyTo: 0,
+          replyWire: fromHex(effectiveOrigWireHex),
+          envelope: rawEnv,
+        }).catch(() => undefined);
+      }
+      : undefined;
+
     const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
       ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
       : undefined;
@@ -5633,6 +5852,7 @@ export class SpidergramDesktopRuntime {
         attachment: undefined,
         noWebPage: true,
       }, ...rest] as MethodArgs<'editMessage'>,
+      afterSend: mirrorEditToRelay,
     };
   }
 
@@ -8194,40 +8414,14 @@ export class SpidergramDesktopRuntime {
     this.handleRelayBoard(this.currentUserId, dialogId, this.currentUserId, nowSec, letter);
   }
 
-  private async deleteRelayMessages(webChatId: string, localIds: number[]): Promise<void> {
-    const dialogId = safeToSpiderDialogId(webChatId);
-    const target = this.relay.activeSendTarget(this.currentUserId, dialogId);
-    const deviceId = this.getOwnSignerDeviceId(this.currentUserId);
-    const wireBytes: Uint8Array[] = [];
-    const wireHexes: string[] = [];
-    for (const lid of localIds) {
-      const hex = this.msgToWireId.get(`${webChatId}:${lid}`);
-      if (hex) wireHexes.push(hex);
-      const b = hex ? fromHex(hex) : undefined;
-      if (b && b.length === 16) wireBytes.push(b);
+  private async resolveWireHexForMsg(webChatId: string, dialogId: bigint, msgId: number): Promise<string | undefined> {
+    const cached = this.msgToWireId.get(`${webChatId}:${msgId}`);
+    if (cached) return cached;
+    if (this.currentUserId !== 0n && dialogId !== 0n && Number.isInteger(msgId) && msgId > 0) {
+      const rec = await this.archive.findByDialogMsg(this.currentUserId, dialogId, msgId).catch(() => undefined);
+      if (rec) return toHex(rec.wireId);
     }
-    if (this.currentUserId !== 0n && wireHexes.length > 0) {
-      void this.archive.deleteByWireHexes(this.currentUserId, wireHexes);
-    }
-    if (target && deviceId && wireBytes.length > 0) {
-      const flat = new Uint8Array(wireBytes.length * 16);
-      wireBytes.forEach((b, i) => flat.set(b, i * 16));
-      void this.relay.sendItem(target, {
-        type: RELAY_TYPE_DELETE,
-        flags: 0,
-        userId: this.currentUserId,
-        deviceId,
-        date: BigInt(this.v2.serverNowSeconds()),
-        topicId: 0n,
-        replyTo: 0,
-        envelope: flat,
-      }).catch(() => undefined);
-    }
-    this.emitUpdate?.({
-      '@type': 'deleteMessages',
-      chatId: webChatId,
-      ids: localIds,
-    });
+    return undefined;
   }
 
   private async sendRelayReactionsForMessage(

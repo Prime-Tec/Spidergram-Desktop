@@ -739,4 +739,182 @@ describe('Encrypted runtime path checks', () => {
       nowSpy.mockRestore();
     }
   });
+
+  it('routes offline edit through backup channel using archived wireId after restart', async () => {
+    const sendPre = await rt.beforeCallApi('sendMessage', [{ chat: peerChat, text: 'До перезапуска' }] as never);
+    expect(sendPre.handled).toBe(false);
+    const wire = ((sendPre as { handled: false; args: [{ text: string }] }).args[0]).text;
+    const msg: ApiMessage = {
+      id: 405,
+      chatId: peerChat.id,
+      senderId: OWNER.toString(),
+      isOutgoing: true,
+      date: now(),
+      content: { text: { text: wire } },
+    };
+    rt.decryptApiMessageInPlace(msg);
+    await rt.archive.updateMsgId(OWNER, wireIdHex(wire), PEER, 405);
+
+    // Restart into offline mode so RAM msgToWireId is empty while disk archive holds msgId=405
+    rt.relay.stop();
+    await rt.v2.shutdownAll();
+    rt = await bootRuntime('connectionStateBroken');
+
+    mailbox.asked.length = 0;
+    const editOffline = await rt.beforeCallApi('editMessage', [{
+      chat: peerChat,
+      message: {
+        id: 405,
+        chatId: peerChat.id,
+        senderId: OWNER.toString(),
+        isOutgoing: true,
+        date: now(),
+        content: { text: { text: 'До перезапуска' } },
+      } as ApiMessage,
+      text: 'Правка без Telegram после перезапуска',
+    }] as never);
+    expect(editOffline.handled).toBe(true);
+    expect(mailbox.asked.some((r) => r.op === 'send')).toBe(true);
+  });
+
+  it('mirrors and routes deleteMessages and sendReaction for encrypted messages over backup channel', async () => {
+    const sendPre = await rt.beforeCallApi('sendMessage', [{ chat: peerChat, text: 'Для реакции и удаления' }] as never);
+    expect(sendPre.handled).toBe(false);
+    const wire = ((sendPre as { handled: false; args: [{ text: string }] }).args[0]).text;
+    const msg: ApiMessage = {
+      id: 406,
+      chatId: peerChat.id,
+      senderId: OWNER.toString(),
+      isOutgoing: true,
+      date: now(),
+      content: { text: { text: wire } },
+    };
+    rt.decryptApiMessageInPlace(msg);
+    await rt.archive.updateMsgId(OWNER, wireIdHex(wire), PEER, 406);
+
+    // Online: reaction & delete mirror to backup channel while still passing to Telegram
+    mailbox.asked.length = 0;
+    const rxOnline = await rt.beforeCallApi('sendReaction', [{
+      chat: peerChat,
+      messageId: 406,
+      reactions: [{ type: 'emoji', emoticon: '🔥' }],
+    }] as never);
+    expect(rxOnline.handled).toBe(false);
+    await mailbox.settle();
+    expect(mailbox.asked.some((r) => r.op === 'send')).toBe(true);
+
+    mailbox.asked.length = 0;
+    const delOnline = await rt.beforeCallApi('deleteMessages', [{
+      chat: peerChat,
+      messageIds: [406],
+    }] as never);
+    expect(delOnline.handled).toBe(false);
+    await mailbox.settle();
+    expect(mailbox.asked.some((r) => r.op === 'send')).toBe(true);
+
+    // Offline after restart: reaction & delete on archived message are handled via backup channel
+    const send2 = await rt.beforeCallApi('sendMessage', [{ chat: peerChat, text: 'Офлайн цель' }] as never);
+    const wire2 = ((send2 as { handled: false; args: [{ text: string }] }).args[0]).text;
+    await rt.archive.updateMsgId(OWNER, wireIdHex(wire2), PEER, 416);
+
+    rt.relay.stop();
+    await rt.v2.shutdownAll();
+    rt = await bootRuntime('connectionStateBroken');
+
+    mailbox.asked.length = 0;
+    const rxOffline = await rt.beforeCallApi('sendReaction', [{
+      chat: peerChat,
+      messageId: 416,
+      reactions: [{ type: 'emoji', emoticon: '👍' }],
+    }] as never);
+    expect(rxOffline.handled).toBe(true);
+    expect(mailbox.asked.some((r) => r.op === 'send')).toBe(true);
+
+    mailbox.asked.length = 0;
+    const delOffline = await rt.beforeCallApi('deleteMessages', [{
+      chat: peerChat,
+      messageIds: [416],
+    }] as never);
+    expect(delOffline.handled).toBe(true);
+    expect(mailbox.asked.some((r) => r.op === 'send')).toBe(true);
+  });
+
+  it('intercepts pinMessage for backup-channel messages instead of passing fractional ids to Telegram', async () => {
+    const pinRelay = await rt.beforeCallApi('pinMessage', [{
+      chat: peerChat,
+      messageId: 100.000001,
+      isUnpin: false,
+    }] as never);
+    expect(pinRelay.handled).toBe(true);
+
+    const pinNegative = await rt.beforeCallApi('pinMessage', [{
+      chat: peerChat,
+      messageId: -5,
+      isUnpin: false,
+    }] as never);
+    expect(pinNegative.handled).toBe(true);
+
+    const pinTelegram = await rt.beforeCallApi('pinMessage', [{
+      chat: peerChat,
+      messageId: 405,
+      isUnpin: false,
+    }] as never);
+    expect(pinTelegram.handled).toBe(false);
+  });
+
+  it('marks encrypted round videos with roundMessage=true from isRoundVideo', async () => {
+    const blobUrl = URL.createObjectURL(new Blob([new Uint8Array([9, 8, 7, 6])], { type: 'video/mp4' }));
+    try {
+      const sendPre = await rt.beforeCallApi('sendMessage', [{
+        chat: peerChat,
+        text: '',
+        attachment: {
+          blobUrl,
+          filename: 'circle.mp4',
+          mimeType: 'video/mp4',
+          size: 4,
+          isRoundVideo: true,
+          quick: { width: 240, height: 240, duration: 5 },
+        } as ApiAttachment,
+      }] as never);
+      expect(sendPre.handled).toBe(false);
+      const wire = ((sendPre as { handled: false; args: [{ text: string }] }).args[0]).text;
+      const key = rt.keyStore.currentForSending(OWNER, PEER)!;
+      const opened = openEnvelopeAny(parseEnvelope(wire)!, key.aeadKey, CONTEXT_MESSAGE, wireChatId(OWNER, PEER), OWNER);
+      const desc = unpackMediaDescriptor(opened.body);
+      const videoAttr = desc?.attributes.find((a) => a.type === 'video');
+      expect(videoAttr && videoAttr.type === 'video' ? videoAttr.roundMessage : false).toBe(true);
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  });
+
+  it('routes encrypted contacts through backup channel offline and mirrors them online', async () => {
+    // Online: seals contact and returns afterSend that mirrors to backup channel
+    mailbox.asked.length = 0;
+    const onlinePre = await rt.beforeCallApi('sendMessage', [{
+      chat: peerChat,
+      text: '',
+      contact: { phoneNumber: '+79001234567', firstName: 'Иван', lastName: 'Петров', userId: '12345' },
+    }] as never);
+    expect(onlinePre.handled).toBe(false);
+    const outOnline = (onlinePre as { handled: false; args: [{ text: string; contact?: unknown }]; afterSend?: () => void });
+    expect(outOnline.args[0].contact).toBeUndefined();
+    expect(looksEncrypted(outOnline.args[0].text)).toBe(true);
+    expect(outOnline.afterSend).toBeDefined();
+    outOnline.afterSend?.();
+    await mailbox.settle();
+    expect(mailbox.asked.some((r) => r.op === 'send')).toBe(true);
+
+    // Offline: sends encrypted contact directly via backup channel
+    rt.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateBroken' });
+    mailbox.asked.length = 0;
+    const offlinePre = await rt.beforeCallApi('sendMessage', [{
+      chat: peerChat,
+      text: '',
+      contact: { phoneNumber: '+79009876543', firstName: 'Анна', lastName: '', userId: '54321' },
+    }] as never);
+    expect(offlinePre.handled).toBe(true);
+    expect(mailbox.asked.some((r) => r.op === 'send')).toBe(true);
+  });
 });
