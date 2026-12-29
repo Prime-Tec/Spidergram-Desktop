@@ -981,6 +981,31 @@ export class MemoryWalArchiveBackend implements ArchiveBackend {
 // ---- SpiderArchiveStore -----------------------------------------------------------------------
 
 const KEY_PREFIX = 'archive_key_';
+const DEFAULT_FORGET_DRAIN_TIMEOUT_MS = 500;
+
+async function waitForWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+  const waited = promise.then(
+    () => {
+      settled = true;
+      return true;
+    },
+    () => {
+      settled = true;
+      return true;
+    },
+  );
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+  });
+  try {
+    return await Promise.race([waited, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (!settled) void waited;
+  }
+}
 
 export class SpiderArchiveStore {
   private readonly keyCache = new Map<string, Uint8Array>();
@@ -992,6 +1017,9 @@ export class SpiderArchiveStore {
   private readonly writeChains = new Map<string, Promise<unknown>>();
   private readonly loadedAccounts = new Set<string>();
   private readonly loadPromises = new Map<string, Promise<void>>();
+  private readonly accountGen = new Map<string, number>();
+  private readonly forgottenAccounts = new Set<string>();
+  private forgetDrainTimeoutMs = DEFAULT_FORGET_DRAIN_TIMEOUT_MS;
   private readonly backend: ArchiveBackend;
 
   /** Wire ids of messages whose time has not come: they are not part of the history. */
@@ -999,6 +1027,35 @@ export class SpiderArchiveStore {
 
   constructor(private readonly secureStore: SecureStoreBackend, backend?: ArchiveBackend) {
     this.backend = backend ?? (typeof indexedDB !== 'undefined' ? new IndexedDbArchiveBackend() : new MemoryWalArchiveBackend());
+  }
+
+  setForgetDrainTimeoutForTest(ms: number): void {
+    this.forgetDrainTimeoutMs = Math.max(10, ms);
+  }
+
+  private genOf(uidStr: string): number {
+    return this.accountGen.get(uidStr) ?? 0;
+  }
+
+  private isLoggedOut(uidStr: string, expectedGen?: number): boolean {
+    return this.forgottenAccounts.has(uidStr)
+      || (expectedGen !== undefined && this.genOf(uidStr) !== expectedGen);
+  }
+
+  /** Re-enables storage for an account upon a fresh explicit login. */
+  allowAccount(ownerUid: bigint): void {
+    if (ownerUid === 0n) return;
+    const uidStr = ownerUid.toString();
+    this.forgottenAccounts.delete(uidStr);
+    this.accountGen.set(uidStr, this.genOf(uidStr) + 1);
+  }
+
+  /** Marks an account as logging out immediately so queued work stops before the wipe runs. */
+  markAccountForgotten(ownerUid: bigint): void {
+    if (ownerUid === 0n) return;
+    const uidStr = ownerUid.toString();
+    this.forgottenAccounts.add(uidStr);
+    this.accountGen.set(uidStr, this.genOf(uidStr) + 1);
   }
 
   hasKeyError(ownerUid: bigint): boolean {
@@ -1029,9 +1086,13 @@ export class SpiderArchiveStore {
 
   /** Keeps a small text under the archive key. It is erased together with the archive, and never creates the key anew. */
   async putSecretText(ownerUid: bigint, name: string, text: string): Promise<void> {
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || this.forgottenAccounts.has(uidStr)) throw new Error('account logged out');
+    const gen = this.genOf(uidStr);
     return this.enqueueWrite(ownerUid, async () => {
+      if (this.isLoggedOut(uidStr, gen)) throw new Error('account logged out');
       const key = await this.findArchiveKey(ownerUid);
-      if (!key) throw new Error('no archive key');
+      if (!key || this.isLoggedOut(uidStr, gen)) throw new Error('no archive key');
       const sealed = sealStoreBlob(key, name, ownerUid, undefined, utf8Encode(text));
       await this.backend.setMeta(ownerUid, name, toBase64(sealed));
     });
@@ -1039,10 +1100,11 @@ export class SpiderArchiveStore {
 
   /** Undefined if there is none; throws if it cannot be opened, so that nobody writes over it. */
   async getSecretText(ownerUid: bigint, name: string): Promise<string | undefined> {
+    if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid.toString())) return undefined;
     const key = await this.findArchiveKey(ownerUid);
-    if (!key) return undefined;
+    if (!key || this.forgottenAccounts.has(ownerUid.toString())) return undefined;
     const sealed = await this.backend.getMeta(ownerUid, name);
-    if (!sealed) return undefined;
+    if (!sealed || this.forgottenAccounts.has(ownerUid.toString())) return undefined;
     const plain = openStoreBlob(key, name, ownerUid, undefined, fromBase64(sealed));
     if (!plain) throw new Error(`cannot open ${name}`);
     return utf8Decode(plain);
@@ -1073,22 +1135,38 @@ export class SpiderArchiveStore {
 
   /** Serialises an external storage operation (e.g. v2 commitBatch) onto this account's FIFO queue. */
   enqueueAccountOp<T>(ownerUid: bigint, task: () => Promise<T>): Promise<T> {
-    return this.enqueueWrite(ownerUid, task);
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || this.forgottenAccounts.has(uidStr)) {
+      return Promise.reject(new Error('account logged out'));
+    }
+    const gen = this.genOf(uidStr);
+    return this.enqueueWrite(ownerUid, async () => {
+      if (this.isLoggedOut(uidStr, gen)) throw new Error('account logged out');
+      return task();
+    });
   }
 
   /** Ensures and returns this account's 32-byte DPAPI archive key. */
   async ensureArchiveKey(ownerUid: bigint): Promise<Uint8Array> {
-    return this.getOrCreateKey(ownerUid);
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || this.forgottenAccounts.has(uidStr)) {
+      throw new Error('account logged out');
+    }
+    return this.getOrCreateKey(ownerUid, this.genOf(uidStr));
   }
 
   /** Returns the archive key without creating one, so that it is safe in a window that does not own the account. */
   async findArchiveKey(ownerUid: bigint): Promise<Uint8Array | undefined> {
-    return this.keyCache.get(ownerUid.toString()) ?? this.readKey(ownerUid);
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || this.forgottenAccounts.has(uidStr)) return undefined;
+    return this.keyCache.get(uidStr) ?? this.readKey(ownerUid, this.genOf(uidStr));
   }
 
   /** Returns the cached archive key synchronously (undefined until loadAccount/ensureArchiveKey runs). */
   getArchiveKeySync(ownerUid: bigint): Uint8Array | undefined {
-    return this.keyCache.get(ownerUid.toString());
+    const uidStr = ownerUid.toString();
+    if (this.forgottenAccounts.has(uidStr)) return undefined;
+    return this.keyCache.get(uidStr);
   }
 
   /** Applies archive records already committed atomically by SpiderV2Store into the hot RAM cache. */
@@ -1096,6 +1174,7 @@ export class SpiderArchiveStore {
     ownerUid: bigint,
     added: ReadonlyArray<{ record: SpiderArchiveRecord; replacesWireHex?: string }>,
   ): void {
+    if (this.forgottenAccounts.has(ownerUid.toString())) return;
     const m = this.memOf(ownerUid);
     for (const { record, replacesWireHex } of added) {
       const wireHex = toHex(record.wireId);
@@ -1140,38 +1219,57 @@ export class SpiderArchiveStore {
     return !this.hasKeyError(ownerUid) && !this.hasWriteError(ownerUid);
   }
 
-  private async readKey(ownerUid: bigint): Promise<Uint8Array | undefined> {
+  private async readKey(ownerUid: bigint, expectedGen?: number): Promise<Uint8Array | undefined> {
     const uidStr = ownerUid.toString();
+    const gen = expectedGen ?? this.genOf(uidStr);
+    if (this.isLoggedOut(uidStr, gen)) return undefined;
     let errorText = 'Не удалось получить доступ к ключу локального архива.';
     try {
       const rawB64 = await this.secureStore.load(`${KEY_PREFIX}${uidStr}`);
+      if (this.isLoggedOut(uidStr, gen)) return undefined;
       if (rawB64 === undefined) return undefined;
       errorText = 'Не удалось расшифровать ключ локального архива.';
       const key = fromBase64(rawB64);
       if (key.length !== ARCHIVE_KEY_BYTES) throw new Error('corrupt archive key');
+      if (this.isLoggedOut(uidStr, gen)) return undefined;
       this.keyCache.set(uidStr, key);
       this.keyErrors.delete(uidStr);
       return key;
     } catch (err) {
-      this.keyErrors.set(uidStr, errorText);
+      if (!this.isLoggedOut(uidStr, gen)) {
+        this.keyErrors.set(uidStr, errorText);
+      }
       throw err;
     }
   }
 
-  private async getOrCreateKey(ownerUid: bigint): Promise<Uint8Array> {
+  private async getOrCreateKey(ownerUid: bigint, expectedGen?: number): Promise<Uint8Array> {
+    const uidStr = ownerUid.toString();
+    const gen = expectedGen ?? this.genOf(uidStr);
+    if (this.isLoggedOut(uidStr, gen)) throw new Error('account logged out');
     const existing = await this.findArchiveKey(ownerUid);
+    if (this.isLoggedOut(uidStr, gen)) throw new Error('account logged out');
     if (existing) return existing;
-    return this.createKey(ownerUid);
+    return this.createKey(ownerUid, gen);
   }
 
-  private async createKey(ownerUid: bigint): Promise<Uint8Array> {
+  private async createKey(ownerUid: bigint, expectedGen?: number): Promise<Uint8Array> {
     const uidStr = ownerUid.toString();
+    const gen = expectedGen ?? this.genOf(uidStr);
+    if (this.isLoggedOut(uidStr, gen)) throw new Error('account logged out');
     const fresh = randomBytes(ARCHIVE_KEY_BYTES);
     try {
       await this.secureStore.save(`${KEY_PREFIX}${uidStr}`, toBase64(fresh));
     } catch (err) {
-      this.keyErrors.set(uidStr, 'Не удалось получить доступ к ключу локального архива.');
+      if (!this.isLoggedOut(uidStr, gen)) {
+        this.keyErrors.set(uidStr, 'Не удалось получить доступ к ключу локального архива.');
+      }
       throw err;
+    }
+    if (this.isLoggedOut(uidStr, gen)) {
+      fresh.fill(0);
+      await this.secureStore.remove(`${KEY_PREFIX}${uidStr}`).catch(() => undefined);
+      throw new Error('account logged out');
     }
     this.keyCache.set(uidStr, fresh);
     this.keyErrors.delete(uidStr);
@@ -1200,19 +1298,23 @@ export class SpiderArchiveStore {
 
   private async loadAccountOnce(ownerUid: bigint, isReadOnly: boolean): Promise<void> {
     const uidStr = ownerUid.toString();
-    if (ownerUid === 0n || this.loadedAccounts.has(uidStr)) return undefined;
+    if (ownerUid === 0n || this.forgottenAccounts.has(uidStr) || this.loadedAccounts.has(uidStr)) return undefined;
     const existing = this.loadPromises.get(uidStr);
     if (existing) return existing;
+    const gen = this.genOf(uidStr);
     const promise = this.enqueueWrite(ownerUid, async () => {
+      if (this.isLoggedOut(uidStr, gen)) return;
       let key: Uint8Array | undefined;
       try {
-        key = isReadOnly ? await this.findArchiveKey(ownerUid) : await this.getOrCreateKey(ownerUid);
+        key = isReadOnly ? await this.findArchiveKey(ownerUid) : await this.getOrCreateKey(ownerUid, gen);
       } catch {
         // Error is recorded in keyErrors so UI surfaces it and key pruning stays blocked.
       }
-      if (key) await this.loadAccountLocked(ownerUid, key, isReadOnly);
+      if (key && !this.isLoggedOut(uidStr, gen)) await this.loadAccountLocked(ownerUid, key, isReadOnly, gen);
     }).finally(() => {
-      this.loadPromises.delete(uidStr);
+      if (this.loadPromises.get(uidStr) === promise) {
+        this.loadPromises.delete(uidStr);
+      }
     });
     this.loadPromises.set(uidStr, promise);
     return promise;
@@ -1220,16 +1322,22 @@ export class SpiderArchiveStore {
 
   /** Rereads the archive key, records and backfill flags. The previous state stays when the disk cannot be read. */
   async reloadAccount(ownerUid: bigint, isReadOnly = false): Promise<void> {
-    if (ownerUid === 0n) return undefined;
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || this.forgottenAccounts.has(uidStr)) return undefined;
+    const gen = this.genOf(uidStr);
     return this.enqueueWrite(ownerUid, async () => {
-      const key = await this.readKey(ownerUid) ?? (isReadOnly ? undefined : await this.createKey(ownerUid));
-      if (key) await this.loadAccountLocked(ownerUid, key, isReadOnly);
+      if (this.isLoggedOut(uidStr, gen)) return;
+      const key = await this.readKey(ownerUid, gen) ?? (isReadOnly ? undefined : await this.createKey(ownerUid, gen));
+      if (key && !this.isLoggedOut(uidStr, gen)) await this.loadAccountLocked(ownerUid, key, isReadOnly, gen);
     });
   }
 
-  private async loadAccountLocked(ownerUid: bigint, key: Uint8Array, isReadOnly: boolean): Promise<void> {
+  private async loadAccountLocked(ownerUid: bigint, key: Uint8Array, isReadOnly: boolean, expectedGen?: number): Promise<void> {
     const uidStr = ownerUid.toString();
+    const gen = expectedGen ?? this.genOf(uidStr);
+    if (this.isLoggedOut(uidStr, gen)) return;
     const rows = await this.backend.getAllRows(ownerUid);
+    if (this.isLoggedOut(uidStr, gen)) return;
     const mem = new Map<string, SpiderArchiveRecord>();
     for (const row of rows) {
       const wireId = fromHex(row.wireHex);
@@ -1240,13 +1348,16 @@ export class SpiderArchiveStore {
       }
     }
     const states = await this.backend.getAllBackfillStates(ownerUid);
+    if (this.isLoggedOut(uidStr, gen)) return;
     const doneSet = new Set<string>();
     const backfillFixed = await this.backend.getMeta(ownerUid, 'backfill_v2_fixed');
+    if (this.isLoggedOut(uidStr, gen)) return;
     if (backfillFixed !== '1' && !isReadOnly) {
       // One-time migration: older Desktop builds could mark backfill complete without
       // paging GetHistory; reset existing markers once so 90-day backfill runs cleanly.
       const nowSec = Math.floor(Date.now() / 1000);
       for (const st of states) {
+        if (this.isLoggedOut(uidStr, gen)) return;
         if (st.done || st.minMid > 0) {
           await this.backend.setBackfillState(ownerUid, {
             dialogId: st.dialogId,
@@ -1256,13 +1367,16 @@ export class SpiderArchiveStore {
           });
         }
       }
+      if (this.isLoggedOut(uidStr, gen)) return;
       await this.backend.setMeta(ownerUid, 'backfill_complete', '0');
+      if (this.isLoggedOut(uidStr, gen)) return;
       await this.backend.setMeta(ownerUid, 'backfill_v2_fixed', '1');
     } else if (backfillFixed === '1') {
       for (const st of states) {
         if (st.done) doneSet.add(st.dialogId);
       }
     }
+    if (this.isLoggedOut(uidStr, gen)) return;
     this.memCache.set(uidStr, mem);
     this.completedDialogs.set(uidStr, doneSet);
     this.loadedAccounts.add(uidStr);
@@ -1278,38 +1392,46 @@ export class SpiderArchiveStore {
   }
 
   async get(ownerUid: bigint, wireHex: string): Promise<SpiderArchiveRecord | undefined> {
+    if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid.toString())) return undefined;
     const pending = this.writeChains.get(ownerUid.toString());
     if (pending) await pending;
     return this.getUnlocked(ownerUid, wireHex);
   }
 
   private async getUnlocked(ownerUid: bigint, wireHex: string): Promise<SpiderArchiveRecord | undefined> {
+    const uidStr = ownerUid.toString();
+    if (this.forgottenAccounts.has(uidStr)) return undefined;
     const cached = this.getSync(ownerUid, wireHex);
     if (cached) return cached;
+    const gen = this.genOf(uidStr);
     const key = await this.findArchiveKey(ownerUid);
-    const row = key && await this.backend.getRow(ownerUid, wireHex);
-    if (!row) return undefined;
+    if (!key || this.isLoggedOut(uidStr, gen)) return undefined;
+    const row = await this.backend.getRow(ownerUid, wireHex);
+    if (!row || this.isLoggedOut(uidStr, gen)) return undefined;
     const wireId = fromHex(wireHex);
     if (!wireId || wireId.length !== ARCHIVE_WIRE_ID_BYTES) return undefined;
     const rec = openArchiveRecord(key, ownerUid, wireId, row.blob);
-    if (rec) {
+    if (rec && !this.isLoggedOut(uidStr, gen)) {
       this.memOf(ownerUid).set(wireHex, rec);
     }
     return rec;
   }
 
   async findByDialogMsg(ownerUid: bigint, dialogId: bigint, msgId: number): Promise<SpiderArchiveRecord | undefined> {
-    if (ownerUid === 0n || dialogId === 0n || msgId <= 0) return undefined;
-    const pending = this.writeChains.get(ownerUid.toString());
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || dialogId === 0n || msgId <= 0 || this.forgottenAccounts.has(uidStr)) return undefined;
+    const pending = this.writeChains.get(uidStr);
     if (pending) await pending;
-    const m = this.memCache.get(ownerUid.toString());
+    if (this.forgottenAccounts.has(uidStr)) return undefined;
+    const m = this.memCache.get(uidStr);
     if (m) {
       for (const rec of m.values()) {
         if (rec.dialogId === dialogId && rec.msgId === msgId) return rec;
       }
     }
     await this.loadAccountReadOnly(ownerUid);
-    const loaded = this.memCache.get(ownerUid.toString());
+    if (this.forgottenAccounts.has(uidStr)) return undefined;
+    const loaded = this.memCache.get(uidStr);
     if (loaded) {
       for (const rec of loaded.values()) {
         if (rec.dialogId === dialogId && rec.msgId === msgId) return rec;
@@ -1319,13 +1441,24 @@ export class SpiderArchiveStore {
   }
 
   async put(ownerUid: bigint, record: SpiderArchiveRecord, opts?: { replacesWireHex?: string }): Promise<void> {
-    if (ownerUid === 0n || record.wireId.length !== ARCHIVE_WIRE_ID_BYTES) return;
-    return this.enqueueWrite(ownerUid, () => this.putUnlocked(ownerUid, record, opts?.replacesWireHex));
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || record.wireId.length !== ARCHIVE_WIRE_ID_BYTES || this.forgottenAccounts.has(uidStr)) return;
+    const gen = this.genOf(uidStr);
+    return this.enqueueWrite(ownerUid, () => this.putUnlocked(ownerUid, record, opts?.replacesWireHex, gen));
   }
 
-  private async putUnlocked(ownerUid: bigint, record: SpiderArchiveRecord, replacesWireHex?: string): Promise<void> {
+  private async putUnlocked(
+    ownerUid: bigint,
+    record: SpiderArchiveRecord,
+    replacesWireHex?: string,
+    expectedGen?: number,
+  ): Promise<void> {
+    const uidStr = ownerUid.toString();
+    const gen = expectedGen ?? this.genOf(uidStr);
+    if (this.isLoggedOut(uidStr, gen)) return;
     try {
-      const key = await this.getOrCreateKey(ownerUid);
+      const key = await this.getOrCreateKey(ownerUid, gen);
+      if (this.isLoggedOut(uidStr, gen)) return;
       const wireHex = toHex(record.wireId);
       if (record.msgId > 0 && this.hasNewerEditSync(ownerUid, record.dialogId, record.msgId, record.editDate)) {
         return;
@@ -1344,6 +1477,7 @@ export class SpiderArchiveStore {
         blob,
       };
       await this.backend.putRow(ownerUid, row, record.msgId > 0, normReplace);
+      if (this.isLoggedOut(uidStr, gen)) return;
       const m = this.memOf(ownerUid);
       if (normReplace) {
         m.delete(normReplace);
@@ -1356,18 +1490,22 @@ export class SpiderArchiveStore {
         }
       }
       m.set(wireHex, record);
-      this.writeErrors.delete(ownerUid.toString());
+      this.writeErrors.delete(uidStr);
     } catch (err) {
+      if (this.isLoggedOut(uidStr, gen)) return;
       this.reportWriteError(ownerUid, err);
       throw err;
     }
   }
 
   async updateMsgId(ownerUid: bigint, wireHex: string, dialogId: bigint, msgId: number): Promise<void> {
-    if (ownerUid === 0n || msgId <= 0) return;
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || msgId <= 0 || this.forgottenAccounts.has(uidStr)) return;
+    const gen = this.genOf(uidStr);
     return this.enqueueWrite(ownerUid, async () => {
+      if (this.isLoggedOut(uidStr, gen)) return;
       const existing = await this.getUnlocked(ownerUid, wireHex);
-      if (!existing) return;
+      if (!existing || this.isLoggedOut(uidStr, gen)) return;
       if (existing.msgId === msgId && (existing.flags & ARCHIVE_FLAG_RELAY_ONLY) === 0 && existing.dialogId === dialogId) return;
       const updated: SpiderArchiveRecord = {
         ...existing,
@@ -1376,30 +1514,37 @@ export class SpiderArchiveStore {
         flags: existing.flags & ~ARCHIVE_FLAG_RELAY_ONLY,
         lockKind: existing.lockKind === ARCHIVE_LOCK_RELAY_ONLY ? ARCHIVE_LOCK_TELEGRAM : existing.lockKind,
       };
-      await this.putUnlocked(ownerUid, updated);
+      await this.putUnlocked(ownerUid, updated, undefined, gen);
     });
   }
 
   /** My message for later has gone out from the mailbox server, which only its author's devices archive beforehand. */
   async markRelayOnly(ownerUid: bigint, wireHex: string, date: number): Promise<void> {
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || this.forgottenAccounts.has(uidStr)) return;
+    const gen = this.genOf(uidStr);
     return this.enqueueWrite(ownerUid, async () => {
+      if (this.isLoggedOut(uidStr, gen)) return;
       const existing = await this.getUnlocked(ownerUid, wireHex);
-      if (!existing || existing.msgId > 0) return;
+      if (!existing || existing.msgId > 0 || this.isLoggedOut(uidStr, gen)) return;
       await this.putUnlocked(ownerUid, {
         ...existing,
         date,
         flags: existing.flags | ARCHIVE_FLAG_RELAY_ONLY,
         lockKind: existing.lockKind === ARCHIVE_LOCK_TELEGRAM ? ARCHIVE_LOCK_RELAY_ONLY : existing.lockKind,
-      });
+      }, undefined, gen);
     });
   }
 
   async deleteByWireHexes(ownerUid: bigint, wireHexes: string[]): Promise<void> {
-    if (ownerUid === 0n || wireHexes.length === 0) return;
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || wireHexes.length === 0 || this.forgottenAccounts.has(uidStr)) return;
+    const gen = this.genOf(uidStr);
     return this.enqueueWrite(ownerUid, async () => {
+      if (this.isLoggedOut(uidStr, gen)) return;
       await this.backend.deleteByWireHexes(ownerUid, wireHexes);
       await this.backend.deleteMediaBlobs(ownerUid, wireHexes);
-      const m = this.memCache.get(ownerUid.toString());
+      const m = this.memCache.get(uidStr);
       if (m) {
         for (const h of wireHexes) m.delete(h);
       }
@@ -1407,11 +1552,14 @@ export class SpiderArchiveStore {
   }
 
   async deleteByMsgIds(ownerUid: bigint, dialogId: bigint | undefined, msgIds: number[]): Promise<void> {
-    if (ownerUid === 0n || msgIds.length === 0) return;
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || msgIds.length === 0 || this.forgottenAccounts.has(uidStr)) return;
+    const gen = this.genOf(uidStr);
     return this.enqueueWrite(ownerUid, async () => {
+      if (this.isLoggedOut(uidStr, gen)) return;
       const toDropFiles: string[] = [];
       const toDeleteKeys: string[] = [];
-      const m = this.memCache.get(ownerUid.toString());
+      const m = this.memCache.get(uidStr);
       if (m) {
         const set = new Set(msgIds);
         for (const [k, v] of m.entries()) {
@@ -1537,24 +1685,29 @@ export class SpiderArchiveStore {
     mimeType: string,
     data: Uint8Array,
   ): Promise<void> {
-    if (ownerUid === 0n || !wireHex || data.length === 0) return;
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || !wireHex || data.length === 0 || this.forgottenAccounts.has(uidStr)) return;
+    const gen = this.genOf(uidStr);
     return this.enqueueWrite(ownerUid, async () => {
-      const key = await this.getOrCreateKey(ownerUid);
+      if (this.isLoggedOut(uidStr, gen)) return;
+      const key = await this.getOrCreateKey(ownerUid, gen);
+      if (this.isLoggedOut(uidStr, gen)) return;
       const sealed = sealArchiveMediaBlob(key, ownerUid, wireHex, name, mimeType, data);
       await this.backend.putMediaBlob(ownerUid, wireHex, sealed);
     });
   }
 
   async getMediaFile(ownerUid: bigint, wireHex: string): Promise<DecryptedArchiveMedia | undefined> {
-    if (ownerUid === 0n || !wireHex) return undefined;
+    if (ownerUid === 0n || !wireHex || this.forgottenAccounts.has(ownerUid.toString())) return undefined;
     const sealed = await this.backend.getMediaBlob(ownerUid, wireHex);
-    if (!sealed) return undefined;
-    const key = await this.getOrCreateKey(ownerUid);
+    if (!sealed || this.forgottenAccounts.has(ownerUid.toString())) return undefined;
+    const key = await this.findArchiveKey(ownerUid);
+    if (!key) return undefined;
     return openArchiveMediaBlob(key, ownerUid, wireHex, sealed);
   }
 
   async hasMediaFile(ownerUid: bigint, wireHex: string): Promise<boolean> {
-    if (ownerUid === 0n || !wireHex) return false;
+    if (ownerUid === 0n || !wireHex || this.forgottenAccounts.has(ownerUid.toString())) return false;
     return this.backend.hasMediaBlob(ownerUid, wireHex);
   }
 
@@ -1562,7 +1715,9 @@ export class SpiderArchiveStore {
     ownerUid: bigint,
     opts?: { dialogId?: bigint; sinceUnix?: number; excludedDialogs?: Set<bigint> },
   ): Promise<SpiderArchiveRecord[]> {
+    if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid.toString())) return [];
     await this.loadAccountReadOnly(ownerUid);
+    if (this.forgottenAccounts.has(ownerUid.toString())) return [];
     const m = this.memOf(ownerUid);
     const out: SpiderArchiveRecord[] = [];
     const waiting = this.waitingWires(ownerUid);
@@ -1579,15 +1734,19 @@ export class SpiderArchiveStore {
 
   /** Atomic transactional merge-import without overwriting existing records. Throws on storage/key errors. */
   async importRecordsAtomic(ownerUid: bigint, records: readonly SpiderArchiveRecord[]): Promise<number> {
-    if (ownerUid === 0n) {
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || this.forgottenAccounts.has(uidStr)) {
       throw new Error('account inactive');
     }
     if (records.length === 0) {
       if (this.hasKeyError(ownerUid)) throw new Error('archive key unavailable');
       return 0;
     }
+    const gen = this.genOf(uidStr);
     return this.enqueueWrite(ownerUid, async () => {
-      const key = await this.getOrCreateKey(ownerUid);
+      if (this.isLoggedOut(uidStr, gen)) throw new Error('account inactive');
+      const key = await this.getOrCreateKey(ownerUid, gen);
+      if (this.isLoggedOut(uidStr, gen)) throw new Error('account inactive');
       const rows: StoredArchiveRow[] = [];
       const byHex = new Map<string, SpiderArchiveRecord>();
       for (const r of records) {
@@ -1608,6 +1767,7 @@ export class SpiderArchiveStore {
         });
       }
       const added = await this.backend.importRowsAtomic(ownerUid, rows);
+      if (this.isLoggedOut(uidStr, gen)) return 0;
       const m = this.memOf(ownerUid);
       for (const [hex, rec] of byHex.entries()) {
         if (!m.has(hex)) {
@@ -1619,11 +1779,16 @@ export class SpiderArchiveStore {
   }
 
   async isRelayPlaced(ownerUid: bigint, wireHex: string): Promise<boolean> {
+    if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid.toString())) return false;
     return (await this.backend.getMeta(ownerUid, `placed_relay_${wireHex}`)) === '1';
   }
 
   async markRelayPlaced(ownerUid: bigint, wireHex: string): Promise<void> {
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || this.forgottenAccounts.has(uidStr)) return;
+    const gen = this.genOf(uidStr);
     return this.enqueueWrite(ownerUid, async () => {
+      if (this.isLoggedOut(uidStr, gen)) return;
       await this.backend.setMeta(ownerUid, `placed_relay_${wireHex}`, '1');
     });
   }
@@ -1644,13 +1809,18 @@ export class SpiderArchiveStore {
   }
 
   async getBackfillState(ownerUid: bigint, dialogId: bigint): Promise<BackfillDialogState | undefined> {
+    if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid.toString())) return undefined;
     return this.backend.getBackfillState(ownerUid, dialogId);
   }
 
   async setBackfillState(ownerUid: bigint, state: BackfillDialogState): Promise<void> {
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || this.forgottenAccounts.has(uidStr)) return;
+    const gen = this.genOf(uidStr);
     return this.enqueueWrite(ownerUid, async () => {
+      if (this.isLoggedOut(uidStr, gen)) return;
       await this.backend.setBackfillState(ownerUid, state);
-      const uidStr = ownerUid.toString();
+      if (this.isLoggedOut(uidStr, gen)) return;
       let doneSet = this.completedDialogs.get(uidStr);
       if (!doneSet) {
         doneSet = new Set();
@@ -1671,7 +1841,11 @@ export class SpiderArchiveStore {
   }
 
   async setBackfillComplete(ownerUid: bigint, done: boolean): Promise<void> {
+    const uidStr = ownerUid.toString();
+    if (ownerUid === 0n || this.forgottenAccounts.has(uidStr)) return;
+    const gen = this.genOf(uidStr);
     return this.enqueueWrite(ownerUid, async () => {
+      if (this.isLoggedOut(uidStr, gen)) return;
       await this.backend.setMeta(ownerUid, 'backfill_complete', done ? '1' : '0');
     });
   }
@@ -1679,8 +1853,12 @@ export class SpiderArchiveStore {
   /** Logout wipe: erases IndexedDB archive database (incl. encrypted restored files) and DPAPI archive key. */
   async forgetAccount(ownerUid: bigint): Promise<void> {
     if (ownerUid === 0n) return;
-    return this.enqueueWrite(ownerUid, async () => {
-      const uidStr = ownerUid.toString();
+    const uidStr = ownerUid.toString();
+    const wipeGen = this.genOf(uidStr) + 1;
+    this.accountGen.set(uidStr, wipeGen);
+    this.forgottenAccounts.add(uidStr);
+
+    const clearMemory = () => {
       const key = this.keyCache.get(uidStr);
       if (key) {
         key.fill(0);
@@ -1691,8 +1869,26 @@ export class SpiderArchiveStore {
       this.keyErrors.delete(uidStr);
       this.writeErrors.delete(uidStr);
       this.loadedAccounts.delete(uidStr);
-      await this.backend.wipeAccount(ownerUid);
-      await this.secureStore.remove(`${KEY_PREFIX}${uidStr}`);
-    });
+      this.loadPromises.delete(uidStr);
+    };
+
+    clearMemory();
+    const prev = this.writeChains.get(uidStr);
+    this.writeChains.delete(uidStr);
+    const drained = prev ? await waitForWithTimeout(prev, this.forgetDrainTimeoutMs) : true;
+
+    clearMemory();
+    await this.backend.wipeAccount(ownerUid);
+    await this.secureStore.remove(`${KEY_PREFIX}${uidStr}`);
+
+    if (!drained && prev) {
+      void prev.finally(() => {
+        if (this.genOf(uidStr) === wipeGen && this.forgottenAccounts.has(uidStr)) {
+          clearMemory();
+          void this.backend.wipeAccount(ownerUid).catch(() => undefined);
+          void this.secureStore.remove(`${KEY_PREFIX}${uidStr}`).catch(() => undefined);
+        }
+      });
+    }
   }
 }

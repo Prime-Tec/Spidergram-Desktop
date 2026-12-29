@@ -565,7 +565,10 @@ export class SpidergramDesktopRuntime {
   private relayFractionalSeq = 1;
   /** Decrypted blob URLs cache */
   private readonly decryptedMediaCache = new Map<string, { blob: Blob; mimeType: string }>();
+  private backupInitialTimer: ReturnType<typeof setTimeout> | undefined;
   private backupSchedulerTimer: ReturnType<typeof setInterval> | undefined;
+  private readonly backfillTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly forgottenAccounts = new Set<string>();
   private readonly pendingBackupDeliveries = new Map<number, {
     resolve: (serverId: number | undefined) => void;
     timer: ReturnType<typeof setTimeout>;
@@ -608,6 +611,14 @@ export class SpidergramDesktopRuntime {
 
   setPartCipherLimitForTests(bytes: bigint): void {
     this.partCipherLimitBytes = bytes > 0n ? bytes : DEFAULT_PART_CIPHER_LIMIT;
+  }
+
+  setForgetDrainTimeoutForTest(ms: number): void {
+    this.v2.setForgetDrainTimeoutForTest(ms);
+    this.archive.setForgetDrainTimeoutForTest(ms);
+    this.auto.setForgetDrainTimeoutForTest(ms);
+    this.noCopy.setForgetDrainTimeoutForTest(ms);
+    this.securityPrefs.setForgetDrainTimeoutForTest(ms);
   }
 
   constructor(
@@ -1407,30 +1418,33 @@ export class SpidergramDesktopRuntime {
   }
 
   private async startLeaderServices(ownerUid: bigint): Promise<void> {
+    const uidStr = ownerUid.toString();
     await this.ensureLoaded();
+    if (ownerUid !== this.currentUserId || this.forgottenAccounts.has(uidStr) || !this.v2.isLeader(ownerUid)) return;
     await Promise.all([
       this.auto.ensureIdentity(ownerUid),
       this.circle.ensureIdentity(ownerUid),
       this.archive.loadAccount(ownerUid),
       this.backup.loadAccount(ownerUid),
     ]);
+    if (ownerUid !== this.currentUserId || this.forgottenAccounts.has(uidStr) || !this.v2.isLeader(ownerUid)) return;
     if (isTauriRuntime()) {
       const curBk = this.backup.getSettings(ownerUid);
       if (!curBk.folderName) {
         const defDir = await getDefaultBackupDir();
-        if (defDir) {
+        if (defDir && ownerUid === this.currentUserId && !this.forgottenAccounts.has(uidStr)) {
           curBk.folderName = defDir;
           await this.backup.saveSettings(ownerUid, curBk);
         }
       }
     }
-    if (ownerUid !== this.currentUserId || !this.v2.isLeader(ownerUid)) return;
+    if (ownerUid !== this.currentUserId || this.forgottenAccounts.has(uidStr) || !this.v2.isLeader(ownerUid)) return;
     this.startBackupScheduler(ownerUid);
     this.relay.setContext({ ownerUid, telegramConnected: this.telegramConnected });
     await this.later.start(ownerUid);
-    if (ownerUid !== this.currentUserId || !this.v2.isLeader(ownerUid)) return;
+    if (ownerUid !== this.currentUserId || this.forgottenAccounts.has(uidStr) || !this.v2.isLeader(ownerUid)) return;
     await this.relay.reload().catch(() => undefined);
-    if (ownerUid !== this.currentUserId || !this.v2.isLeader(ownerUid)) return;
+    if (ownerUid !== this.currentUserId || this.forgottenAccounts.has(uidStr) || !this.v2.isLeader(ownerUid)) return;
     this.relay.start();
     this.circle.startPolling(ownerUid, false);
     this.scheduleArchiveBackfill(ownerUid);
@@ -1455,12 +1469,22 @@ export class SpidergramDesktopRuntime {
       return;
     }
     if (next <= 0n || next === this.currentUserId) return;
+    this.forgottenAccounts.delete(next.toString());
+    this.archive.allowAccount(next);
+    this.v2.allowAccount(next);
+    this.auto.allowAccount(next);
+    this.noCopy.allowAccount(next);
+    this.securityPrefs.allowAccount(next);
+    this.relay.allowAccount(next);
+    this.backup.allowAccount(next);
     this.currentUserId = next;
     this.later.stop();
     this.leaderServicesActivated.clear();
     this.ensureStateSyncChannel(next);
     void this.ensureLoaded().then(async () => {
+      if (this.currentUserId !== next || this.forgottenAccounts.has(next.toString())) return;
       await this.v2.ensureAccountLoaded(next);
+      if (this.currentUserId !== next || this.forgottenAccounts.has(next.toString())) return;
       if (this.v2.isLeader(next)) {
         await this.activateLeaderServicesForAccount(next);
       } else {
@@ -1471,8 +1495,9 @@ export class SpidergramDesktopRuntime {
 
   private startBackupScheduler(ownerUid: bigint): void {
     this.stopBackupScheduler();
-    if (ownerUid === 0n) return;
-    setTimeout(() => {
+    if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid.toString())) return;
+    this.backupInitialTimer = setTimeout(() => {
+      this.backupInitialTimer = undefined;
       void this.checkScheduledBackup();
     }, 15_000);
     this.backupSchedulerTimer = setInterval(() => {
@@ -1481,6 +1506,10 @@ export class SpidergramDesktopRuntime {
   }
 
   private stopBackupScheduler(): void {
+    if (this.backupInitialTimer !== undefined) {
+      clearTimeout(this.backupInitialTimer);
+      this.backupInitialTimer = undefined;
+    }
     if (this.backupSchedulerTimer !== undefined) {
       clearInterval(this.backupSchedulerTimer);
       this.backupSchedulerTimer = undefined;
@@ -1489,8 +1518,9 @@ export class SpidergramDesktopRuntime {
 
   async checkScheduledBackup(): Promise<BackupCreateResult | undefined> {
     const uid = this.currentUserId;
-    if (uid === 0n) return undefined;
+    if (uid === 0n || this.forgottenAccounts.has(uid.toString())) return undefined;
     await this.ensureLoaded();
+    if (this.currentUserId !== uid || this.forgottenAccounts.has(uid.toString())) return undefined;
     if (!this.backup.isDueForScheduledBackup(uid)) return undefined;
     const s = this.backup.getSettings(uid);
     if (s.destination === 'saved_messages' && (!this.telegramConnected || !this.rawCallApi)) {
@@ -1503,27 +1533,51 @@ export class SpidergramDesktopRuntime {
   async forgetAccount(ownerUid?: bigint): Promise<void> {
     const uid = ownerUid ?? this.currentUserId;
     if (uid === 0n) return;
+    const uidStr = uid.toString();
+
+    // Mark the account logged out and stop all queues/timers synchronously before awaiting any storage wipe.
+    this.forgottenAccounts.add(uidStr);
+    if (uid === this.currentUserId) {
+      this.currentUserId = 0n;
+    }
+    this.archive.markAccountForgotten(uid);
     this.stopBackupScheduler();
+    const backfillTimer = this.backfillTimers.get(uidStr);
+    if (backfillTimer !== undefined) {
+      clearTimeout(backfillTimer);
+      this.backfillTimers.delete(uidStr);
+    }
     for (const pending of this.pendingBackupDeliveries.values()) {
       clearTimeout(pending.timer);
       pending.resolve(undefined);
     }
     this.pendingBackupDeliveries.clear();
-    this.probedSavedBackupAccounts.delete(uid.toString());
-    this.backfillRunning.delete(uid.toString());
+    this.probedSavedBackupAccounts.delete(uidStr);
+    this.backfillRunning.delete(uidStr);
+    this.leaderServicesActivated.delete(uidStr);
     this.later.stop();
     this.unwanted.clear();
     this.relay.stop();
     this.circle.stopPolling();
     this.avatars.clear();
-    // Drain and wipe v2 runtime & pre-keys BEFORE archive.forgetAccount deletes the IndexedDB database!
     this.closeSyncChannels(uid);
+
     const errors: Error[] = [];
-    for (const store of [this.v2, this.archive, this.backup, this.auto, this.noCopy, this.securityPrefs]) {
-      // A failure in one store must not leave the secrets of the others on the disk
-      await store.forgetAccount(uid).catch((err: Error) => errors.push(err));
-    }
-    this.leaderServicesActivated.delete(uid.toString());
+    // Drain and wipe v2 runtime & pre-keys BEFORE archive.forgetAccount deletes the IndexedDB database,
+    // while wiping the other independent account stores concurrently so logout never waits on long tasks.
+    const v2ThenArchive = async () => {
+      await this.v2.forgetAccount(uid).catch((err: Error) => errors.push(err));
+      await this.archive.forgetAccount(uid).catch((err: Error) => errors.push(err));
+    };
+    await Promise.all([
+      v2ThenArchive(),
+      this.relay.forgetAccount(uid).catch((err: Error) => errors.push(err)),
+      this.backup.forgetAccount(uid).catch((err: Error) => errors.push(err)),
+      this.auto.forgetAccount(uid).catch((err: Error) => errors.push(err)),
+      this.noCopy.forgetAccount(uid).catch((err: Error) => errors.push(err)),
+      this.securityPrefs.forgetAccount(uid).catch((err: Error) => errors.push(err)),
+    ]);
+
     this.outgoingIntentByMsgKey.clear();
     this.pendingV2SendsByDialog.clear();
     this.pendingUnknownMsgByWire.clear();
@@ -1533,9 +1587,6 @@ export class SpidergramDesktopRuntime {
     this.groupAdminsRefreshCooldownMs.clear();
     this.scheduledWarningByChat.clear();
     this.decryptedMediaCache.clear();
-    if (uid === this.currentUserId) {
-      this.currentUserId = 0n;
-    }
     this.msgMeta.clear();
     this.hiddenMessages.clear();
     this.mediaMeta.clear();
@@ -1545,7 +1596,6 @@ export class SpidergramDesktopRuntime {
     this.relayWireToUiId.clear();
     this.shownRelayWires.clear();
     this.inFlightRelayWires.clear();
-    this.decryptedMediaCache.clear();
     this.notifyUi();
     if (errors.length > 0) throw errors[0];
   }
@@ -1553,11 +1603,18 @@ export class SpidergramDesktopRuntime {
   /** Paced 90-day archive backfill over Telegram history (resumes across restarts). */
   scheduleArchiveBackfill(ownerUid: bigint): void {
     const uidStr = ownerUid.toString();
-    if (ownerUid === 0n || this.backfillRunning.has(uidStr)) return;
+    if (ownerUid === 0n || this.forgottenAccounts.has(uidStr) || this.currentUserId !== ownerUid
+      || this.backfillRunning.has(uidStr)) return;
     this.backfillRunning.add(uidStr);
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      this.backfillTimers.delete(uidStr);
+      if (this.currentUserId !== ownerUid || this.forgottenAccounts.has(uidStr)) {
+        this.backfillRunning.delete(uidStr);
+        return;
+      }
       void this.runArchiveBackfillLoop(ownerUid);
     }, 5000);
+    this.backfillTimers.set(uidStr, timer);
   }
 
   private async runArchiveBackfillLoop(ownerUid: bigint): Promise<void> {
@@ -8221,8 +8278,14 @@ export class SpidergramDesktopRuntime {
     return {
       now: () => this.v2.serverNowSeconds(),
       isTelegramDown: () => !this.telegramConnected,
-      load: (uid) => this.archive.getSecretText(uid, LATER_STORE_NAME),
-      save: (uid, text) => this.archive.putSecretText(uid, LATER_STORE_NAME, text),
+      load: (uid) => (this.forgottenAccounts.has(uid.toString())
+        ? Promise.resolve(undefined)
+        : this.archive.getSecretText(uid, LATER_STORE_NAME)),
+      save: (uid, text) => ((uid !== this.currentUserId
+        || this.forgottenAccounts.has(uid.toString())
+        || !this.v2.canWriteStores(uid))
+        ? Promise.reject(new Error('account logged out'))
+        : this.archive.putSecretText(uid, LATER_STORE_NAME, text)),
       ask: (request) => this.relay.ask(request),
       boxOf: (dialogId) => this.relay.activeSendTarget(this.currentUserId, dialogId)?.boxHex,
       sealItem: (e, box, wire, isRelayOnly) => {
@@ -8241,9 +8304,15 @@ export class SpidergramDesktopRuntime {
       },
       seal: async (e, plain, isMedia, tag) => {
         const ownerUid = this.currentUserId;
+        if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid.toString()) || !this.v2.canWriteStores(ownerUid)) {
+          throw new Error('account logged out');
+        }
         const dialogId = BigInt(e.dialogId);
         const topicId = BigInt(e.topicId);
         const sendMode = await this.resolveSendMode(ownerUid, chatIdOf(e), dialogId, topicId);
+        if (ownerUid !== this.currentUserId || this.forgottenAccounts.has(ownerUid.toString())) {
+          throw new Error('account logged out');
+        }
         if (sendMode.mode === 'plain') {
           throw new SpiderBlockedSendError('no_key', 'Spidergram: шифрование в этом чате выключено');
         }
@@ -8251,6 +8320,9 @@ export class SpidergramDesktopRuntime {
           ownerUid, sendMode, CONTEXT_MESSAGE, addLaterTag(fromBase64(plain), isMedia, tag), isMedia,
           { arcCtx: { dialogId, topicId, date: e.at, replyToMsgId: e.replyTo, out: true, channelState: 0 } },
         );
+        if (ownerUid !== this.currentUserId || this.forgottenAccounts.has(ownerUid.toString())) {
+          throw new Error('account logged out');
+        }
         if (!sealed.relayTarget) {
           throw new SpiderBlockedSendError('no_key', 'Spidergram: ключ шифрования для этого чата ещё не получен');
         }

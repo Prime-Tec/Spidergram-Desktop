@@ -255,7 +255,8 @@ export class SpiderLaterEngine {
   /** dialogId -> when Telegram's list was last asked for. */
   private readonly listed = new Map<string, number>();
   private timer: ReturnType<typeof setTimeout> | undefined;
-  private isRunning = false;
+  private sessionSeq = 0;
+  private runningSeq = 0;
   private isAgain = false;
   private localSeq = 0;
 
@@ -266,6 +267,7 @@ export class SpiderLaterEngine {
   /** Only the window that owns the account calls this. False if the archive cannot be opened. */
   async start(uid: bigint): Promise<boolean> {
     if (!await this.read(uid, false)) return false;
+    if (!this.isActive()) return false;
     for (const e of this.all()) {
       if (e.done || e.cancel === CANCEL_SERVER) continue;
       // The numbers of the last run may be given to other messages in this one
@@ -284,18 +286,20 @@ export class SpiderLaterEngine {
   /** For a window that does not own the account: what the owner has written. */
   async reload(uid: bigint): Promise<void> {
     if (this.state && !this.state.isReadOnly) return;
-    await this.read(uid, true);
+    if (!await this.read(uid, true)) return;
     this.host.changed();
   }
 
   private async read(uid: bigint, isReadOnly: boolean): Promise<boolean> {
     this.stop();
+    const seq = this.sessionSeq;
     let text: string | undefined;
     try {
       text = await this.host.load(uid);
     } catch {
       return false; // Telegram alone has the scheduled messages, and nobody writes over what cannot be read
     }
+    if (seq !== this.sessionSeq) return false;
     const entries = new Map<string, LaterEntry>();
     if (text) {
       for (const e of JSON.parse(text) as LaterEntry[]) entries.set(e.own, e);
@@ -306,9 +310,11 @@ export class SpiderLaterEngine {
   }
 
   stop(): void {
+    this.sessionSeq++;
     clearTimeout(this.timer);
     this.timer = undefined;
     this.state = undefined;
+    this.isAgain = false;
     this.listed.clear();
   }
 
@@ -338,7 +344,7 @@ export class SpiderLaterEngine {
     if (!state || state.isReadOnly) return false;
     try {
       await this.host.save(state.uid, JSON.stringify(Array.from(state.entries.values())));
-      return true;
+      return this.state === state;
     } catch {
       return false;
     }
@@ -505,12 +511,14 @@ export class SpiderLaterEngine {
 
   /** One after another: each version names those before it. */
   private reseal(e: LaterEntry, what: () => { plain: string; isMedia: boolean } | undefined): Promise<boolean> {
+    const state = this.state;
     const live = this.live(e);
     const job = live.sealing.then(async () => {
+      if (!state || state !== this.state) return false;
       const body = what();
       if (!body) return false;
       const sealed = await this.host.seal(e, body.plain, body.isMedia, tagOf(e));
-      if (e.done || e.cancel !== NOT_CANCELLED) return false;
+      if (state !== this.state || e.done || e.cancel !== NOT_CANCELLED) return false;
       e.before = laterVersions(e).slice(-LATER_MAX_BEFORE);
       e.wire = sealed.wire;
       e.box = sealed.box;
@@ -528,9 +536,12 @@ export class SpiderLaterEngine {
 
   /** The person has changed the text. False if it is too late; throws if it cannot be sealed. */
   async edit(e: LaterEntry, plain: string): Promise<boolean> {
-    if (e.cancel !== NOT_CANCELLED || e.at <= this.host.now() + DUE) return false;
+    const state = this.state;
+    if (!state || state.isReadOnly || e.cancel !== NOT_CANCELLED || e.at <= this.host.now() + DUE) return false;
     if (!await this.reseal(e, () => ({ plain, isMedia: false }))) return false;
+    if (state !== this.state) return false;
     if (!await this.save()) return false;
+    if (state !== this.state) return false;
     this.host.changed();
     this.host.show(e);
     this.live(e).telegramMs = 0;
@@ -715,17 +726,19 @@ export class SpiderLaterEngine {
       return;
     }
     const { local } = e;
+    const { state } = this;
     live.isSending = true;
     live.isAbsent = false;
     void (async () => {
       e.tried = true;
       const isSaved = await this.save();
-      if (isSaved && e.cancel === NOT_CANCELLED && !e.done && !e.now && e.wire) {
+      if (isSaved && state === this.state && e.cancel === NOT_CANCELLED && !e.done && !e.now && e.wire) {
         live.sentWire = e.wire;
         live.sentAt = e.at;
         await this.host.telegramSend(e, e.wire);
       }
     })().catch(() => undefined).then(() => {
+      if (state !== this.state) return;
       for (const one of this.all()) {
         if (one.local !== local) continue; // it may have a new name meanwhile
         const l = this.live(one);
@@ -987,7 +1000,7 @@ export class SpiderLaterEngine {
 
   private plan(ms: number): void {
     if (!this.isActive()) return;
-    if (this.isRunning) {
+    if (this.runningSeq === this.sessionSeq) {
       this.isAgain = true;
       return;
     }
@@ -998,8 +1011,9 @@ export class SpiderLaterEngine {
   }
 
   private async run(): Promise<void> {
-    if (this.isRunning || !this.isActive()) return;
-    this.isRunning = true;
+    if (this.runningSeq === this.sessionSeq || !this.isActive()) return;
+    const seq = this.sessionSeq;
+    this.runningSeq = seq;
     this.isAgain = false;
     let next = LIST_EVERY_MS;
     try {
@@ -1007,9 +1021,9 @@ export class SpiderLaterEngine {
     } catch (err) {
       if (!(err instanceof Stopped)) next = 60_000;
     } finally {
-      this.isRunning = false;
+      if (this.runningSeq === seq) this.runningSeq = 0;
     }
-    if (next !== Infinity || this.isAgain) this.plan(this.isAgain ? 100 : next);
+    if (this.sessionSeq === seq && (next !== Infinity || this.isAgain)) this.plan(this.isAgain ? 100 : next);
   }
 
   /** Every entry whose turn it is. Returns in how many milliseconds the next one comes, Infinity if there is none. */
@@ -1089,7 +1103,9 @@ export class SpiderLaterEngine {
       } else if (Date.now() - live.missingMs < MISSING_MS) {
         return 2_000;
       } else if (!live.isSought) {
+        const { state } = this;
         live.isSought = await this.host.seek(e);
+        if (state !== this.state) throw new Stopped();
         return 2_000;
       } else {
         e.cancel = CANCEL_ALL;
@@ -1118,8 +1134,12 @@ export class SpiderLaterEngine {
   private async stepWait(e: LaterEntry, now: number): Promise<number> {
     const untilDue = SpiderLaterEngine.untilDue(e, now);
     if (!e.made && !e.asked) return untilDue;
+    const { state: runState } = this;
     const live = this.live(e);
-    if (e.made && !e.now) await this.sealAgain(e, now);
+    if (e.made && !e.now) {
+      await this.sealAgain(e, now);
+      if (runState !== this.state) throw new Stopped();
+    }
     this.put(e);
     const isDown = this.host.isTelegramDown();
     const isInTelegram = Boolean(e.mid) && idOf(e.wire!) === e.tgWire && (e.tgAt === e.at || Boolean(e.now && !isDown));

@@ -43,10 +43,28 @@ function withSharedSlotLock<T>(slot: string, task: () => Promise<T>): Promise<T>
   return locks.request(`spidergram-slot-${slot}`, task);
 }
 
+const DEFAULT_FORGET_DRAIN_TIMEOUT_MS = 500;
+
+async function waitForQueueWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const waited = promise.then(() => true, () => true);
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+  });
+  try {
+    return await Promise.race([waited, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export abstract class AccountSlotStore<T> {
   private readonly readableAccounts = new Map<bigint, boolean>();
   /** Accounts whose live state holds a change that did not reach the disk. */
   private readonly unsavedAccounts = new Set<bigint>();
+  private readonly accountGen = new Map<bigint, number>();
+  private readonly forgottenAccounts = new Set<bigint>();
+  private forgetDrainTimeoutMs = DEFAULT_FORGET_DRAIN_TIMEOUT_MS;
   private hasLoadedAll = false;
   private writeGuard?: (ownerUid: bigint) => boolean;
   private onMutated?: (ownerUid: bigint) => void;
@@ -56,6 +74,20 @@ export abstract class AccountSlotStore<T> {
     protected readonly backend: SecureStoreBackend,
     private readonly slot: string,
   ) {}
+
+  setForgetDrainTimeoutForTest(ms: number): void {
+    this.forgetDrainTimeoutMs = Math.max(10, ms);
+  }
+
+  private genOf(ownerUid: bigint): number {
+    return this.accountGen.get(ownerUid) ?? 0;
+  }
+
+  allowAccount(ownerUid: bigint): void {
+    if (ownerUid === 0n) return;
+    this.forgottenAccounts.delete(ownerUid);
+    this.accountGen.set(ownerUid, this.genOf(ownerUid) + 1);
+  }
 
   /** Must throw on data that cannot be fully understood, and must not touch the live state. */
   protected abstract parseAccount(ownerUid: bigint, data: JsonObject): T;
@@ -79,7 +111,7 @@ export abstract class AccountSlotStore<T> {
   }
 
   protected canWrite(ownerUid: bigint): boolean {
-    return ownerUid !== 0n && (!this.writeGuard || this.writeGuard(ownerUid));
+    return ownerUid !== 0n && !this.forgottenAccounts.has(ownerUid) && (!this.writeGuard || this.writeGuard(ownerUid));
   }
 
   protected enqueueOp<R>(task: () => Promise<R>): Promise<R> {
@@ -91,18 +123,24 @@ export abstract class AccountSlotStore<T> {
   /** Queues a change that is skipped with `fallback` in a window that does not own the account. */
   protected async enqueueWrite<R>(ownerUid: bigint, fallback: R, task: () => Promise<R>): Promise<R> {
     if (!this.canWrite(ownerUid)) return fallback;
+    const gen = this.genOf(ownerUid);
     return this.enqueueOp(async () => {
-      if (!this.canWrite(ownerUid)) return fallback;
+      if (this.genOf(ownerUid) !== gen || !this.canWrite(ownerUid)) return fallback;
       await this.loadAccountLocked(ownerUid);
+      if (this.genOf(ownerUid) !== gen || !this.canWrite(ownerUid)) return fallback;
       return this.runChangeLocked(ownerUid, task);
     });
   }
 
   /** Queues a change whose result is used right away, so it must not be lost silently. */
   protected enqueueRequiredWrite<R>(ownerUid: bigint, task: () => Promise<R>): Promise<R> {
+    const gen = this.genOf(ownerUid);
     return this.enqueueOp(async () => {
+      if (this.genOf(ownerUid) !== gen || this.forgottenAccounts.has(ownerUid)) throw new Error('account logged out');
       if (!this.canWrite(ownerUid)) throw new Error('standby');
       await this.loadAccountLocked(ownerUid);
+      if (this.genOf(ownerUid) !== gen || this.forgottenAccounts.has(ownerUid)) throw new Error('account logged out');
+      if (!this.canWrite(ownerUid)) throw new Error('standby');
       return this.runChangeLocked(ownerUid, task);
     });
   }
@@ -112,8 +150,10 @@ export abstract class AccountSlotStore<T> {
     try {
       return await task();
     } catch (err) {
-      this.unsavedAccounts.add(ownerUid);
-      await this.loadAccountLocked(ownerUid, true).catch(() => undefined);
+      if (!this.forgottenAccounts.has(ownerUid)) {
+        this.unsavedAccounts.add(ownerUid);
+        await this.loadAccountLocked(ownerUid, true).catch(() => undefined);
+      }
       throw err;
     }
   }
@@ -171,14 +211,19 @@ export abstract class AccountSlotStore<T> {
   }
 
   protected async loadAccountLocked(ownerUid: bigint, shouldReload = false): Promise<void> {
+    if (this.forgottenAccounts.has(ownerUid)) return;
     if (this.readableAccounts.get(ownerUid) && !shouldReload) return;
+    const gen = this.genOf(ownerUid);
     let account: T | undefined;
     try {
       account = await this.readAccount(ownerUid);
     } catch (err) {
-      this.readableAccounts.set(ownerUid, false);
+      if (this.genOf(ownerUid) === gen && !this.forgottenAccounts.has(ownerUid)) {
+        this.readableAccounts.set(ownerUid, false);
+      }
       throw err;
     }
+    if (this.genOf(ownerUid) !== gen || this.forgottenAccounts.has(ownerUid)) return;
     this.applyAccount(ownerUid, account);
     this.readableAccounts.set(ownerUid, true);
     this.unsavedAccounts.delete(ownerUid);
@@ -208,7 +253,13 @@ export abstract class AccountSlotStore<T> {
 
   protected async persistAccountLocked(ownerUid: bigint): Promise<void> {
     if (!this.canWrite(ownerUid)) return;
-    await this.backend.save(this.accountSlot(ownerUid), JSON.stringify(this.serializeAccount(ownerUid)));
+    const gen = this.genOf(ownerUid);
+    const slot = this.accountSlot(ownerUid);
+    await this.backend.save(slot, JSON.stringify(this.serializeAccount(ownerUid)));
+    if (this.genOf(ownerUid) !== gen || this.forgottenAccounts.has(ownerUid)) {
+      await this.backend.remove(slot).catch(() => undefined);
+      return;
+    }
     this.onMutated?.(ownerUid);
   }
 
@@ -243,16 +294,38 @@ export abstract class AccountSlotStore<T> {
   }
 
   /** Erases everything about the account. Works in any window, because the account is being signed out. */
-  forgetAccount(ownerUid: bigint): Promise<void> {
-    if (ownerUid === 0n) return Promise.resolve();
-    return this.enqueueOp(async () => {
-      this.applyAccount(ownerUid, undefined);
-      this.readableAccounts.delete(ownerUid);
-      this.unsavedAccounts.delete(ownerUid);
-      // The shared slot goes first, otherwise an interrupted erase would bring its older copy back
-      const sharedError = await this.clearSharedLocked(ownerUid).then(() => undefined, (err: Error) => err);
-      await this.backend.remove(this.accountSlot(ownerUid));
-      if (sharedError) throw sharedError;
-    });
+  async forgetAccount(ownerUid: bigint): Promise<void> {
+    if (ownerUid === 0n) return;
+    const wipeGen = this.genOf(ownerUid) + 1;
+    this.accountGen.set(ownerUid, wipeGen);
+    this.forgottenAccounts.add(ownerUid);
+    this.applyAccount(ownerUid, undefined);
+    this.readableAccounts.delete(ownerUid);
+    this.unsavedAccounts.delete(ownerUid);
+
+    const prevQueue = this.opQueue;
+    const drained = await waitForQueueWithTimeout(prevQueue, this.forgetDrainTimeoutMs);
+    if (!drained && this.opQueue === prevQueue) {
+      this.opQueue = Promise.resolve();
+    }
+
+    this.applyAccount(ownerUid, undefined);
+    this.readableAccounts.delete(ownerUid);
+    this.unsavedAccounts.delete(ownerUid);
+    // The shared slot goes first, otherwise an interrupted erase would bring its older copy back
+    const sharedError = await this.clearSharedLocked(ownerUid).then(() => undefined, (err: Error) => err);
+    await this.backend.remove(this.accountSlot(ownerUid));
+
+    if (!drained) {
+      void prevQueue.finally(() => {
+        if (this.genOf(ownerUid) === wipeGen && this.forgottenAccounts.has(ownerUid)) {
+          this.applyAccount(ownerUid, undefined);
+          this.readableAccounts.delete(ownerUid);
+          this.unsavedAccounts.delete(ownerUid);
+          void this.backend.remove(this.accountSlot(ownerUid)).catch(() => undefined);
+        }
+      });
+    }
+    if (sharedError) throw sharedError;
   }
 }

@@ -224,6 +224,8 @@ export class SpiderBackupManager {
   private readonly settingsCache = new Map<string, BackupSettings>();
   private readonly codeCache = new Map<string, string>();
   private readonly inFlight = new Set<string>();
+  private readonly accountGen = new Map<string, number>();
+  private readonly forgottenAccounts = new Set<string>();
 
   constructor(
     private readonly store: SecureStoreBackend,
@@ -231,10 +233,24 @@ export class SpiderBackupManager {
     private readonly nowFn: () => number = () => Math.floor(Date.now() / 1000),
   ) {}
 
+  private genOf(key: string): number {
+    return this.accountGen.get(key) ?? 0;
+  }
+
+  allowAccount(ownerUid: bigint): void {
+    if (ownerUid === 0n) return;
+    const key = ownerUid.toString();
+    this.forgottenAccounts.delete(key);
+    this.accountGen.set(key, this.genOf(key) + 1);
+  }
+
   async loadAccount(ownerUid: bigint): Promise<void> {
     if (ownerUid === 0n) return;
     const key = ownerUid.toString();
+    if (this.forgottenAccounts.has(key)) return;
+    const gen = this.genOf(key);
     const rawCfg = await this.store.load(`${CFG_SLOT_PREFIX}${key}`);
+    if (this.genOf(key) !== gen || this.forgottenAccounts.has(key)) return;
     if (rawCfg) {
       try {
         const parsed = JSON.parse(rawCfg) as Partial<BackupSettings>;
@@ -265,6 +281,10 @@ export class SpiderBackupManager {
       this.settingsCache.set(key, defaultBackupSettings());
     }
     const rawCode = await this.store.load(`${CODE_SLOT_PREFIX}${key}`);
+    if (this.genOf(key) !== gen || this.forgottenAccounts.has(key)) {
+      this.settingsCache.delete(key);
+      return;
+    }
     if (rawCode) {
       this.codeCache.set(key, rawCode);
     }
@@ -284,6 +304,9 @@ export class SpiderBackupManager {
 
   async saveSettings(ownerUid: bigint, next: BackupSettings): Promise<void> {
     if (ownerUid === 0n) return;
+    const key = ownerUid.toString();
+    if (this.forgottenAccounts.has(key)) return;
+    const gen = this.genOf(key);
     const flatIds = next.savedBackupBatches.length > 0
       ? next.savedBackupBatches.flat()
       : next.savedBackupMsgIds.slice();
@@ -296,8 +319,12 @@ export class SpiderBackupManager {
       savedBackupBatches: next.savedBackupBatches.map((b) => b.slice()),
       localBackupBatches: next.localBackupBatches.map((b) => b.slice()),
     };
-    this.settingsCache.set(ownerUid.toString(), copy);
+    this.settingsCache.set(key, copy);
     await this.store.save(`${CFG_SLOT_PREFIX}${ownerUid}`, JSON.stringify(copy));
+    if (this.genOf(key) !== gen || this.forgottenAccounts.has(key)) {
+      this.settingsCache.delete(key);
+      await this.store.remove(`${CFG_SLOT_PREFIX}${ownerUid}`).catch(() => undefined);
+    }
   }
 
   hasRecoveryCode(ownerUid: bigint): boolean {
@@ -309,9 +336,19 @@ export class SpiderBackupManager {
   }
 
   async createOrRotateRecoveryCode(ownerUid: bigint): Promise<string> {
+    const key = ownerUid.toString();
+    if (ownerUid === 0n || this.forgottenAccounts.has(key)) {
+      throw new Error('account logged out');
+    }
+    const gen = this.genOf(key);
     const code = generateRecoveryCode();
-    this.codeCache.set(ownerUid.toString(), code);
+    this.codeCache.set(key, code);
     await this.store.save(`${CODE_SLOT_PREFIX}${ownerUid}`, code);
+    if (this.genOf(key) !== gen || this.forgottenAccounts.has(key)) {
+      this.codeCache.delete(key);
+      await this.store.remove(`${CODE_SLOT_PREFIX}${ownerUid}`).catch(() => undefined);
+      throw new Error('account logged out');
+    }
     const s = this.getSettings(ownerUid);
     s.recoveryCodeConfirmed = false;
     await this.saveSettings(ownerUid, s);
@@ -743,6 +780,8 @@ export class SpiderBackupManager {
   async forgetAccount(ownerUid: bigint): Promise<void> {
     if (ownerUid === 0n) return;
     const key = ownerUid.toString();
+    this.forgottenAccounts.add(key);
+    this.accountGen.set(key, this.genOf(key) + 1);
     this.settingsCache.delete(key);
     this.codeCache.delete(key);
     await this.store.remove(`${CODE_SLOT_PREFIX}${key}`);

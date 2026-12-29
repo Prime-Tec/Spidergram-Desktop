@@ -15,6 +15,7 @@ interface TextStore {
 
 export class SpiderUnwantedStore {
   private uid = 0n;
+  private gen = 0;
   /** `dialogId:wireId:author` */
   private outdated = new Set<string>();
   private mine = new Set<string>();
@@ -23,7 +24,9 @@ export class SpiderUnwantedStore {
 
   async load(uid: bigint): Promise<void> {
     if (this.uid === uid && this.canWrite(uid)) return;
+    const g = this.gen;
     const text = await this.store.getSecretText(uid, NAME).catch(() => undefined);
+    if (g !== this.gen) return;
     const saved = text ? JSON.parse(text) as { outdated: string[]; mine: string[] } : undefined;
     const isSame = this.uid === uid;
     this.uid = uid;
@@ -33,6 +36,7 @@ export class SpiderUnwantedStore {
   }
 
   clear(): void {
+    this.gen++;
     this.uid = 0n;
     this.outdated.clear();
     this.mine.clear();

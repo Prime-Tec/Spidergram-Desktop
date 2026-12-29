@@ -1351,3 +1351,348 @@ describe('Key catch-up timeouts and automatic retries', () => {
     }, { timeout: 1500 });
   });
 });
+
+describe('Account logout cleanup and responsiveness', () => {
+  const UID = 995_001n;
+  const PEER = 995_002n;
+  const peerChat = makeDmChat(PEER);
+
+  class PausableArchiveBackend extends MemoryWalArchiveBackend {
+    private gate: Promise<void> | undefined;
+
+    pauseWrites(): () => void {
+      let release!: () => void;
+      this.gate = new Promise<void>((r) => { release = r; });
+      return () => {
+        this.gate = undefined;
+        release();
+      };
+    }
+
+    override async putRow(
+      ownerUid: bigint,
+      row: Parameters<MemoryWalArchiveBackend['putRow']>[1],
+      replaceSameDialogMsg: boolean,
+      replacesWireHex?: string,
+    ): Promise<void> {
+      if (this.gate) await this.gate;
+      return super.putRow(ownerUid, row, replaceSameDialogMsg, replacesWireHex);
+    }
+
+    override async commitV2Atomic(ownerUid: bigint, plan: V2AtomicCommitPlan): Promise<void> {
+      if (this.gate) await this.gate;
+      return super.commitV2Atomic(ownerUid, plan);
+    }
+
+    override async setMeta(ownerUid: bigint, key: string, value: string): Promise<void> {
+      if (this.gate) await this.gate;
+      return super.setMeta(ownerUid, key, value);
+    }
+  }
+
+  function makePausableStore(files: Map<string, string>) {
+    let saveGate: Promise<void> | undefined;
+    let loadGate: Promise<void> | undefined;
+    return {
+      pauseSaves(): () => void {
+        let release!: () => void;
+        saveGate = new Promise<void>((r) => { release = r; });
+        return () => {
+          saveGate = undefined;
+          release();
+        };
+      },
+      pauseLoads(): () => void {
+        let release!: () => void;
+        loadGate = new Promise<void>((r) => { release = r; });
+        return () => {
+          loadGate = undefined;
+          release();
+        };
+      },
+      backend: {
+        load: async (slot: string) => {
+          if (loadGate) await loadGate;
+          return files.get(slot);
+        },
+        save: async (slot: string, value: string) => {
+          if (saveGate) await saveGate;
+          files.set(slot, value);
+        },
+        remove: (slot: string) => {
+          files.delete(slot);
+          return Promise.resolve();
+        },
+        listPrefix: (prefix: string) => Promise.resolve(Array.from(files.keys()).filter((k) => k.startsWith(prefix))),
+      },
+    };
+  }
+
+  async function expectNoAccountStateOnDisk(
+    files: Map<string, string>,
+    archiveBackend: MemoryWalArchiveBackend,
+    uid: bigint,
+  ) {
+    const uidStr = uid.toString();
+    expect(files.has(`archive_key_${uidStr}`)).toBe(false);
+    expect(files.has(`spider_keys_v2_${uidStr}`)).toBe(false);
+    expect(files.has(`spider_auto_v1_${uidStr}`)).toBe(false);
+    expect(files.has(`spider_caps_v1_${uidStr}`)).toBe(false);
+    expect(files.has(`spider_nocopy_v1_${uidStr}`)).toBe(false);
+    expect(files.has(`security_prefs_v1_${uidStr}`)).toBe(false);
+    expect(files.has(`backup_cfg_${uidStr}`)).toBe(false);
+    expect(files.has(`backup_code_${uidStr}`)).toBe(false);
+    expect(Array.from(files.keys()).filter((k) => k.startsWith(`v2_pk_${uidStr}_`))).toEqual([]);
+
+    const relayRaw = files.get('spider_relay_v1');
+    if (relayRaw) {
+      const parsed = JSON.parse(relayRaw) as {
+        cursors?: Record<string, number>;
+        helloSent?: string[];
+        announceSent?: string[];
+        wireToLocal?: Record<string, number>;
+      };
+      expect(Object.keys(parsed.cursors ?? {}).filter((k) => k.startsWith(`${uidStr}:`))).toEqual([]);
+      expect((parsed.helloSent ?? []).filter((k) => k.startsWith(`${uidStr}:`))).toEqual([]);
+      expect((parsed.announceSent ?? []).filter((k) => k.includes(`:${uidStr}:`))).toEqual([]);
+      expect(Object.keys(parsed.wireToLocal ?? {}).filter((k) => k.startsWith(`${uidStr}:`))).toEqual([]);
+    }
+    const outboxRaw = files.get('spider_relay_v2_outbox_v1');
+    if (outboxRaw) {
+      const items = JSON.parse(outboxRaw) as Array<{ ownerUid: string }>;
+      expect(items.filter((i) => i.ownerUid === uidStr)).toEqual([]);
+    }
+
+    expect(await archiveBackend.getAllRows(uid)).toHaveLength(0);
+    expect(await archiveBackend.getMeta(uid, 'later')).toBeUndefined();
+    const snap = await archiveBackend.loadV2Snapshot(uid);
+    expect(snap.deviceBlob).toBeUndefined();
+    expect(snap.chats).toHaveLength(0);
+    expect(snap.epochKeys).toHaveLength(0);
+    expect(snap.pendingWires).toHaveLength(0);
+    expect(snap.v2Meta).toHaveLength(0);
+  }
+
+  it('completes logout promptly without waiting for long in-flight tasks', async () => {
+    vi.stubGlobal('self', globalThis);
+    const files = new Map<string, string>();
+    const pausableStore = makePausableStore(files);
+    const archiveBackend = new PausableArchiveBackend();
+    const mailbox = new Mailbox();
+    const rt = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+      store: pausableStore.backend,
+      archiveBackend,
+      relayHttpClient: mailbox.http,
+    });
+    const rtAny = rt as unknown as { setForgetDrainTimeoutForTest?: (ms: number) => void };
+    rtAny.setForgetDrainTimeoutForTest?.(60);
+
+    rt.registerRawApiCaller((async () => ({ id: 100 })) as never);
+    rt.setCurrentUser(UID.toString());
+    rt.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' });
+    await rt.ensureLoaded();
+    await rt.v2.ensureAccountLoaded(UID);
+    await rt.archive.loadAccount(UID);
+    rt.v2.noteServerTime(now());
+    rt.onWorkerUpdate({ '@type': 'updateChat', id: peerChat.id, chat: peerChat });
+
+    await rt.v2.initFreshV2Chat(UID, PEER, false);
+    await rt.keyStore.generate(UID, PEER);
+    await rt.auto.ensureIdentity(UID);
+
+    // Pause storage & network to simulate long-running background work on v2, archive, keyStore, and relay
+    const releaseArchive = archiveBackend.pauseWrites();
+    const releaseStoreSaves = pausableStore.pauseSaves();
+    mailbox.onAsk = () => new Promise(() => undefined);
+
+    const longV2Task = rt.v2.sendAnnounceV2(UID, PEER, false).catch(() => undefined);
+    const longArchiveTask = rt.archive.put(UID, {
+      wireId: randomBytes(16),
+      dialogId: PEER,
+      topicId: 0n,
+      msgId: 501,
+      senderId: UID,
+      date: now(),
+      editDate: 0,
+      replyToMsgId: 0,
+      groupedId: 0n,
+      lockKind: 1,
+      flags: 0,
+      body: new TextEncoder().encode('in-flight archive write'),
+    }).catch(() => undefined);
+    const longKeyTask = rt.keyStore.generate(UID, PEER + 10n).catch(() => undefined);
+    const longRelayTask = rt.relay.pollDialogForKeys(UID, PEER).catch(() => undefined);
+
+    // Logout must finish promptly instead of hanging on those long tasks
+    const result = await Promise.race([
+      rt.forgetAccount(UID).then(() => 'DONE'),
+      new Promise<string>((r) => setTimeout(() => r('HUNG'), 400)),
+    ]);
+    try {
+      expect(result).toBe('DONE');
+      expect(rt.getCurrentUserId()).toBe(0n);
+      expect(rt.v2.storeFor(UID)).toBeUndefined();
+      expect(rt.later.isActive()).toBe(false);
+    } finally {
+      releaseArchive();
+      releaseStoreSaves();
+    }
+
+    await Promise.allSettled([longV2Task, longArchiveTask, longKeyTask]);
+    void longRelayTask;
+    await new Promise((r) => setTimeout(r, 80));
+
+    await expectNoAccountStateOnDisk(files, archiveBackend, UID);
+    await rt.v2.shutdownAll();
+  });
+
+  it('prevents in-flight archive, key, relay, and scheduled work from recreating account state after logout, while allowing a fresh login', async () => {
+    vi.stubGlobal('self', globalThis);
+    const files = new Map<string, string>();
+    const pausableStore = makePausableStore(files);
+    const archiveBackend = new PausableArchiveBackend();
+    const mailbox = new Mailbox();
+    const rt = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+      store: pausableStore.backend,
+      archiveBackend,
+      relayHttpClient: mailbox.http,
+    });
+    const rtAny = rt as unknown as { setForgetDrainTimeoutForTest?: (ms: number) => void };
+    rtAny.setForgetDrainTimeoutForTest?.(60);
+
+    rt.registerRawApiCaller((async () => ({ id: 200 })) as never);
+    rt.setCurrentUser(UID.toString());
+    rt.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' });
+    await rt.ensureLoaded();
+    await rt.v2.ensureAccountLoaded(UID);
+    await rt.archive.loadAccount(UID);
+    await rt.later.start(UID);
+    rt.v2.noteServerTime(now());
+    rt.onWorkerUpdate({ '@type': 'updateChat', id: peerChat.id, chat: peerChat });
+
+    await rt.auto.enableChat(UID, PEER, false);
+    await rt.keyStore.generate(UID, PEER);
+    await rt.v2.initFreshV2Chat(UID, PEER, false);
+    await rt.v2.sendAnnounceV2(UID, PEER, false);
+    await rt.backup.createOrRotateRecoveryCode(UID);
+
+    // Ensure relay has persisted cursor/announce state before logout
+    await rt.relay.pollDialogForKeys(UID, PEER);
+    expect(files.has(`archive_key_${UID}`)).toBe(true);
+    expect(files.has(`spider_keys_v2_${UID}`)).toBe(true);
+    expect(files.has(`backup_code_${UID}`)).toBe(true);
+
+    // Stage in-flight scheduled message placement, archive write, key write, relay poll, and later.start
+    let releaseRelay!: () => void;
+    const relayGate = new Promise<void>((r) => { releaseRelay = r; });
+    mailbox.onAsk = async () => { await relayGate; };
+
+    const releaseArchive = archiveBackend.pauseWrites();
+    const releaseStoreSaves = pausableStore.pauseSaves();
+
+    const inFlightSchedule = rt.beforeCallApi('sendMessage', [{
+      chat: peerChat,
+      text: 'Отложенное в момент выхода',
+      scheduledAt: now() + 3600,
+    }] as never).catch(() => undefined);
+    const inFlightArchiveSecret = rt.archive.putSecretText(UID, 'later', '[{"own":"deadbeef"}]').catch(() => undefined);
+    const inFlightArchivePut = rt.archive.put(UID, {
+      wireId: randomBytes(16),
+      dialogId: PEER,
+      topicId: 0n,
+      msgId: 777,
+      senderId: UID,
+      date: now(),
+      editDate: 0,
+      replyToMsgId: 0,
+      groupedId: 0n,
+      lockKind: 1,
+      flags: 0,
+      body: new TextEncoder().encode('post-logout record'),
+    }).catch(() => undefined);
+    const inFlightKey = rt.keyStore.generate(UID, PEER + 20n).catch(() => undefined);
+    const inFlightBackupCfg = rt.backup.saveSettings(UID, rt.backup.getSettings(UID)).catch(() => undefined);
+    const inFlightRelay = rt.relay.pollDialogForKeys(UID, PEER).catch(() => undefined);
+    const inFlightLaterStart = rt.later.start(UID).catch(() => false);
+
+    // Log out while all of the above are in flight
+    const logoutStatus = await Promise.race([
+      rt.forgetAccount(UID).then(() => 'DONE'),
+      new Promise<string>((r) => setTimeout(() => r('HUNG'), 400)),
+    ]);
+
+    // Now let every in-flight operation resume and complete after logout
+    releaseArchive();
+    releaseStoreSaves();
+    releaseRelay();
+    mailbox.onAsk = undefined;
+    expect(logoutStatus).toBe('DONE');
+
+    await Promise.allSettled([
+      inFlightSchedule,
+      inFlightArchiveSecret,
+      inFlightArchivePut,
+      inFlightKey,
+      inFlightBackupCfg,
+      inFlightRelay,
+      inFlightLaterStart,
+    ]);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Nothing of the logged-out account may exist on disk or in active queues
+    expect(rt.later.isActive()).toBe(false);
+    expect(rt.getLaterCount()).toBe(0);
+    await expectNoAccountStateOnDisk(files, archiveBackend, UID);
+
+    // Late callbacks firing after logout (before any new login) must also not recreate archive, keys, or queues
+    await rt.archive.put(UID, {
+      wireId: randomBytes(16),
+      dialogId: PEER,
+      topicId: 0n,
+      msgId: 778,
+      senderId: UID,
+      date: now(),
+      editDate: 0,
+      replyToMsgId: 0,
+      groupedId: 0n,
+      lockKind: 1,
+      flags: 0,
+      body: new TextEncoder().encode('late callback record'),
+    }).catch(() => undefined);
+    await rt.archive.putSecretText(UID, 'later', '[{"own":"cafe"}]').catch(() => undefined);
+    await rt.archive.getMediaFile(UID, '00112233445566778899aabbccddeeff').catch(() => undefined);
+    expect(await rt.v2.ensureAccountLoaded(UID)).toBeUndefined();
+    await rt.keyStore.generate(UID, PEER + 30n).catch(() => undefined);
+    await rt.relay.pollDialogForKeys(UID, PEER).catch(() => undefined);
+    await expectNoAccountStateOnDisk(files, archiveBackend, UID);
+
+    // A fresh explicit login of the same account must work cleanly afterward
+    rt.setCurrentUser(UID.toString());
+    await rt.ensureLoaded();
+    await rt.v2.ensureAccountLoaded(UID);
+    await rt.archive.loadAccount(UID);
+    expect(rt.v2.isLeader(UID)).toBe(true);
+    expect(files.has(`archive_key_${UID}`)).toBe(true);
+    const freshKey = await rt.keyStore.generate(UID, PEER);
+    expect(freshKey.ownerUid).toBe(UID);
+    expect(files.has(`spider_keys_v2_${UID}`)).toBe(true);
+    await rt.archive.put(UID, {
+      wireId: randomBytes(16),
+      dialogId: PEER,
+      topicId: 0n,
+      msgId: 888,
+      senderId: UID,
+      date: now(),
+      editDate: 0,
+      replyToMsgId: 0,
+      groupedId: 0n,
+      lockKind: 1,
+      flags: 0,
+      body: new TextEncoder().encode('fresh login record'),
+    });
+    expect(await archiveBackend.getAllRows(UID)).toHaveLength(1);
+
+    rt.relay.stop();
+    await rt.v2.shutdownAll();
+  });
+});

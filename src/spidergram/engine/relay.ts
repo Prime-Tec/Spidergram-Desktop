@@ -171,6 +171,8 @@ export class SpiderRelayEngine {
   private readonly inFlight = new Set<string>();
   private readonly announceSent = new Set<string>();
   private readonly inFlightControls = new Set<string>();
+  private readonly forgottenAccounts = new Set<bigint>();
+  private readonly accountGen = new Map<bigint, number>();
   private v2ControlOutbox: StoredV2ControlOutboxItem[] = [];
   private v2Bridge?: V2RelayBridge;
   private writeGuard?: (ownerUid: bigint) => boolean;
@@ -235,8 +237,104 @@ export class SpiderRelayEngine {
     });
   }
 
+  private genOf(ownerUid: bigint): number {
+    return this.accountGen.get(ownerUid) ?? 0;
+  }
+
+  private isAccountActive(ownerUid: bigint, expectedGen?: number): boolean {
+    if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid)) return false;
+    if (expectedGen !== undefined && this.genOf(ownerUid) !== expectedGen) return false;
+    return !this.writeGuard || this.writeGuard(ownerUid);
+  }
+
   private canPollAccount(ownerUid: bigint): boolean {
-    return ownerUid !== 0n && (!this.writeGuard || this.writeGuard(ownerUid));
+    return this.isAccountActive(ownerUid);
+  }
+
+  allowAccount(ownerUid: bigint): void {
+    if (ownerUid === 0n) return;
+    this.forgottenAccounts.delete(ownerUid);
+    this.accountGen.set(ownerUid, this.genOf(ownerUid) + 1);
+  }
+
+  /** Strips all in-memory and persisted relay state for one logged-out account without waiting on HTTP. */
+  async forgetAccount(ownerUid: bigint): Promise<void> {
+    if (ownerUid === 0n) return;
+    this.forgottenAccounts.add(ownerUid);
+    this.accountGen.set(ownerUid, this.genOf(ownerUid) + 1);
+    if (this.activeOwnerUid === ownerUid) {
+      this.stop();
+      this.activeOwnerUid = 0n;
+      this.activeDialogId = 0n;
+    }
+
+    const uidPrefix = `${ownerUid}:`;
+    const annA = `a:${ownerUid}:`;
+    const annW = `w:${ownerUid}:`;
+    const stripMaps = () => {
+      for (const k of Array.from(this.cursors.keys())) if (k.startsWith(uidPrefix)) this.cursors.delete(k);
+      for (const k of Array.from(this.helloSent)) if (k.startsWith(uidPrefix)) this.helloSent.delete(k);
+      for (const k of Array.from(this.wireToLocal.keys())) if (k.startsWith(uidPrefix)) this.wireToLocal.delete(k);
+      for (const k of Array.from(this.handled)) if (k.startsWith(uidPrefix)) this.handled.delete(k);
+      for (const k of Array.from(this.inFlight)) if (k.startsWith(uidPrefix)) this.inFlight.delete(k);
+      for (const k of Array.from(this.announceSent)) {
+        if (k.startsWith(annA) || k.startsWith(annW)) this.announceSent.delete(k);
+      }
+      for (const k of Array.from(this.inFlightControls)) {
+        if (k.startsWith(annA) || k.startsWith(annW)) this.inFlightControls.delete(k);
+      }
+      this.v2ControlOutbox = this.v2ControlOutbox.filter((item) => item.ownerUid !== ownerUid.toString());
+    };
+
+    stripMaps();
+
+    // Clean persisted slots immediately (remove completely when no other account entries remain).
+    const rawState = await this.backend.load(RELAY_STATE_SLOT).catch(() => undefined);
+    if (rawState) {
+      try {
+        const s = JSON.parse(rawState) as StoredRelayState;
+        const cursors = Object.fromEntries(
+          Object.entries(s.cursors ?? {}).filter(([k]) => !k.startsWith(uidPrefix)),
+        );
+        const helloSent = (s.helloSent ?? []).filter((k) => !k.startsWith(uidPrefix));
+        const announceSent = (s.announceSent ?? []).filter((k) => !k.startsWith(annA) && !k.startsWith(annW));
+        const wireToLocal = Object.fromEntries(
+          Object.entries(s.wireToLocal ?? {}).filter(([k]) => !k.startsWith(uidPrefix)),
+        );
+        const hasOther = Object.keys(cursors).length > 0
+          || helloSent.length > 0
+          || announceSent.length > 0
+          || Object.keys(wireToLocal).length > 0;
+        if (hasOther) {
+          await this.backend.save(RELAY_STATE_SLOT, JSON.stringify({
+            cursors,
+            helloSent,
+            announceSent,
+            nextLocalId: s.nextLocalId ?? this.nextLocalId,
+            wireToLocal,
+          })).catch(() => undefined);
+        } else {
+          await this.backend.remove(RELAY_STATE_SLOT).catch(() => undefined);
+        }
+      } catch {
+        await this.backend.remove(RELAY_STATE_SLOT).catch(() => undefined);
+      }
+    }
+
+    const rawOutbox = await this.backend.load(RELAY_V2_OUTBOX_SLOT).catch(() => undefined);
+    if (rawOutbox) {
+      try {
+        const arr = JSON.parse(rawOutbox) as StoredV2ControlOutboxItem[];
+        const rest = Array.isArray(arr) ? arr.filter((i) => i.ownerUid !== ownerUid.toString()) : [];
+        if (rest.length > 0) {
+          await this.backend.save(RELAY_V2_OUTBOX_SLOT, JSON.stringify(rest)).catch(() => undefined);
+        } else {
+          await this.backend.remove(RELAY_V2_OUTBOX_SLOT).catch(() => undefined);
+        }
+      } catch {
+        await this.backend.remove(RELAY_V2_OUTBOX_SLOT).catch(() => undefined);
+      }
+    }
   }
 
   async reload(): Promise<void> {
@@ -292,17 +390,50 @@ export class SpiderRelayEngine {
     this.loaded = true;
   }
 
+  private isForgottenEntryKey(key: string): boolean {
+    for (const uid of this.forgottenAccounts) {
+      const s = uid.toString();
+      if (key.startsWith(`${s}:`) || key.startsWith(`a:${s}:`) || key.startsWith(`w:${s}:`)) return true;
+    }
+    return false;
+  }
+
   private async persistV2Outbox(): Promise<void> {
-    await this.backend.save(RELAY_V2_OUTBOX_SLOT, JSON.stringify(this.v2ControlOutbox));
+    const filtered = this.v2ControlOutbox.filter((i) => {
+      try {
+        return !this.forgottenAccounts.has(BigInt(i.ownerUid));
+      } catch {
+        return false;
+      }
+    });
+    this.v2ControlOutbox = filtered;
+    if (filtered.length === 0) {
+      await this.backend.remove(RELAY_V2_OUTBOX_SLOT);
+      return;
+    }
+    await this.backend.save(RELAY_V2_OUTBOX_SLOT, JSON.stringify(filtered));
   }
 
   private async persist(): Promise<void> {
+    const cursors: Record<string, number> = {};
+    for (const [k, v] of this.cursors.entries()) {
+      if (!this.isForgottenEntryKey(k)) cursors[k] = v;
+    }
+    const helloSent = Array.from(this.helloSent).filter((k) => !this.isForgottenEntryKey(k)).slice(-500);
+    const announceSent = Array.from(this.announceSent).filter((k) => !this.isForgottenEntryKey(k)).slice(-500);
     // Cap wireToLocal map at 4000 entries
-    const wireEntries = Array.from(this.wireToLocal.entries()).slice(-4000);
+    const wireEntries = Array.from(this.wireToLocal.entries())
+      .filter(([k]) => !this.isForgottenEntryKey(k))
+      .slice(-4000);
+    if (Object.keys(cursors).length === 0 && helloSent.length === 0
+      && announceSent.length === 0 && wireEntries.length === 0) {
+      await this.backend.remove(RELAY_STATE_SLOT);
+      return;
+    }
     const out: StoredRelayState = {
-      cursors: Object.fromEntries(this.cursors.entries()),
-      helloSent: Array.from(this.helloSent).slice(-500),
-      announceSent: Array.from(this.announceSent).slice(-500),
+      cursors,
+      helloSent,
+      announceSent,
       nextLocalId: this.nextLocalId,
       wireToLocal: Object.fromEntries(wireEntries),
     };
@@ -519,7 +650,10 @@ export class SpiderRelayEngine {
     extraRelayKeys: Uint8Array[] | undefined,
     excludeEpochHex: string,
   ): Promise<boolean> {
+    if (!this.canPollAccount(ownerUid)) return false;
+    const gen = this.genOf(ownerUid);
     await this.load();
+    if (!this.isAccountActive(ownerUid, gen)) return false;
     const targets = this.allTargetsForDialog(ownerUid, dialogId, excludeEpochHex);
     const extraBoxes: Array<{ relayKey: Uint8Array; itemKey: Uint8Array }> = [];
     const seenHex = new Set(targets.map((t) => toHex(t.relayKey)));
@@ -577,8 +711,9 @@ export class SpiderRelayEngine {
     extraRelayKeys?: Uint8Array[],
   ): Promise<void> {
     if (!this.canPollAccount(ownerUid)) return;
+    const gen = this.genOf(ownerUid);
     await this.load();
-    if (!this.canPollAccount(ownerUid)) return;
+    if (!this.isAccountActive(ownerUid, gen)) return;
     const signer = this.resolveOwnRelaySigner(ownerUid);
     if (!signer) return;
     const raw = unwrapBytes(wire);
@@ -623,6 +758,7 @@ export class SpiderRelayEngine {
           replyTo: 0,
           envelope: raw,
         });
+        if (!this.isAccountActive(ownerUid, gen)) return;
         this.announceSent.add(dedupKey);
         if (this.announceSent.size > 500) {
           const oldest = this.announceSent.values().next().value;
@@ -635,7 +771,7 @@ export class SpiderRelayEngine {
         this.inFlightControls.delete(dedupKey);
       }
     }
-    if (stateChanged && this.canPollAccount(ownerUid)) {
+    if (stateChanged && this.isAccountActive(ownerUid, gen)) {
       await this.persist().catch(() => undefined);
     }
   }
@@ -646,12 +782,21 @@ export class SpiderRelayEngine {
     const remaining: StoredV2ControlOutboxItem[] = [];
     let changed = false;
     const nowSec = Math.floor(Date.now() / 1000);
-    for (const item of this.v2ControlOutbox) {
+    for (const item of Array.from(this.v2ControlOutbox)) {
       if (nowSec - item.createdAt > 14 * 86400) {
         changed = true;
         continue;
       }
       const ownerUid = BigInt(item.ownerUid);
+      if (this.forgottenAccounts.has(ownerUid)) {
+        changed = true;
+        continue;
+      }
+      if (!this.canPollAccount(ownerUid)) {
+        remaining.push(item);
+        continue;
+      }
+      const gen = this.genOf(ownerUid);
       const dialogId = BigInt(item.dialogId);
       const signer = this.resolveOwnRelaySigner(ownerUid);
       const raw = unwrapBytes(item.wire);
@@ -682,7 +827,11 @@ export class SpiderRelayEngine {
         });
         changed = true;
       } catch {
-        remaining.push(item);
+        if (!this.forgottenAccounts.has(ownerUid) && this.genOf(ownerUid) === gen) {
+          remaining.push(item);
+        } else {
+          changed = true;
+        }
       }
     }
     if (changed) {
@@ -706,6 +855,8 @@ export class SpiderRelayEngine {
 
   /** Sends TYPE_HELLO announcing our honest DESKTOP_CAPS_LEVEL once per mailbox. */
   async sendHelloIfNeeded(key: SpiderChatKey | RelayBoxTarget): Promise<void> {
+    if (!this.canPollAccount(key.ownerUid)) return;
+    const gen = this.genOf(key.ownerUid);
     const hk = `${key.ownerUid}:${key.boxHex}:${DESKTOP_CAPS_LEVEL}`;
     if (this.helloSent.has(hk)) return;
     const signer = this.resolveOwnRelaySigner(key.ownerUid);
@@ -721,6 +872,7 @@ export class SpiderRelayEngine {
         replyTo: 0,
         envelope: new Uint8Array([DESKTOP_CAPS_LEVEL]),
       });
+      if (!this.isAccountActive(key.ownerUid, gen)) return;
       this.helloSent.add(hk);
       await this.persist();
     } catch {
@@ -846,11 +998,13 @@ export class SpiderRelayEngine {
     this.pollInFlight = true;
     this.lastPollMs = nowMs;
     const ownerAtStart = this.activeOwnerUid;
+    const ownerGen = this.genOf(ownerAtStart);
     try {
       await this.flushV2ControlOutbox().catch(() => undefined);
+      if (ownerAtStart !== 0n && !this.isAccountActive(ownerAtStart, ownerGen)) return;
       const { targets: boxesToPoll, fullSweep } = this.selectBoxesToPoll(nowMs, forceFullSweep);
       if (boxesToPoll.length === 0) {
-        if (ownerAtStart !== 0n && fullSweep) {
+        if (ownerAtStart !== 0n && fullSweep && this.isAccountActive(ownerAtStart, ownerGen)) {
           await this.v2Bridge?.onPollFinished(ownerAtStart, true);
         }
         return;
@@ -865,6 +1019,7 @@ export class SpiderRelayEngine {
 
       let anyMore = false;
       for (let i = 0; i < boxesToPoll.length; i += RELAY_MAX_BOXES) {
+        if (ownerAtStart !== 0n && !this.isAccountActive(ownerAtStart, ownerGen)) return;
         const batch = boxesToPoll.slice(i, i + RELAY_MAX_BOXES);
         const batchMore = await this.pollBatch(batch);
         if (batchMore) anyMore = true;
@@ -873,14 +1028,14 @@ export class SpiderRelayEngine {
       this.lastAnswerUnix = Math.floor(Date.now() / 1000);
       this.lastError = undefined;
       this.callbacks.onStatusChanged?.(this.getStatus());
-      if (ownerAtStart !== 0n && fullSweep) {
+      if (ownerAtStart !== 0n && fullSweep && this.isAccountActive(ownerAtStart, ownerGen)) {
         await this.v2Bridge?.onPollFinished(ownerAtStart, !anyMore);
       }
     } catch (err) {
       this.failures++;
       this.lastError = err instanceof Error ? err.message : String(err);
       this.callbacks.onStatusChanged?.(this.getStatus());
-      if (ownerAtStart !== 0n) {
+      if (ownerAtStart !== 0n && this.isAccountActive(ownerAtStart, ownerGen)) {
         await this.v2Bridge?.onPollFinished(ownerAtStart, false);
       }
     } finally {
@@ -937,6 +1092,7 @@ export class SpiderRelayEngine {
   }
 
   private async pollBatch(batch: readonly RelayBoxTarget[]): Promise<boolean> {
+    const gens = batch.map((k) => this.genOf(k.ownerUid));
     const reqBoxes = batch.map((k) => ({
       k: toBase64(k.relayKey),
       after: this.cursors.get(`${k.ownerUid}:${k.boxHex}`) ?? 0,
@@ -961,7 +1117,8 @@ export class SpiderRelayEngine {
 
     for (let i = 0; i < batch.length && i < respBoxes.length; i++) {
       const key = batch[i];
-      if (!this.canPollAccount(key.ownerUid)) continue;
+      const expectedGen = gens[i];
+      if (!this.isAccountActive(key.ownerUid, expectedGen)) continue;
       const boxResp = respBoxes[i];
       if (boxResp.more) anyMore = true;
       const cKey = `${key.ownerUid}:${key.boxHex}`;
@@ -971,8 +1128,12 @@ export class SpiderRelayEngine {
         this.lastActivitySec = Math.floor(Date.now() / 1000);
         let boxFailed = false;
         for (const entry of boxResp.items) {
+          if (!this.isAccountActive(key.ownerUid, expectedGen)) {
+            boxFailed = true;
+            break;
+          }
           const ok = await this.handleRawItem(key, entry.s, fromBase64(entry.d));
-          if (!ok) {
+          if (!ok || !this.isAccountActive(key.ownerUid, expectedGen)) {
             boxFailed = true;
             break;
           }
@@ -995,11 +1156,11 @@ export class SpiderRelayEngine {
         cursorsChanged = true;
       }
 
-      if (this.canPollAccount(key.ownerUid)) {
+      if (this.isAccountActive(key.ownerUid, expectedGen)) {
         this.cursors.set(cKey, cursor);
       }
 
-      if (boxResp.live && boxResp.live.length > 0) {
+      if (boxResp.live && boxResp.live.length > 0 && this.isAccountActive(key.ownerUid, expectedGen)) {
         const selfSigner = this.resolveOwnRelaySigner(key.ownerUid);
         for (const [age, b64] of boxResp.live) {
           const live = openRelayLive(fromBase64(b64), key.relayKey, key.itemKey);

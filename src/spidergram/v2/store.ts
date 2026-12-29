@@ -138,6 +138,7 @@ export class SpiderV2Store implements V2Storage {
   private readonly pendingBatches: PendingBatchRecord[] = [];
   private crashHook?: V2StoreCrashHook;
   private forceArchiveFail = false;
+  private forgotten = false;
 
   constructor(
     readonly ownerUid: bigint,
@@ -145,6 +146,11 @@ export class SpiderV2Store implements V2Storage {
     private readonly secureStore: SecureStoreBackend,
     private readonly wireChatIdOf: (ownerUid: bigint, dialogId: bigint) => bigint,
   ) {}
+
+  markForgotten(): void {
+    this.forgotten = true;
+    this.pendingBatches.length = 0;
+  }
 
   setCrashHook(hook?: V2StoreCrashHook): void {
     this.crashHook = hook;
@@ -169,12 +175,14 @@ export class SpiderV2Store implements V2Storage {
 
   /** Reloads all v2 state from IndexedDB and DPAPI. The previous state stays when any part cannot be read. */
   async reloadFromDisk(isReadOnly = false): Promise<void> {
+    if (this.forgotten) return;
     const key = isReadOnly
       ? await this.archive.findArchiveKey(this.ownerUid)
       : await this.archive.ensureArchiveKey(this.ownerUid);
     // The leader has not created the account storage yet
-    if (!key) return;
+    if (!key || this.forgotten) return;
     const snap = await this.archive.getBackend().loadV2Snapshot(this.ownerUid);
+    if (this.forgotten) return;
 
     let nextDeviceMeta: Uint8Array | undefined;
     const nextPreKeys = new Map<number, Uint8Array>();
@@ -278,6 +286,7 @@ export class SpiderV2Store implements V2Storage {
       }
     }
 
+    if (this.forgotten) return;
     this.archiveKey = key;
     this.deviceMeta = nextDeviceMeta;
     this.preKeys = nextPreKeys;
@@ -295,20 +304,29 @@ export class SpiderV2Store implements V2Storage {
   async flushPendingCommits(): Promise<void> {
     while (this.pendingBatches.length > 0) {
       const batch = this.pendingBatches.shift()!;
+      const writtenPreKeySlots: string[] = [];
       try {
+        if (this.forgotten) throw new Error('account logged out');
         // Step 1: Write new DPAPI pre-key files FIRST (atomic .tmp -> rename).
         // If crash happens before IDB commit, orphan DPAPI file is unreferenced and swept later.
         for (const pk of batch.preKeySaves) {
-          await this.secureStore.save(preKeySlotName(this.ownerUid, pk.preKeyId), toBase64(pk.data));
+          if (this.forgotten) throw new Error('account logged out');
+          const slot = preKeySlotName(this.ownerUid, pk.preKeyId);
+          await this.secureStore.save(slot, toBase64(pk.data));
+          writtenPreKeySlots.push(slot);
+          if (this.forgotten) throw new Error('account logged out');
         }
 
         // Step 2: Crash hook BEFORE single IDB commit
         this.crashHook?.(batch.plan.stage, false);
 
         // Step 3: Commit ALL IDB writes in ONE single transaction (ZERO awaits inside tx!)
+        if (this.forgotten) throw new Error('account logged out');
         await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+          if (this.forgotten) throw new Error('account logged out');
           await this.archive.getBackend().commitV2Atomic(this.ownerUid, batch.plan);
         });
+        if (this.forgotten) throw new Error('account logged out');
 
         // Step 4: Promote archive records, reveal committed sent_cache, and zero deleted pre-key RAM buffers
         if (batch.archiveAdded.length > 0) {
@@ -322,6 +340,11 @@ export class SpiderV2Store implements V2Storage {
         }
         batch.onApplied();
       } catch (err) {
+        if (this.forgotten) {
+          for (const slot of writtenPreKeySlots) {
+            await this.secureStore.remove(slot).catch(() => undefined);
+          }
+        }
         batch.onRollback();
         // Roll back any remaining queued batches too
         while (this.pendingBatches.length > 0) {
@@ -376,6 +399,7 @@ export class SpiderV2Store implements V2Storage {
 
   /** Wipes all in-memory state and all DPAPI pre-key slots of this account (IDB wiped by SpiderArchiveStore.forgetAccount). */
   async wipePreKeysAndMemory(): Promise<void> {
+    this.forgotten = true;
     for (const buf of this.preKeys.values()) buf.fill(0);
     this.preKeys.clear();
     if (this.deviceMeta) this.deviceMeta.fill(0);
@@ -740,7 +764,9 @@ export class SpiderV2Store implements V2Storage {
   }
 
   async putSentCache(cacheKey: string, dialogId: bigint, wire: string, epochHex?: string, nowSec = Math.floor(Date.now() / 1000)): Promise<void> {
+    if (this.forgotten) return;
     const key = this.archiveKey ?? await this.archive.ensureArchiveKey(this.ownerUid);
+    if (this.forgotten) return;
     const blob = sealStoreBlob(key, 'sent_cache', this.ownerUid, new TextEncoder().encode(cacheKey), new TextEncoder().encode(wire));
     const row: StoredV2SentCacheRow = {
       cacheKey,
@@ -751,19 +777,23 @@ export class SpiderV2Store implements V2Storage {
       blob,
     };
     await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      if (this.forgotten) return;
       await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
         stage: 'put_sent_cache',
         durability: 'NORMAL',
         putSentCache: [row],
       });
     });
-    this.sentCache.set(cacheKey, { dialogId, wire, epochHex, createdAt: nowSec });
+    if (!this.forgotten) {
+      this.sentCache.set(cacheKey, { dialogId, wire, epochHex, createdAt: nowSec });
+    }
   }
 
   async removeSentCache(cacheKey: string): Promise<void> {
-    if (!this.sentCache.has(cacheKey)) return;
+    if (this.forgotten || !this.sentCache.has(cacheKey)) return;
     this.sentCache.delete(cacheKey);
     await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      if (this.forgotten) return;
       await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
         stage: 'remove_sent_cache',
         durability: 'NORMAL',
@@ -773,6 +803,7 @@ export class SpiderV2Store implements V2Storage {
   }
 
   async pruneSentCache(olderThanUnix: number): Promise<void> {
+    if (this.forgotten) return;
     const toDel: string[] = [];
     for (const [k, v] of this.sentCache.entries()) {
       if (v.createdAt < olderThanUnix) toDel.push(k);
@@ -780,6 +811,7 @@ export class SpiderV2Store implements V2Storage {
     if (toDel.length === 0) return;
     for (const k of toDel) this.sentCache.delete(k);
     await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      if (this.forgotten) return;
       await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
         stage: 'prune_sent_cache',
         durability: 'NORMAL',
@@ -789,7 +821,9 @@ export class SpiderV2Store implements V2Storage {
   }
 
   async putPendingWire(entry: V2PendingWire): Promise<void> {
+    if (this.forgotten) return;
     const key = this.archiveKey ?? await this.archive.ensureArchiveKey(this.ownerUid);
+    if (this.forgotten) return;
     const pk = `${entry.dialogId.toString()}:${entry.wireHex}`;
     const scope = new TextEncoder().encode(pk);
     const blob = sealStoreBlob(key, 'pending_wire', this.ownerUid, scope, new TextEncoder().encode(entry.wire));
@@ -806,16 +840,20 @@ export class SpiderV2Store implements V2Storage {
       blob,
     };
     await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      if (this.forgotten) return;
       await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
         stage: 'put_pending_wire',
         durability: 'NORMAL',
         putPendingWires: [row],
       });
     });
-    this.pendingWires.set(pk, entry);
+    if (!this.forgotten) {
+      this.pendingWires.set(pk, entry);
+    }
   }
 
   async takePendingWiresForEpoch(dialogId: bigint, epochHex: string): Promise<V2PendingWire[]> {
+    if (this.forgotten) return [];
     const out: V2PendingWire[] = [];
     const pks: string[] = [];
     for (const [pk, pw] of this.pendingWires.entries()) {
@@ -828,6 +866,7 @@ export class SpiderV2Store implements V2Storage {
     out.sort((a, b) => a.date - b.date || a.msgId - b.msgId);
     for (const pk of pks) this.pendingWires.delete(pk);
     await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      if (this.forgotten) return;
       await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
         stage: 'take_pending_wires',
         durability: 'NORMAL',
@@ -838,6 +877,7 @@ export class SpiderV2Store implements V2Storage {
   }
 
   async prunePendingWires(olderThanUnix: number): Promise<void> {
+    if (this.forgotten) return;
     const pks: string[] = [];
     for (const [pk, pw] of this.pendingWires.entries()) {
       if (pw.createdAt < olderThanUnix) pks.push(pk);
@@ -845,6 +885,7 @@ export class SpiderV2Store implements V2Storage {
     if (pks.length === 0) return;
     for (const pk of pks) this.pendingWires.delete(pk);
     await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      if (this.forgotten) return;
       await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
         stage: 'prune_pending_wires',
         durability: 'NORMAL',
@@ -866,9 +907,10 @@ export class SpiderV2Store implements V2Storage {
   }
 
   async putMeta(k: string, v: string): Promise<void> {
-    if (this.meta.get(k) === v) return;
+    if (this.forgotten || this.meta.get(k) === v) return;
     this.meta.set(k, v);
     await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      if (this.forgotten) return;
       await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
         stage: 'put_v2_meta',
         durability: 'NORMAL',
@@ -878,9 +920,10 @@ export class SpiderV2Store implements V2Storage {
   }
 
   async deleteMeta(k: string): Promise<void> {
-    if (!this.meta.has(k)) return;
+    if (this.forgotten || !this.meta.has(k)) return;
     this.meta.delete(k);
     await this.archive.enqueueAccountOp(this.ownerUid, async () => {
+      if (this.forgotten) return;
       await this.archive.getBackend().commitV2Atomic(this.ownerUid, {
         stage: 'delete_v2_meta',
         durability: 'NORMAL',

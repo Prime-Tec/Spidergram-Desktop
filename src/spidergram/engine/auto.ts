@@ -311,6 +311,18 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     await super.migrateAccount(ownerUid);
   }
 
+  setForgetDrainTimeoutForTest(ms: number): void {
+    this.keyStore.setForgetDrainTimeoutForTest(ms);
+    this.capsStore.setForgetDrainTimeoutForTest(ms);
+    super.setForgetDrainTimeoutForTest(ms);
+  }
+
+  allowAccount(ownerUid: bigint): void {
+    this.keyStore.allowAccount(ownerUid);
+    this.capsStore.allowAccount(ownerUid);
+    super.allowAccount(ownerUid);
+  }
+
   async forgetAccount(ownerUid: bigint): Promise<void> {
     const results = await Promise.allSettled([
       this.keyStore.forgetAccount(ownerUid),

@@ -354,19 +354,40 @@ class AccountRuntime {
     return next;
   }
 
-  async drainQueue(): Promise<void> {
-    await this.queue.catch(() => undefined);
+  currentQueue(): Promise<unknown> {
+    return this.queue;
+  }
+
+  async drainQueue(timeoutMs?: number): Promise<boolean> {
+    const tail = this.queue.catch(() => undefined);
+    if (timeoutMs === undefined) {
+      await tail;
+      return true;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    });
+    try {
+      return await Promise.race([tail.then(() => true), timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 }
+
+const DEFAULT_V2_FORGET_DRAIN_TIMEOUT_MS = 500;
 
 export class SpiderV2Manager {
   private readonly runtimes = new Map<bigint, AccountRuntime>();
   private readonly initPromises = new Map<bigint, Promise<AccountRuntime>>();
+  private readonly forgottenAccounts = new Set<bigint>();
   private readonly lockProvider: AccountLockProvider;
   private crashHook?: V2StoreCrashHook;
   private catchupRequestTimeoutMs = CATCHUP_REQUEST_TIMEOUT_MS;
   private catchupRetryBaseMs = CATCHUP_RETRY_BASE_MS;
   private catchupMaxTransientRetries = MAX_CATCHUP_TRANSIENT_RETRIES;
+  private forgetDrainTimeoutMs = DEFAULT_V2_FORGET_DRAIN_TIMEOUT_MS;
 
   // Server-anchored monotonic clock
   private anchoredServerTimeSec = 0;
@@ -540,6 +561,16 @@ export class SpiderV2Manager {
     if (opts.transientRetries !== undefined) this.catchupMaxTransientRetries = Math.max(0, opts.transientRetries);
   }
 
+  setForgetDrainTimeoutForTest(ms: number): void {
+    this.forgetDrainTimeoutMs = Math.max(10, ms);
+  }
+
+  /** Re-enables v2 account loading upon a fresh explicit login. */
+  allowAccount(ownerUid: bigint): void {
+    if (ownerUid === 0n) return;
+    this.forgottenAccounts.delete(ownerUid);
+  }
+
   storeFor(ownerUid: bigint): SpiderV2Store | undefined {
     return this.runtimes.get(ownerUid)?.store;
   }
@@ -590,7 +621,7 @@ export class SpiderV2Manager {
 
   /** Must not be awaited inside `AccountRuntime.enqueue`, because it waits for work in the same queue. */
   async ensureAccountLoaded(ownerUid: bigint): Promise<AccountRuntime | undefined> {
-    if (ownerUid === 0n) return undefined;
+    if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid)) return undefined;
     let rt = this.runtimes.get(ownerUid);
     if (!rt || !rt.initialized || rt.forgotten) {
       let pending = this.initPromises.get(ownerUid);
@@ -602,8 +633,11 @@ export class SpiderV2Manager {
       }
       rt = await pending;
     }
+    if (!rt || rt.forgotten || this.forgottenAccounts.has(ownerUid)) return undefined;
     await rt.handoverPromise;
+    if (rt.forgotten || this.forgottenAccounts.has(ownerUid)) return undefined;
     if (!rt.isStateFresh) await this.refreshStandbyState(ownerUid).catch(() => undefined);
+    if (rt.forgotten || this.forgottenAccounts.has(ownerUid)) return undefined;
     return rt;
   }
 
@@ -612,7 +646,7 @@ export class SpiderV2Manager {
     if (this.crashHook) store.setCrashHook(this.crashHook);
 
     const lock: AccountCoreLock = new AccountCoreLock(ownerUid, this.lockProvider, (becameLeader) => {
-      if (rt.forgotten) return;
+      if (rt.forgotten || this.forgottenAccounts.has(ownerUid)) return;
       if (becameLeader) {
         this.startTakeover(rt);
       } else {
@@ -621,20 +655,44 @@ export class SpiderV2Manager {
       }
     });
     const rt = new AccountRuntime(ownerUid, store, () => BigInt(this.serverNowSeconds()), lock);
+    if (this.forgottenAccounts.has(ownerUid)) {
+      rt.forgotten = true;
+      store.markForgotten();
+      return rt;
+    }
     this.runtimes.set(ownerUid, rt);
     this.attachSystemLifecycleListeners();
 
     await rt.enqueue(async () => {
-      if (rt.forgotten) return;
+      if (rt.forgotten || this.forgottenAccounts.has(ownerUid)) return;
       if (await lock.acquireOrStandby()) {
+        if (rt.forgotten || this.forgottenAccounts.has(ownerUid)) {
+          await lock.release().catch(() => undefined);
+          return;
+        }
         rt.leadershipState = 'acquiring';
         await this.takeOverLocked(rt);
       } else {
+        if (rt.forgotten || this.forgottenAccounts.has(ownerUid)) return;
         await this.loadStandbyLocked(rt).catch(() => undefined);
+      }
+      if (rt.forgotten || this.forgottenAccounts.has(ownerUid)) {
+        rt.leaveLeadership();
+        await lock.release().catch(() => undefined);
+        return;
       }
       rt.initialized = true;
       this.announceLeadership(rt);
     });
+    if (rt.forgotten || this.forgottenAccounts.has(ownerUid)) {
+      if (this.runtimes.get(ownerUid) === rt) this.runtimes.delete(ownerUid);
+      rt.forgotten = true;
+      rt.leaveLeadership();
+      store.markForgotten();
+      await store.wipePreKeysAndMemory().catch(() => undefined);
+      await lock.release().catch(() => undefined);
+      return rt;
+    }
     // The lock can be granted while the standby state is still loading
     if (lock.isLeader()) this.startTakeover(rt);
     return rt;
@@ -3215,16 +3273,28 @@ export class SpiderV2Manager {
   }
 
   /**
-   * Logout cleanup: sets `forgotten = true` FIRST, cancels timers, drains the per-account queue,
+   * Logout cleanup: sets `forgotten = true` FIRST, cancels timers, waits briefly for the per-account queue,
    * wipes RAM & DPAPI pre-key files, and releases AccountCoreLock BEFORE archive DB deletion!
    */
   async forgetAccount(ownerUid: bigint): Promise<void> {
     if (ownerUid === 0n) return;
+    this.forgottenAccounts.add(ownerUid);
     const rt = this.runtimes.get(ownerUid);
     this.runtimes.delete(ownerUid);
-    if (!rt) return;
+    if (!rt) {
+      const prefix = `v2_pk_${ownerUid.toString()}_`;
+      if (this.secureStore.listPrefix) {
+        const slots = await this.secureStore.listPrefix(prefix).catch(() => []);
+        for (const s of slots) {
+          await this.secureStore.remove(s).catch(() => undefined);
+        }
+      }
+      return;
+    }
 
     rt.forgotten = true;
+    rt.leaveLeadership();
+    rt.store.markForgotten();
     for (const timer of rt.scheduledEpochRefresh.values()) clearTimeout(timer);
     rt.scheduledEpochRefresh.clear();
     if (rt.catchupRetryTimer !== undefined) {
@@ -3239,8 +3309,9 @@ export class SpiderV2Manager {
     rt.relaySynced = false;
     rt.telegramCatchupRunning = false;
 
-    // Drain any in-flight queued work so no background write recreates IndexedDB after forgetAccount!
-    await rt.drainQueue();
+    // Wait briefly for in-flight work, but never block logout indefinitely on a long task.
+    const queueTail = rt.currentQueue();
+    const drained = await rt.drainQueue(this.forgetDrainTimeoutMs);
 
     rt.epochToDialog.clear();
     rt.unknownSearchAtMs.clear();
@@ -3255,6 +3326,14 @@ export class SpiderV2Manager {
 
     await rt.store.wipePreKeysAndMemory();
     await rt.lock.release();
+
+    if (!drained) {
+      void queueTail.finally(() => {
+        if (this.forgottenAccounts.has(ownerUid)) {
+          void rt.store.wipePreKeysAndMemory().catch(() => undefined);
+        }
+      });
+    }
   }
 
   /** Gracefully releases all locks (used on window close / multi-window handover tests). */
