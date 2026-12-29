@@ -18,6 +18,7 @@ import { copyTextToClipboardFromPromise } from '../../../util/clipboard';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
 import { compact } from '../../../util/iteratees';
 import { clearMediaSession } from '../../../util/mediaSession';
+import { spidergramRuntime } from '../../../spidergram/runtime/spidergramRuntime';
 import { Bundles, loadBundle } from '../../../util/moduleLoader';
 import {
   getMediaFilename,
@@ -162,6 +163,7 @@ addActionHandler('setEditingId', (global, actions, payload): ActionReturnType =>
 
   const { chatId, threadId, type } = currentMessageList;
   const paramName = type === 'scheduled' ? 'editingScheduledId' : 'editingId';
+  spidergramRuntime.setEditingMessage(messageId !== undefined ? chatId : undefined, messageId, type === 'scheduled');
 
   return replaceThreadLocalStateParam(global, chatId, threadId, paramName, messageId);
 });

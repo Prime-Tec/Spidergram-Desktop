@@ -1418,6 +1418,25 @@ export class SpiderV2Engine {
     ]);
   }
 
+  /** Marks or clears local safety-code verification for a pinned v2 device, optionally requiring exact Ed25519 match. */
+  setDeviceVerified(
+    chatId: bigint,
+    userId: bigint,
+    deviceId: bigint,
+    verified: boolean,
+    expectedEd25519?: Uint8Array,
+  ): boolean {
+    const st = this.chat(chatId);
+    const p = st.knownDevices.get(`${userId}:${deviceId}`);
+    if (!p || p.rejected) return false;
+    if (expectedEd25519 && !bytesEqual(p.ed25519Pub, expectedEd25519)) return false;
+    if (p.verified === verified) return true;
+    p.verified = verified;
+    return this.commitOrClearChat(chatId, 'verify_local', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
+  }
+
   rejectDevice(chatId: bigint, userId: bigint, deviceId: bigint): boolean {
     const st = this.chat(chatId);
     const k = `${userId}:${deviceId}`;

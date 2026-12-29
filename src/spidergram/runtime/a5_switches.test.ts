@@ -93,6 +93,7 @@ describe('A5 Runtime Enforcement (alwaysEncrypt, noScreenshots lifecycle, 3 noti
     const ordinaryMsg: Partial<ApiMessage> = {
       id: 50,
       chatId,
+      date: 1_700_000_000,
       content: { text: { text: 'Обычное сообщение без шифрования' } },
     };
     const encryptedWireMsg: Partial<ApiMessage> = {
@@ -129,7 +130,23 @@ describe('A5 Runtime Enforcement (alwaysEncrypt, noScreenshots lifecycle, 3 noti
     expect(priv3.hideBody).toBe(true);
     expect(priv3.replacementBody).toBe('Новое сообщение');
 
-    // Ordinary non-encrypted message is untouched
+    // Ordinary non-encrypted message in an ordinary chat is untouched
+    const ordinaryOtherChatMsg: Partial<ApiMessage> = {
+      id: 50,
+      chatId: '3003',
+      content: { text: { text: 'Обычное сообщение без шифрования' } },
+    };
+    const plainChatPriv = spidergramRuntime.getNotificationPrivacy('3003', ordinaryOtherChatMsg);
+    expect(plainChatPriv.isEncrypted).toBe(false);
+    expect(plainChatPriv.hideIdentity).toBe(false);
+
+    // Unknown-metadata message in an encrypted chat fails closed under NOTIFY_NOTHING
+    const unknownPriv = spidergramRuntime.getNotificationPrivacy(chatId, ordinaryMsg);
+    expect(unknownPriv.isEncrypted).toBe(true);
+    expect(unknownPriv.hideIdentity).toBe(true);
+
+    // Genuine plaintext message inspected by runtime in an encrypted chat remains untouched
+    spidergramRuntime.decryptApiMessageInPlace(ordinaryMsg as ApiMessage);
     const plainPriv = spidergramRuntime.getNotificationPrivacy(chatId, ordinaryMsg);
     expect(plainPriv.isEncrypted).toBe(false);
     expect(plainPriv.hideIdentity).toBe(false);

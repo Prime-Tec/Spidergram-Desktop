@@ -12,7 +12,7 @@
  *  - Per-packet confirmEpochPacketSent, autoRotate=false with background rotation, Step 0 clean epoch
  *    recovery with SHA-256 leader stagger + explicit-send ensureEpochForSend + plainOk invalidation.
  */
-import { bytesEqual, fromHex, toHex, utf8Encode } from '../core/bytes';
+import { bytesEqual, fromBase64, fromHex, toBase64, toHex, utf8Encode } from '../core/bytes';
 import { CONTEXT_FORWARD, CONTEXT_MESSAGE, SPIDER_CONTROL, unwrapBytes, wireChatId } from '../core/codec';
 import type { DeviceBundle, DeviceIdentity } from '../core/control';
 import { sha256 } from '../core/crypto';
@@ -1094,6 +1094,108 @@ export class SpiderV2Manager {
       rejected: p.rejected,
       verified: p.verified,
     }));
+  }
+
+  listVerifiedDevicesForBackupSync(
+    ownerUid: bigint,
+    dialogId: bigint,
+  ): Array<{ userId: bigint; deviceId: bigint; ed25519Public: Uint8Array; code: string }> {
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized) return [];
+    const st = rt.engine.chat(wireChatId(ownerUid, dialogId));
+    const out: Array<{ userId: bigint; deviceId: bigint; ed25519Public: Uint8Array; code: string }> = [];
+    for (const p of st.knownDevices.values()) {
+      if (!p.verified || p.rejected) continue;
+      out.push({
+        userId: p.userId,
+        deviceId: p.deviceId,
+        ed25519Public: p.ed25519Pub.slice(),
+        code: v2SafetyCode16(p.ed25519Pub),
+      });
+    }
+    return out;
+  }
+
+  private verifiedBackupMetaKey(dialogId: bigint): string {
+    return `verified_bk:${dialogId.toString()}`;
+  }
+
+  private readRestoredVerifiedMap(rt: AccountRuntime, dialogId: bigint): Record<string, string> {
+    const raw = rt.store.getMeta(this.verifiedBackupMetaKey(dialogId));
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, string> : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private applyRestoredVerifiedIfMatchedLocked(rt: AccountRuntime, dialogId: bigint, wCid: bigint): boolean {
+    const map = this.readRestoredVerifiedMap(rt, dialogId);
+    const keys = Object.keys(map);
+    if (keys.length === 0) return false;
+    let changed = false;
+    const st = rt.engine.chat(wCid);
+    for (const dk of keys) {
+      const p = st.knownDevices.get(dk);
+      if (!p || p.verified || p.rejected) continue;
+      const expected = fromBase64(map[dk]);
+      if (expected.length > 0 && bytesEqual(p.ed25519Pub, expected)) {
+        if (rt.engine.setDeviceVerified(wCid, p.userId, p.deviceId, true, expected)) {
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  async setDeviceVerified(
+    ownerUid: bigint,
+    dialogId: bigint,
+    userId: bigint,
+    deviceId: bigint,
+    verified: boolean,
+    expectedEd25519?: Uint8Array,
+  ): Promise<boolean> {
+    if (ownerUid === 0n || dialogId === 0n) return false;
+    const rt = await this.ensureAccountLoaded(ownerUid);
+    if (!rt || !rt.isActiveLeader()) return false;
+    const wCid = wireChatId(ownerUid, dialogId);
+    let ok = false;
+    await rt.enqueue(async () => {
+      if (!rt.isActiveLeader()) return;
+      await rt.store.rememberDialogMapping(wCid, dialogId);
+      if (!rt.engine.setDeviceVerified(wCid, userId, deviceId, verified, expectedEd25519)) return;
+      await this.flushOrReload(rt);
+      ok = true;
+    });
+    if (ok) this.transport.onV2StateChanged?.(ownerUid, dialogId);
+    return ok;
+  }
+
+  /** Stores an Ed25519-bound verification mark from backup and applies it now or upon future ANNOUNCE_V2 (B19/A22). */
+  async restoreVerifiedDevice(
+    ownerUid: bigint,
+    dialogId: bigint,
+    userId: bigint,
+    deviceId: bigint,
+    ed25519Public: Uint8Array,
+  ): Promise<void> {
+    if (ownerUid === 0n || dialogId === 0n || userId <= 0n || deviceId === 0n || ed25519Public.length === 0) return;
+    const rt = await this.ensureAccountLoaded(ownerUid);
+    if (!rt || !rt.isActiveLeader()) return;
+    const wCid = wireChatId(ownerUid, dialogId);
+    await rt.enqueue(async () => {
+      if (!rt.isActiveLeader()) return;
+      const map = this.readRestoredVerifiedMap(rt, dialogId);
+      const dk = `${userId}:${deviceId}`;
+      map[dk] = toBase64(ed25519Public);
+      await rt.store.putMeta(this.verifiedBackupMetaKey(dialogId), JSON.stringify(map));
+      if (rt.engine.setDeviceVerified(wCid, userId, deviceId, true, ed25519Public)) {
+        await this.flushOrReload(rt);
+      }
+    });
   }
 
   /** Builds UI device views for a v2 chat strictly from the v2 engine state (R5). */
@@ -2263,6 +2365,9 @@ export class SpiderV2Manager {
           }
           return;
         }
+        if (this.applyRestoredVerifiedIfMatchedLocked(rt, dialogId, wCid)) {
+          await this.flushOrReload(rt);
+        }
         for (const [epHex, ep] of rt.engine.chat(wCid).epochs.entries()) {
           if (!epochsBefore.has(epHex)) {
             rt.epochToDialog.set(epHex, dialogId);
@@ -2392,6 +2497,8 @@ export class SpiderV2Manager {
         }
         await this.flushOrReload(rt);
         if (res.accepted) {
+          this.applyRestoredVerifiedIfMatchedLocked(rt, dialogId, wCid);
+          await this.flushOrReload(rt);
           epochInstalled = true;
           if (res.epochId) {
             installedEpochIds.push(res.epochId);

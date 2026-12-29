@@ -6,6 +6,7 @@ import { SCHEDULED_WHEN_ONLINE } from '../config';
 import { getDayStartAt } from '../util/dates/dateMath';
 import { getRepeatModeFromSeconds, getRepeatPeriodSeconds } from '../util/scheduledMessages';
 import { getServerTimeOffset } from '../util/serverTime';
+import { spidergramRuntime } from '../spidergram/runtime/spidergramRuntime';
 import useLang from './useLang';
 import useLastCallback from './useLastCallback';
 
@@ -69,6 +70,7 @@ const useSchedule = (
       selectedAt={scheduledDefaultDate.getTime()}
       maxAt={getDayStartAt(scheduledMaxDate)}
       isFutureMode
+      description={spidergramRuntime.getScheduledGroupWarning()}
       secondButtonLabel={canScheduleUntilOnline ? lang('ScheduleSendWhenOnline') : undefined}
       onClose={handleCloseCalendar}
       onSubmit={handleMessageSchedule}

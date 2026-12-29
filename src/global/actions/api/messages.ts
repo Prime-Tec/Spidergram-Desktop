@@ -1822,7 +1822,11 @@ addActionHandler('markMessagesRead', async (global, actions, payload): Promise<v
 
 addActionHandler('loadWebPagePreview', async (global, actions, payload): Promise<void> => {
   const { chatId, threadId, text } = payload;
-  if (spidergramRuntime.shouldBlockPlaintext(chatId, threadId)) {
+  const editingMessage = selectEditingMessage(global, chatId, threadId, 'thread')
+    || selectEditingMessage(global, chatId, threadId, 'scheduled');
+  if (spidergramRuntime.shouldBlockPlaintext(chatId, threadId)
+    || spidergramRuntime.isEditingEncryptedMessage(chatId)
+    || (editingMessage && spidergramRuntime.isMessageEncrypted(chatId, editingMessage))) {
     return;
   }
   const tokenKey = `${chatId}_${threadId}`;

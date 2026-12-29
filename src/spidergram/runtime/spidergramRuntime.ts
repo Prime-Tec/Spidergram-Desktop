@@ -229,6 +229,7 @@ import {
   SpiderFoldersManager,
   SpiderGhostEngine,
   SpiderGifsManager,
+  LATER_GROUP_EXCLUDED_WARNING,
   LATER_OLD_TEXT,
   type LaterChat,
   type LaterEntry,
@@ -416,6 +417,7 @@ export interface SpiderChatUiState {
   waitsForKey: boolean;
   canSendAdminHistory30d: boolean;
   scheduledTooFarWarning?: string;
+  scheduledGroupWarning?: string;
 }
 
 type RawApiCaller = <T extends keyof Methods>(fnName: T, ...args: MethodArgs<T>) => Promise<unknown>;
@@ -520,6 +522,9 @@ export class SpidergramDesktopRuntime {
   private serverFolderCount = 0;
   private openWebChatId = '';
   private openThreadId = 0n;
+  private editingMessageRef: { chatId: string; messageId: number; isScheduled?: boolean } | undefined;
+  /** Cached Telegram/live reaction counts per "webChatId:msgId" so offline relay reactions merge instead of wiping. */
+  private readonly messageReactionsCache = new Map<string, ApiReactionCount[]>();
   private telegramConnected = false;
   private initialized = false;
   private initPromise: Promise<void> | undefined;
@@ -716,8 +721,8 @@ export class SpidergramDesktopRuntime {
       onRelayDelete: (ownerUid, dialogId, wireIds, senderUid, isContent) => {
         this.handleRelayDelete(ownerUid, dialogId, wireIds, senderUid, isContent);
       },
-      onRelayReaction: (ownerUid, dialogId, replyWireHex, _senderUid, reactions) => {
-        this.handleRelayReaction(ownerUid, dialogId, replyWireHex, reactions);
+      onRelayReaction: (ownerUid, dialogId, replyWireHex, senderUid, reactions) => {
+        this.handleRelayReaction(ownerUid, dialogId, replyWireHex, senderUid, reactions);
       },
       onRelayBoard: (ownerUid, dialogId, senderUid, date, envelope) => {
         this.handleRelayBoard(ownerUid, dialogId, senderUid, date, envelope);
@@ -1218,7 +1223,10 @@ export class SpidergramDesktopRuntime {
     replacementTitle?: string;
     replacementBody?: string;
   } {
-    const encrypted = this.isMessageEncrypted(webChatId, msg);
+    const hasKnownMeta = Boolean(webChatId && msg?.id !== undefined
+      && this.msgMeta.has(messageKey({ chatId: webChatId, id: msg.id, isScheduled: msg.isScheduled })));
+    const chatEncOrWaiting = Boolean(webChatId && this.shouldBlockPlaintext(webChatId));
+    const encrypted = this.isMessageEncrypted(webChatId, msg) || (!hasKnownMeta && chatEncOrWaiting);
     if (!encrypted || !webChatId || this.currentUserId === 0n) {
       return {
         mode: NOTIFY_NAME_AND_TEXT,
@@ -1258,8 +1266,44 @@ export class SpidergramDesktopRuntime {
     };
   }
 
+  /** Tracks the message currently being edited in the composer so encrypted edits stay protected even if lock is open (B21). */
+  setEditingMessage(webChatId: string | undefined, messageId?: number, isScheduled?: boolean): void {
+    if (!webChatId || messageId === undefined) {
+      this.editingMessageRef = undefined;
+      return;
+    }
+    this.editingMessageRef = { chatId: webChatId, messageId, isScheduled };
+  }
+
+  isEditingEncryptedMessage(webChatId?: string): boolean {
+    const ref = this.editingMessageRef;
+    if (!ref) return false;
+    if (webChatId && ref.chatId !== webChatId) return false;
+    const dialogId = safeToSpiderDialogId(ref.chatId);
+    const key = messageKey({ chatId: ref.chatId, id: ref.messageId, isScheduled: ref.isScheduled });
+    return this.isMessageEncrypted(ref.chatId, { id: ref.messageId, isScheduled: ref.isScheduled })
+      || isRelayUiMessageId(ref.messageId)
+      || this.msgToWireId.has(key)
+      || Boolean(ref.isScheduled && dialogId !== 0n && this.later.find(dialogId, ref.messageId));
+  }
+
+  /** Returns the group scheduled-message warning text for encrypted/waiting groups (B25 / K18 / A27). */
+  getScheduledGroupWarning(webChatId?: string): string | undefined {
+    const targetChat = webChatId ?? this.openWebChatId;
+    if (!targetChat || this.currentUserId === 0n) return undefined;
+    const dialogId = safeToSpiderDialogId(targetChat);
+    if (dialogId >= 0n) return undefined;
+    if (!this.shouldBlockPlaintext(targetChat) && !this.isEncryptedOrWaitingDialog(this.currentUserId, dialogId)) {
+      return undefined;
+    }
+    return LATER_GROUP_EXCLUDED_WARNING;
+  }
+
   isOpenChatEncryptedOrWaiting(): boolean {
     if (this.currentUserId !== 0n && (!this.initialized || !this.v2.isAccountLoadedSync(this.currentUserId))) {
+      return true;
+    }
+    if (this.isEditingEncryptedMessage(this.openWebChatId)) {
       return true;
     }
     return this.shouldBlockPlaintext(this.openWebChatId, this.openThreadId);
@@ -1827,6 +1871,8 @@ export class SpidergramDesktopRuntime {
     this.pendingOutgoingNotes.clear();
     this.dialogToWebChat.clear();
     this.knownPeers.clear();
+    this.editingMessageRef = undefined;
+    this.messageReactionsCache.clear();
     this.notifyUi();
     if (errors.length > 0) throw errors[0];
   }
@@ -1996,15 +2042,18 @@ export class SpidergramDesktopRuntime {
           plainTopics: [],
         });
 
-        // 2. Per-chat settings (keys + explicit A5 overrides)
+        // 2. Per-chat settings (v1 keys + v2 chats + auto-enabled chats + explicit A5 overrides)
         const dialogs = new Set<bigint>([
           ...this.keyStore.listChats(ownerUid),
+          ...this.v2.listV2DialogsSync(ownerUid),
+          ...this.auto.listEnabledDialogs(ownerUid),
           ...this.securityPrefs.listOverriddenDialogs(ownerUid),
         ]);
         for (const did of dialogs) {
           if (did === 0n || excluded.has(did)) continue;
           let flags = 0;
-          if (this.keyStore.currentForSending(ownerUid, did)) flags |= CHAT_FLAG_SEND;
+          const sendEnabled = !this.keyStore.isSendExplicitlyDisabled(ownerUid, did);
+          if (sendEnabled) flags |= CHAT_FLAG_SEND;
           if (did > 0n) {
             if (this.noCopy.byMe(ownerUid, did)) flags |= CHAT_FLAG_NO_COPY_ME;
             if (this.noCopy.byThem(ownerUid, did)) flags |= CHAT_FLAG_NO_COPY_THEM;
@@ -2028,12 +2077,33 @@ export class SpidergramDesktopRuntime {
       },
       collectVerifiedDevices: (ownerUid, excluded) => {
         const out: BackupVerifiedDevice[] = [];
-        for (const did of this.keyStore.listChats(ownerUid)) {
+        const seen = new Set<string>();
+        const allDialogs = new Set<bigint>([
+          ...this.keyStore.listChats(ownerUid),
+          ...this.v2.listV2DialogsSync(ownerUid),
+        ]);
+        for (const did of allDialogs) {
           if (excluded.has(did)) continue;
+          for (const v2d of this.v2.listVerifiedDevicesForBackupSync(ownerUid, did)) {
+            const key = `${did}:${v2d.userId}:${v2d.deviceId}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push({
+              dialogId: did,
+              userId: v2d.userId,
+              deviceId: v2d.deviceId,
+              verified: true,
+              ed25519Public: v2d.ed25519Public,
+              label: v2d.code,
+            });
+          }
           for (const dv of this.auto.listDevices(ownerUid, did)) {
             if (!dv.verified) continue;
+            const key = `${did}:${dv.userId}:${dv.deviceId}`;
+            if (seen.has(key)) continue;
             const pub = this.auto.getDeviceEd25519Public(dv.deviceKey);
             if (!pub) continue;
+            seen.add(key);
             out.push({
               dialogId: did,
               userId: dv.userId,
@@ -2123,6 +2193,7 @@ export class SpidergramDesktopRuntime {
         for (const vd of devices) {
           if (vd.verified && vd.ed25519Public.length > 0) {
             await this.auto.restoreVerifiedDevice(ownerUid, vd.dialogId, vd.userId, vd.deviceId, vd.ed25519Public);
+            await this.v2.restoreVerifiedDevice(ownerUid, vd.dialogId, vd.userId, vd.deviceId, vd.ed25519Public);
           }
         }
       },
@@ -2310,6 +2381,11 @@ export class SpidergramDesktopRuntime {
       const isOut = (rec.flags & ARCHIVE_FLAG_OUT) !== 0 || rec.senderId === uid;
       const senderStr = (rec.senderId > 0n ? rec.senderId : uid).toString();
       const restoredReplyInfo = this.buildRestoredReplyInfo(rec.topicId, rec.replyToMsgId);
+      const adminTransferred = (rec.flags & ARCHIVE_FLAG_ADMIN_TRANSFERRED) !== 0;
+      const untrustedFromArchive = (rec.flags & ARCHIVE_FLAG_UNTRUSTED_LOCK) !== 0;
+      const legacyFormat = (rec.flags & ARCHIVE_FLAG_LEGACY_FORMAT) !== 0;
+      const trustedLock = !adminTransferred && !untrustedFromArchive && !legacyFormat;
+      const trustExtras = { trustedLock, adminTransferred, legacyFormat };
 
       if (isMedia) {
         const desc = unpackMediaDescriptor(rec.body);
@@ -2334,6 +2410,7 @@ export class SpidergramDesktopRuntime {
             encrypted: true,
             relayOnly: true,
             wireId: wireHex,
+            ...trustExtras,
           });
           this.msgToWireId.set(`${webChatId}:${uiId}`, wireHex);
           this.emitUpdate?.({
@@ -2355,7 +2432,7 @@ export class SpidergramDesktopRuntime {
         } else {
           const cap = desc?.caption || '';
           const fallbackText = cap ? `📎 Файл не сохранялся в копии\n${cap}` : '📎 Файл не сохранялся в копии';
-          this.emitSyntheticTextMessage(webChatId, uiId, rec.date, fallbackText, undefined, isOut, wireHex, true, restoredReplyInfo, senderStr, rec.editDate);
+          this.emitSyntheticTextMessage(webChatId, uiId, rec.date, fallbackText, undefined, isOut, wireHex, true, restoredReplyInfo, senderStr, rec.editDate, trustExtras);
         }
       } else {
         const body = unpackBody(rec.body);
@@ -2372,6 +2449,7 @@ export class SpidergramDesktopRuntime {
           restoredReplyInfo,
           senderStr,
           rec.editDate,
+          trustExtras,
         );
       }
       await this.archive.markRelayPlaced(uid, wireHex);
@@ -2464,7 +2542,11 @@ export class SpidergramDesktopRuntime {
 
   /** Called by UI when user switches open chat or forum topic. */
   setOpenChat(webChatId: string | undefined, threadId?: number | string): void {
-    this.openWebChatId = webChatId || '';
+    const nextChat = webChatId || '';
+    if (this.editingMessageRef && this.editingMessageRef.chatId !== nextChat) {
+      this.editingMessageRef = undefined;
+    }
+    this.openWebChatId = nextChat;
     this.openThreadId = threadId && Number(threadId) > 0 ? BigInt(Number(threadId)) : 0n;
     const dialogId = webChatId ? safeToSpiderDialogId(webChatId) : 0n;
     if (webChatId && dialogId !== 0n && this.currentUserId !== 0n) {
@@ -2728,6 +2810,7 @@ export class SpidergramDesktopRuntime {
       waitsForKey,
       canSendAdminHistory30d,
       scheduledTooFarWarning: this.scheduledWarningByChat.get(webChatId),
+      scheduledGroupWarning: this.getScheduledGroupWarning(webChatId),
     };
   }
 
@@ -3156,9 +3239,7 @@ export class SpidergramDesktopRuntime {
       id: webChatId,
       chat: { isProtected: isProt },
     });
-    if (this.openWebChatId === webChatId) {
-      void setWindowScreenProtection(isProt);
-    }
+    this.refreshWindowScreenProtection();
     this.notifyUi();
 
     // Send encrypted notice message (our rule is automatically attached via extras.noCopy)
@@ -3456,6 +3537,7 @@ export class SpidergramDesktopRuntime {
       const [params] = args as unknown as [{ chat?: ApiChat; messageIds?: number[]; text?: unknown[] }];
       if (params && 'chat' in params && params.chat) {
         if (this.shouldBlockPlaintext(params.chat.id)
+          || this.isEditingEncryptedMessage(params.chat.id)
           || params.messageIds?.some((id) => this.msgMeta.get(`${params.chat!.id}:${id}`)?.encrypted)) {
           return { handled: true, response: undefined };
         }
@@ -3470,9 +3552,11 @@ export class SpidergramDesktopRuntime {
         const hasEncMsg = (params.messageId !== undefined && this.msgMeta.get(`${params.chat.id}:${params.messageId}`)?.encrypted)
           || (params.id !== undefined && this.msgMeta.get(`${params.chat.id}:${params.id}`)?.encrypted)
           || Boolean(params.messageIds?.some((mid) => this.msgMeta.get(`${params.chat!.id}:${mid}`)?.encrypted));
-        if (this.shouldBlockPlaintext(params.chat.id) || hasEncMsg) {
+        if (this.shouldBlockPlaintext(params.chat.id) || this.isEditingEncryptedMessage(params.chat.id) || hasEncMsg) {
           return { handled: true, response: undefined };
         }
+      } else if (this.isEditingEncryptedMessage(this.openWebChatId)) {
+        return { handled: true, response: undefined };
       }
     }
     if (fnName === 'searchMessagesInChat') {
@@ -7413,6 +7497,11 @@ export class SpidergramDesktopRuntime {
           }
         }
         break;
+      case 'updateMessageReactions':
+        if (update.chatId && update.id && update.reactions?.results) {
+          this.rememberMessageReactions(update.chatId, update.id, update.reactions.results);
+        }
+        break;
       case 'updateChat':
         if (update.chat) {
           this.processChatObject(update.chat as ApiChat, update.id);
@@ -7657,7 +7746,7 @@ export class SpidergramDesktopRuntime {
       ownerUid: this.currentUserId,
       dialogId,
       msgId: msg.id,
-      date: msg.date,
+      date: msg.date || 0,
       editDate: msg.editDate,
       isOutgoing: Boolean(msg.isOutgoing),
       senderUid,
@@ -8426,6 +8515,14 @@ export class SpidergramDesktopRuntime {
       // Unencrypted message: apply any SpiderNotes (premium reactions, animated emoji, effects, mutual wallpapers)
       if (!relayInfo && this.currentUserId !== 0n && dialogId !== 0n && this.circle.isEnabled()) {
         this.applyNotesToMessage(msg);
+      }
+      if (!relayInfo && this.currentUserId !== 0n && dialogId !== 0n
+        && msg.chatId && msg.id !== undefined && (!rawText || !looksEncrypted(rawText))
+        && this.isEncryptedOrWaitingDialog(this.currentUserId, dialogId)) {
+        const key = messageKey(msg);
+        if (!this.msgMeta.has(key)) {
+          this.msgMeta.set(key, { encrypted: false, relayOnly: false });
+        }
       }
       return false;
     }
@@ -9285,7 +9382,7 @@ export class SpidergramDesktopRuntime {
       this.later.onListed({
         dialogId,
         mid: msg.id,
-        date: msg.date,
+        date: msg.date || 0,
         wire,
         later,
         isOurs: !msg.scheduleRepeatPeriod && msg.date !== WHEN_ONLINE,
@@ -9368,7 +9465,7 @@ export class SpidergramDesktopRuntime {
         }
         const sealed = await this.sealOutgoingPayload(
           ownerUid, sendMode, CONTEXT_MESSAGE, addLaterTag(fromBase64(plain), isMedia, tag), isMedia,
-          { arcCtx: { dialogId, topicId, date: e.at, replyToMsgId: e.replyTo, out: true, channelState: 0 } },
+          { arcCtx: { dialogId, topicId, date: e.at, replyToMsgId: e.replyTo, out: true, channelState: this.resolveChannelState(chatIdOf(e), e.chat?.type) } },
         );
         if (ownerUid !== this.currentUserId || this.forgottenAccounts.has(ownerUid.toString())) {
           throw new Error('account logged out');
@@ -9452,25 +9549,72 @@ export class SpidergramDesktopRuntime {
     };
   }
 
+  private resolveChannelState(webChatId: string | undefined, chatType?: string): 1 | 0 | -1 {
+    if (chatType === 'chatTypeSuperGroup' || chatType === 'chatTypeChannel') return 1;
+    if (chatType === 'chatTypePrivate' || chatType === 'chatTypeBasicGroup') return 0;
+    if (webChatId && webChatId.length > 0) {
+      return isWebChannelChatId(webChatId) ? 1 : 0;
+    }
+    return -1;
+  }
+
+  private rememberMessageReactions(chatId: string, msgId: number, results: readonly ApiReactionCount[] | undefined): void {
+    if (!chatId || !msgId || !results) return;
+    const key = `${chatId}:${msgId}`;
+    this.messageReactionsCache.set(key, results.map((r) => ({ ...r, reaction: { ...r.reaction } })));
+    if (this.messageReactionsCache.size > 1000) {
+      const oldest = this.messageReactionsCache.keys().next().value;
+      if (oldest !== undefined) this.messageReactionsCache.delete(oldest);
+    }
+  }
+
   private handleRelayReaction(
     ownerUid: bigint,
     dialogId: bigint,
     replyWireHex: string,
+    senderUid: bigint,
     reactions: RelayReaction[],
   ): void {
+    // B24 (K21): Ignore relay reactions while Telegram is live; merge (do not overwrite) when offline!
+    if (this.telegramConnected) return;
+    if (senderUid > 0n && (this.v2.isUserExcludedSync(ownerUid, dialogId, senderUid) !== undefined
+      || this.auto.isUserExcluded(ownerUid, dialogId, senderUid) !== undefined)) {
+      return;
+    }
     const target = this.findMessageByWire(ownerUid, dialogId, replyWireHex);
     if (!target) return;
+    const cacheKey = `${target.chatId}:${target.msgId}`;
+    const merged: ApiReactionCount[] = (this.messageReactionsCache.get(cacheKey) ?? [])
+      .map((r) => ({ ...r, reaction: { ...r.reaction } }));
+    const reactionKey = (r: ApiReactionCount['reaction']): string => (
+      r.type === 'emoji' ? `e:${r.emoticon}` : (r.type === 'custom' ? `c:${r.documentId}` : r.type)
+    );
+    for (const incoming of reactions) {
+      const rx: ApiReactionCount['reaction'] = incoming.emoji
+        ? { type: 'emoji', emoticon: incoming.emoji }
+        : { type: 'custom', documentId: incoming.document.toString() };
+      const k = reactionKey(rx);
+      const existing = merged.find((m) => reactionKey(m.reaction) === k);
+      if (existing) {
+        existing.count += 1;
+        if (senderUid === ownerUid && existing.chosenOrder === undefined) {
+          existing.chosenOrder = merged.length;
+        }
+      } else {
+        merged.push({
+          reaction: rx,
+          count: 1,
+          ...(senderUid === ownerUid ? { chosenOrder: merged.length } : {}),
+        });
+      }
+    }
+    this.rememberMessageReactions(target.chatId, target.msgId, merged);
     this.emitUpdate?.({
       '@type': 'updateMessageReactions',
       chatId: target.chatId,
       id: target.msgId,
       reactions: {
-        results: reactions.map((r) => ({
-          reaction: r.emoji
-            ? { type: 'emoji', emoticon: r.emoji }
-            : { type: 'custom', documentId: r.document.toString() },
-          count: 1,
-        })),
+        results: merged,
       },
     });
   }
@@ -9759,8 +9903,9 @@ export class SpidergramDesktopRuntime {
     replyInfo: ApiMessageReplyInfo | undefined,
     senderId: string = this.currentUserId.toString(),
     editDate: number = 0,
+    metaExtras?: Partial<SpiderMessageMeta>,
   ): void {
-    this.msgMeta.set(`${chatId}:${id}`, { encrypted: true, relayOnly, wireId });
+    this.msgMeta.set(`${chatId}:${id}`, { encrypted: true, relayOnly, wireId, ...metaExtras });
     this.msgToWireId.set(`${chatId}:${id}`, wireId);
     this.emitUpdate?.({
       '@type': 'newMessage',

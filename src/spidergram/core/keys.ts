@@ -358,10 +358,18 @@ export class SpiderKeyStore extends AccountSlotStore<AccountRecord> {
   }
 
   async setSendEnabled(ownerUid: bigint, dialogId: bigint, send: boolean): Promise<void> {
+    if (dialogId === 0n) return;
     return this.enqueueWrite(ownerUid, undefined, async () => {
-      const rec = this.accounts.get(ownerUid);
-      const chat = rec?.chats.get(dialogId);
-      if (!chat) return;
+      const rec = this.getOrCreateAccount(ownerUid);
+      const chat = rec.chats.get(dialogId);
+      if (!chat) {
+        if (!send) {
+          // Preserve send-pause on clean devices even before any chat key arrives (B19 / A22)
+          rec.chats.set(dialogId, { send: false, keys: [] });
+          await this.persistAccountLocked(ownerUid);
+        }
+        return;
+      }
       chat.send = send;
       await this.persistAccountLocked(ownerUid);
     });

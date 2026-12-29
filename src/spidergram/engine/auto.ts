@@ -81,6 +81,8 @@ interface ChatAutoState {
   localRejected: Set<string>;
   heldKeys: HeldKey[];
   verified: Set<string>;
+  /** Restored/saved verified Ed25519 public keys keyed by "userId:deviceId" (A22 / B19). */
+  verifiedKeys: Map<string, Uint8Array>;
   rotatedForDevice: Set<string>;
   dmNewDeviceRotations: bigint[];
   rotatedForUnconfirmed: Set<string>;
@@ -141,6 +143,7 @@ interface SerializedChatAuto {
   lt: string[];
   lr: string[];
   ver: string[];
+  vk?: Record<string, string>;
   hk: Array<{ sk: string; su: string; ec: string; kid: number; s: string; ra: string }>;
   rotDev?: string[];
   dmRots?: string[];
@@ -201,6 +204,11 @@ function deserializeChatAuto(c: SerializedChatAuto): ChatAutoState {
     localTrust: new Set(c.lt || []),
     localRejected: new Set(c.lr || []),
     verified: new Set(c.ver || []),
+    verifiedKeys: new Map(
+      Object.entries(c.vk || {})
+        .filter(([, v]) => typeof v === 'string' && v.length > 0)
+        .map(([k, v]) => [k, fromBase64(v)]),
+    ),
     rotatedForDevice: new Set(c.rotDev || []),
     dmNewDeviceRotations: (c.dmRots || []).map((t) => BigInt(t)),
     rotatedForUnconfirmed: new Set(c.rotUnc || []),
@@ -233,6 +241,9 @@ function serializeChatAuto(c: ChatAutoState): SerializedChatAuto {
     lt: Array.from(c.localTrust),
     lr: Array.from(c.localRejected),
     ver: Array.from(c.verified),
+    vk: c.verifiedKeys.size > 0
+      ? Object.fromEntries(Array.from(c.verifiedKeys.entries(), ([k, v]) => [k, toBase64(v)]))
+      : undefined,
     rotDev: c.rotatedForDevice.size > 0 ? Array.from(c.rotatedForDevice) : undefined,
     dmRots: c.dmNewDeviceRotations.length > 0 ? c.dmNewDeviceRotations.map((t) => t.toString()) : undefined,
     rotUnc: c.rotatedForUnconfirmed.size > 0 ? Array.from(c.rotatedForUnconfirmed) : undefined,
@@ -505,6 +516,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         localRejected: new Set(),
         heldKeys: [],
         verified: new Set(),
+        verifiedKeys: new Map(),
         rotatedForDevice: new Set(),
         dmNewDeviceRotations: [],
         rotatedForUnconfirmed: new Set(),
@@ -591,6 +603,9 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       }
       for (const dk of Array.from(state.verified)) {
         if (dk.startsWith(prefix)) state.verified.delete(dk);
+      }
+      for (const dk of Array.from(state.verifiedKeys.keys())) {
+        if (dk.startsWith(prefix)) state.verifiedKeys.delete(dk);
       }
       for (const dk of Array.from(state.served.keys())) {
         if (dk.startsWith(prefix)) state.served.delete(dk);
@@ -1363,6 +1378,10 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         : trust.trusted.has(dk)
           ? DEVICE_STATE_TRUSTED
           : DEVICE_STATE_PENDING;
+      const savedVerKey = state.verifiedKeys.get(dk);
+      const matchesSavedKey = savedVerKey !== undefined
+        ? (savedVerKey.length === b.ed25519.length && savedVerKey.every((v, i) => v === b.ed25519[i]))
+        : state.verified.has(dk);
       out.push({
         deviceKey: dk,
         userId: b.userId,
@@ -1372,7 +1391,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         isSelf,
         state: st,
         approvedBy: trust.approvedBy.get(dk),
-        verified: isSelf || state.verified.has(dk) || trust.approvedBy.has(dk),
+        verified: isSelf || matchesSavedKey || trust.approvedBy.has(dk),
         firstSeen: state.firstSeen.get(dk) ?? 0n,
       });
     };
@@ -1726,7 +1745,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     return b ? b.ed25519.slice() : undefined;
   }
 
-  /** Restores a locally verified device mark (public key only) from an authenticated backup. */
+  /** Restores a locally verified device mark bound strictly to its Ed25519 public key (B19 / A22). */
   async restoreVerifiedDevice(
     ownerUid: bigint,
     dialogId: bigint,
@@ -1744,7 +1763,13 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         return; // Public key mismatch: never mark a different device verified
       }
       const st = this.getOrCreateChat(ownerUid, dialogId);
-      st.verified.add(dk);
+      st.verifiedKeys.set(dk, ed25519Public.slice());
+      if (existing) {
+        st.verified.add(dk);
+      } else {
+        // Keep key pinned in verifiedKeys until the real device key matches it
+        st.verified.delete(dk);
+      }
       await this.persistAccountLocked(ownerUid);
     });
   }

@@ -63,6 +63,7 @@ export const LATER_NOWHERE = 'НЕ поставлено';
 export const LATER_OLD_KEY = 'на сервере, старый ключ';
 export const LATER_CANCELLING = 'отменяется…, ещё может уйти';
 export const LATER_CANCELLING_TELEGRAM = 'в Telegram ещё не отменено';
+export const LATER_GROUP_EXCLUDED_WARNING = 'Если до отправки кого-то исключат из чата, а ваше устройство не выйдет в сеть, исключённый сможет прочитать это сообщение';
 export const LATER_TOO_LATE = 'Отложенное сообщение уже ушло, отменить его не успели. Его можно удалить в чате';
 export const LATER_OLD_TEXT = 'Правка не успела: отложенное сообщение ушло с прежним текстом. '
   + 'Его можно изменить в чате';
@@ -570,7 +571,8 @@ export class SpiderLaterEngine {
       return true;
     }
     if (e.at <= now + DUE) return false;
-    if (at - now > AHEAD && (e.v > 0 || e.unknown)) {
+    // Rotate `own` secret and cancel the old server letter when moving later or past AHEAD (B25 / G5)
+    if ((at > e.at || at - now > AHEAD) && (e.v > 0 || e.unknown || e.asked)) {
       return await this.renew(e, at, false) || !e.mid;
     }
     e.at = at;

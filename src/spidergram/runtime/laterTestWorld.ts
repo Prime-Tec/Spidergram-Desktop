@@ -225,8 +225,8 @@ export class Telegram {
           id: 0, owner, peer, text: params.text, entities: params.entities, date: params.scheduledAt ?? now(),
         };
         if (!params.scheduledAt) {
-          this.send(copy);
-          return undefined;
+          const id = this.send(copy);
+          return this.view({ ...copy, id, date: now() }, owner);
         }
         copy.id = ++this.lastScheduledId;
         this.scheduled.push(copy);
