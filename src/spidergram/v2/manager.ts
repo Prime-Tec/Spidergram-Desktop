@@ -1897,7 +1897,12 @@ export class SpiderV2Manager {
       return undefined;
     }
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || !rt.isActiveLeader()) return undefined;
+    if (!rt || !rt.isActiveLeader()) {
+      if (fromRelay) {
+        throw new Error('standby window cannot accept relay control');
+      }
+      return undefined;
+    }
 
     const wCid = wireChatId(ownerUid, dialogId);
     const dm = dialogId > 0n;
@@ -1928,7 +1933,10 @@ export class SpiderV2Manager {
     };
 
     await rt.enqueue(async () => {
-      if (!rt.isActiveLeader()) return;
+      if (!rt.isActiveLeader()) {
+        notSaved = true;
+        return;
+      }
       await rt.store.rememberDialogMapping(wCid, dialogId);
 
       if (type === TYPE_ANNOUNCE_V2) {

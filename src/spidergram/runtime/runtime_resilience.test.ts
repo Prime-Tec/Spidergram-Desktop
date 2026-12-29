@@ -540,3 +540,173 @@ describe('Concurrent message and key arrival', () => {
     }, { timeout: 1500 });
   });
 });
+
+describe('Concurrent mailbox readers (two requests and two windows)', () => {
+  const ALICE = 953_001n;
+  const BOB = 953_002n;
+  const aliceChat = makeDmChat(ALICE);
+  const bobChat = makeDmChat(BOB);
+
+  let mailbox: Mailbox;
+  let aliceArchive: FaultyArchiveBackend;
+  let bobArchive: FaultyArchiveBackend;
+  let bobFiles: Map<string, string>;
+  let bobLocks: ReturnType<typeof createMemoryAccountLockProvider>;
+  let alice: SpidergramDesktopRuntime;
+  let bob1: SpidergramDesktopRuntime;
+  let bob2: SpidergramDesktopRuntime | undefined;
+  let aliceSent: string[];
+  let bob1Messages: string[];
+
+  beforeEach(async () => {
+    vi.stubGlobal('self', globalThis);
+    mailbox = new Mailbox();
+    aliceArchive = new FaultyArchiveBackend();
+    bobArchive = new FaultyArchiveBackend();
+    bobFiles = new Map();
+    bobLocks = createMemoryAccountLockProvider();
+    aliceSent = [];
+    bob1Messages = [];
+
+    const makeRt = async (
+      uid: bigint,
+      peerChat: ApiChat,
+      files: Map<string, string>,
+      archive: FaultyArchiveBackend,
+      locks: ReturnType<typeof createMemoryAccountLockProvider>,
+      onSend?: (text: string) => void,
+      onMsg?: (text: string) => void,
+    ) => {
+      const rt = new SpidergramDesktopRuntime(locks, {
+        store: makeFaultyStore(files, { failSaves: false }),
+        archiveBackend: archive,
+        relayHttpClient: mailbox.http,
+      });
+      rt.registerUpdateEmitter((u) => {
+        if ((u as { '@type'?: string })['@type'] === 'newMessage') {
+          const m = (u as { message?: ApiMessage }).message;
+          if (m?.content.text?.text) onMsg?.(m.content.text.text);
+        }
+      });
+      rt.registerRawApiCaller((async (fn: string, ...args: unknown[]) => {
+        if (fn === 'sendMessage') {
+          const p = args[0] as { text?: string };
+          if (p?.text) onSend?.(p.text);
+          return { id: 300 };
+        }
+        return undefined;
+      }) as never);
+      rt.setCurrentUser(uid.toString());
+      rt.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' });
+      await rt.ensureLoaded();
+      await rt.v2.ensureAccountLoaded(uid);
+      rt.v2.noteServerTime(now());
+      rt.onWorkerUpdate({ '@type': 'updateChat', id: peerChat.id, chat: peerChat });
+      return rt;
+    };
+
+    alice = await makeRt(
+      ALICE, bobChat, new Map(), aliceArchive, createMemoryAccountLockProvider(),
+      (t) => aliceSent.push(t),
+    );
+    bob1 = await makeRt(BOB, aliceChat, bobFiles, bobArchive, bobLocks, undefined, (t) => bob1Messages.push(t));
+
+    await alice.v2.initFreshV2Chat(ALICE, BOB, false);
+    await bob1.v2.initFreshV2Chat(BOB, ALICE, false);
+    const aAnn = await alice.v2.sendAnnounceV2(ALICE, BOB, true);
+    const bAnn = await bob1.v2.sendAnnounceV2(BOB, ALICE, true);
+    await alice.v2.onControlV2(ALICE, BOB, BOB, bAnn!, now(), false);
+    await bob1.v2.onControlV2(BOB, ALICE, ALICE, aAnn!, now(), false);
+    for (const w of aliceSent.filter((t) => t !== aAnn)) {
+      await bob1.v2.onControlV2(BOB, ALICE, ALICE, w, now(), false);
+    }
+    expect(bob1.v2.hasSendableV2EpochSync(BOB, ALICE)).toBe(true);
+    await bob1.relay.pollDialogForKeys(BOB, ALICE);
+    bob1Messages.length = 0;
+  });
+
+  afterEach(async () => {
+    alice.relay.stop();
+    bob1.relay.stop();
+    bob2?.relay.stop();
+    await alice.v2.shutdownAll();
+    await bob1.v2.shutdownAll();
+    if (bob2) await bob2.v2.shutdownAll();
+    bob2 = undefined;
+  });
+
+  it('prevents duplicate display and key loss when two concurrent requests poll the same mailbox and one write fails', async () => {
+    // 1. Alice sends one offline message + rotates epoch (puts KEYS_V2 in the same old mailbox)
+    alice.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateBroken' });
+    const sendRes = await alice.beforeCallApi('sendMessage', [{ chat: bobChat, text: 'Одно письмо двум читателям' }] as never);
+    expect(sendRes.handled).toBe(true);
+    expect(await alice.v2.rotateEpoch(ALICE, BOB, true)).toBe(true);
+    const rotatedEpochHex = alice.v2.relayBoxesForDialogSync(ALICE, BOB)[0].epochHex;
+
+    // Slow down Bob's commit slightly so two concurrent polls overlap on both the message and the key,
+    // and fail ONLY the first epoch_install write.
+    let failedKeyOnce = false;
+    const origCommit = bobArchive.commitV2Atomic.bind(bobArchive);
+    vi.spyOn(bobArchive, 'commitV2Atomic').mockImplementation(async (uid, plan) => {
+      await new Promise((r) => setTimeout(r, 15));
+      if (plan.stage === 'epoch_install' && !failedKeyOnce) {
+        failedKeyOnce = true;
+        throw new Error('first reader failed to persist key');
+      }
+      return origCommit(uid, plan);
+    });
+
+    // Two concurrent polls read the exact same mailbox at once
+    await Promise.all([
+      bob1.relay.pollDialogForKeys(BOB, ALICE),
+      bob1.relay.pollDialogForKeys(BOB, ALICE),
+    ]);
+
+    // Message must be shown AT MOST ONCE (not duplicated!)
+    expect(bob1Messages).toEqual(['Одно письмо двум читателям']);
+
+    // Follow-up poll after first reader's key write failure must still find and install the key!
+    await bob1.relay.pollDialogForKeys(BOB, ALICE);
+    expect(bob1.v2.relayBoxesForDialogSync(BOB, ALICE).some((b) => b.epochHex === rotatedEpochHex)).toBe(true);
+    expect(bob1Messages).toEqual(['Одно письмо двум читателям']);
+  });
+
+  it('prevents a standby second window from advancing the shared mailbox cursor past an uninstalled key', async () => {
+    // Open second window (standby) sharing Bob's storage and lock provider
+    bob2 = new SpidergramDesktopRuntime(bobLocks, {
+      store: makeFaultyStore(bobFiles, { failSaves: false }),
+      archiveBackend: bobArchive,
+      relayHttpClient: mailbox.http,
+    });
+    bob2.registerUpdateEmitter(() => undefined);
+    bob2.registerRawApiCaller((async () => undefined) as never);
+    bob2.setCurrentUser(BOB.toString());
+    bob2.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' });
+    await bob2.ensureLoaded();
+    await bob2.v2.ensureAccountLoaded(BOB);
+    bob2.v2.noteServerTime(now());
+    expect(bob1.v2.isLeader(BOB)).toBe(true);
+    expect(bob2.v2.isLeader(BOB)).toBe(false);
+
+    // Alice rotates epoch -> KEYS_V2 goes into Bob's mailbox
+    expect(await alice.v2.rotateEpoch(ALICE, BOB, true)).toBe(true);
+    const nextEpochHex = alice.v2.relayBoxesForDialogSync(ALICE, BOB)[0].epochHex;
+
+    // Leader fails its write while standby also tries to poll the mailbox
+    bobArchive.failAllCommits = true;
+    await Promise.all([
+      bob1.relay.pollDialogForKeys(BOB, ALICE),
+      bob2.relay.pollDialogForKeys(BOB, ALICE),
+    ]);
+    expect(bob1.v2.relayBoxesForDialogSync(BOB, ALICE).some((b) => b.epochHex === nextEpochHex)).toBe(false);
+
+    // Leader shuts down -> bob2 takes over as leader with disk recovered -> key must NOT be lost!
+    bobArchive.failAllCommits = false;
+    bob1.relay.stop();
+    await bob1.v2.shutdownAll();
+    await vi.waitFor(() => expect(bob2!.v2.isLeader(BOB)).toBe(true), { timeout: 1500 });
+
+    await bob2.relay.pollDialogForKeys(BOB, ALICE);
+    expect(bob2.v2.relayBoxesForDialogSync(BOB, ALICE).some((b) => b.epochHex === nextEpochHex)).toBe(true);
+  });
+});

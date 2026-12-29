@@ -560,6 +560,8 @@ export class SpidergramDesktopRuntime {
   private readonly relayWireToUiId = new Map<string, number>();
   /** "ownerUid:wireId" already shown from the backup channel (prevents duplicates on re-read) */
   private readonly shownRelayWires = new Set<string>();
+  /** "ownerUid:wireId" currently being processed from the backup channel */
+  private readonly inFlightRelayWires = new Map<string, Promise<void>>();
   private relayFractionalSeq = 1;
   /** Decrypted blob URLs cache */
   private readonly decryptedMediaCache = new Map<string, { blob: Blob; mimeType: string }>();
@@ -757,6 +759,7 @@ export class SpidergramDesktopRuntime {
     this.securityPrefs.setWriteGuard(canWriteAccount);
     this.auto.setWriteGuard(canWriteAccount);
     this.noCopy.setWriteGuard(canWriteAccount);
+    this.relay.setWriteGuard(canWriteAccount);
 
     this.auto.setV2ChatGuard((ownerUid, dialogId) => this.v2.isV2ChatSync(ownerUid, dialogId));
 
@@ -1426,6 +1429,8 @@ export class SpidergramDesktopRuntime {
     this.relay.setContext({ ownerUid, telegramConnected: this.telegramConnected });
     await this.later.start(ownerUid);
     if (ownerUid !== this.currentUserId || !this.v2.isLeader(ownerUid)) return;
+    await this.relay.reload().catch(() => undefined);
+    if (ownerUid !== this.currentUserId || !this.v2.isLeader(ownerUid)) return;
     this.relay.start();
     this.circle.startPolling(ownerUid, false);
     this.scheduleArchiveBackfill(ownerUid);
@@ -1539,6 +1544,7 @@ export class SpidergramDesktopRuntime {
     this.telegramWireToMsgId.clear();
     this.relayWireToUiId.clear();
     this.shownRelayWires.clear();
+    this.inFlightRelayWires.clear();
     this.decryptedMediaCache.clear();
     this.notifyUi();
     if (errors.length > 0) throw errors[0];
@@ -7682,6 +7688,26 @@ export class SpidergramDesktopRuntime {
   private async handleRelayMessage(delivered: RelayDeliveredMessage): Promise<void> {
     const wireScope = `${delivered.ownerUid}:${delivered.wireId}`;
     // Deduplicate against already received Telegram or already shown relay message
+    if (this.telegramWireToMsgId.has(wireScope) || this.shownRelayWires.has(wireScope)) {
+      return;
+    }
+    const existing = this.inFlightRelayWires.get(wireScope);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const task = this.handleRelayMessageInner(delivered, wireScope);
+    this.inFlightRelayWires.set(wireScope, task);
+    try {
+      await task;
+    } finally {
+      if (this.inFlightRelayWires.get(wireScope) === task) {
+        this.inFlightRelayWires.delete(wireScope);
+      }
+    }
+  }
+
+  private async handleRelayMessageInner(delivered: RelayDeliveredMessage, wireScope: string): Promise<void> {
     if (this.telegramWireToMsgId.has(wireScope) || this.shownRelayWires.has(wireScope)) {
       return;
     }

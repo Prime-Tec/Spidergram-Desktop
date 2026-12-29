@@ -159,8 +159,10 @@ export class SpiderRelayEngine {
   private readonly helloSent = new Set<string>();
   private readonly wireToLocal = new Map<string, number>();
   private readonly handled = new Set<string>();
+  private readonly inFlight = new Set<string>();
   private v2ControlOutbox: StoredV2ControlOutboxItem[] = [];
   private v2Bridge?: V2RelayBridge;
+  private writeGuard?: (ownerUid: bigint) => boolean;
   private nextLocalId = -1;
 
   private loaded = false;
@@ -201,6 +203,22 @@ export class SpiderRelayEngine {
 
   setV2Bridge(bridge?: V2RelayBridge): void {
     this.v2Bridge = bridge;
+  }
+
+  setWriteGuard(guard?: (ownerUid: bigint) => boolean): void {
+    this.writeGuard = guard;
+  }
+
+  private canPollAccount(ownerUid: bigint): boolean {
+    return ownerUid !== 0n && (!this.writeGuard || this.writeGuard(ownerUid));
+  }
+
+  async reload(): Promise<void> {
+    this.loaded = false;
+    this.cursors.clear();
+    this.helloSent.clear();
+    this.v2ControlOutbox = [];
+    await this.load();
   }
 
   wake(): void {
@@ -611,7 +629,9 @@ export class SpiderRelayEngine {
 
   /** Immediate on-demand poll of ALL mailboxes (v2 + v1) for one dialog (used by UNKNOWN_EPOCH). */
   async pollDialogForKeys(ownerUid: bigint, dialogId: bigint): Promise<void> {
+    if (!this.canPollAccount(ownerUid)) return;
     await this.load();
+    if (!this.canPollAccount(ownerUid)) return;
     const targets = this.allTargetsForDialog(ownerUid, dialogId);
     if (targets.length === 0) return;
     for (let i = 0; i < targets.length; i += RELAY_MAX_BOXES) {
@@ -752,6 +772,7 @@ export class SpiderRelayEngine {
   /** Executes one batched poll tick (up to 24 mailboxes per HTTP call). */
   async pollTick(forceFullSweep = false): Promise<void> {
     if (this.pollInFlight) return;
+    if (this.activeOwnerUid !== 0n && !this.canPollAccount(this.activeOwnerUid)) return;
     const nowMs = Date.now();
     if (!forceFullSweep && nowMs - this.lastPollMs < RELAY_MIN_GAP_MS) {
       this.schedule(this.computeNextDelayMs(nowMs));
@@ -876,6 +897,7 @@ export class SpiderRelayEngine {
 
     for (let i = 0; i < batch.length && i < respBoxes.length; i++) {
       const key = batch[i];
+      if (!this.canPollAccount(key.ownerUid)) continue;
       const boxResp = respBoxes[i];
       if (boxResp.more) anyMore = true;
       const cKey = `${key.ownerUid}:${key.boxHex}`;
@@ -909,7 +931,9 @@ export class SpiderRelayEngine {
         cursorsChanged = true;
       }
 
-      this.cursors.set(cKey, cursor);
+      if (this.canPollAccount(key.ownerUid)) {
+        this.cursors.set(cKey, cursor);
+      }
 
       if (boxResp.live && boxResp.live.length > 0) {
         const selfSigner = this.resolveOwnRelaySigner(key.ownerUid);
@@ -942,7 +966,9 @@ export class SpiderRelayEngine {
   }
 
   private async handleRawItem(key: RelayBoxTarget, seq: number, raw: Uint8Array): Promise<boolean> {
+    if (!this.canPollAccount(key.ownerUid)) return false;
     const hKey = `${key.ownerUid}:${key.boxHex}:${seq}`;
+    if (this.inFlight.has(hKey)) return false;
     if (this.handled.has(hKey)) return true;
 
     const v2 = isHiddenRelayItem(raw) ? unhideRelayItem(raw, key.relayKey, key.itemKey) : raw;
@@ -965,6 +991,7 @@ export class SpiderRelayEngine {
       return true;
     }
 
+    this.inFlight.add(hKey);
     try {
       if (item.type === RELAY_TYPE_HELLO) {
         if (item.envelope.length >= 1) {
@@ -1028,8 +1055,11 @@ export class SpiderRelayEngine {
       }
     } catch {
       return false;
+    } finally {
+      this.inFlight.delete(hKey);
     }
 
+    if (!this.canPollAccount(key.ownerUid)) return false;
     this.markHandled(hKey);
     return true;
   }
