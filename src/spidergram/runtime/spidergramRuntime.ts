@@ -4080,27 +4080,139 @@ export class SpidergramDesktopRuntime {
             || this.findMediaMeta(`document${mediaId}`)
             || this.findMediaMeta(`sticker${mediaId}`))
           : undefined;
+        const origMsgKey = messageKey({ chatId: fromChat.id, id: msg.id, isScheduled: msg.isScheduled });
+        const origDesc = this.mediaDescriptorByMsgKey.get(origMsgKey)
+          ?? (msgDisk.record && (msgDisk.record.flags & ARCHIVE_FLAG_IS_MEDIA) !== 0
+            ? unpackMediaDescriptor(msgDisk.record.body)
+            : undefined);
+        const origWireHex = knownMeta?.wireHex
+          ?? (msgDisk.record ? toHex(msgDisk.record.wireId) : this.msgToWireId.get(origMsgKey));
+
+        let plainBytes: Uint8Array | undefined;
         const cachedBlob = knownMeta ? this.decryptedMediaCache.get(knownMeta.mediaUrl) : undefined;
-        if (!knownMeta || !cachedBlob) {
+        if (cachedBlob) {
+          plainBytes = new Uint8Array(await cachedBlob.blob.arrayBuffer());
+        } else if (origWireHex) {
+          const archivedMedia = await this.archive.getMediaFile(this.currentUserId, origWireHex).catch(() => undefined);
+          if (archivedMedia && archivedMedia.data.length > 0) {
+            plainBytes = archivedMedia.data;
+          }
+        }
+        if (!plainBytes && msg.content.sticker && !msgIsEncrypted) {
+          plainBytes = await this.fetchRawMediaBytes(`sticker${msg.content.sticker.id}`).catch(() => undefined);
+        }
+        if (!plainBytes || plainBytes.length === 0) {
           throw new Error('Spidergram: сначала откройте зашифрованный файл, чтобы переслать его безопасно');
         }
-        const plainBytes = new Uint8Array(await cachedBlob.blob.arrayBuffer());
+
+        let mime = origDesc?.mime || knownMeta?.mime || 'application/octet-stream';
+        let w = origDesc?.w || msg.content.photo?.sizes?.[0]?.width || 0;
+        let h = origDesc?.h || msg.content.photo?.sizes?.[0]?.height || 0;
+        let attributes: TlDocumentAttribute[] = origDesc?.attributes?.length
+          ? [...origDesc.attributes]
+          : (knownMeta?.fileName ? [{ type: 'filename', fileName: knownMeta.fileName }] : []);
+        const preview = origDesc?.preview;
+
+        if (msg.content.sticker) {
+          const sticker = msg.content.sticker;
+          mime = origDesc?.mime || knownMeta?.mime || (
+            sticker.isLottie ? 'application/x-tgsticker' : (sticker.isVideo ? 'video/webm' : 'image/webp')
+          );
+          const ext = mime === 'application/x-tgsticker' ? 'tgs' : (mime === 'video/webm' ? 'webm' : 'webp');
+          w = sticker.width || w || 512;
+          h = sticker.height || h || 512;
+
+          let stickerIdBig = 0n;
+          try {
+            stickerIdBig = BigInt(sticker.id);
+          } catch {
+            stickerIdBig = 0n;
+          }
+
+          if (!origDesc && sticker.isLottie) {
+            try {
+              const contentForHash = unpackTgsIfGzip(plainBytes);
+              let packedEffect: Uint8Array | undefined;
+              let effectHash: Uint8Array | undefined;
+              let effectSize = 0;
+              if (sticker.hasEffect) {
+                const rawEffect = await this.fetchRawMediaBytes(`sticker${sticker.id}?size=f`).catch(() => undefined);
+                if (rawEffect && rawEffect.length > 0) {
+                  const effectRawJson = unpackTgsIfGzip(rawEffect);
+                  packedEffect = packEffectGzip(effectRawJson);
+                  effectHash = stickerContentHash(effectRawJson);
+                  effectSize = packedEffect.length;
+                }
+              }
+              plainBytes = packSpiderStickerContainer(contentForHash, packedEffect);
+              extras.sticker = {
+                hash: stickerContentHash(contentForHash),
+                effect: effectHash,
+                effectSize,
+                dc: 0,
+                id: stickerIdBig,
+              };
+            } catch {
+              extras.sticker = {
+                hash: stickerContentHash(plainBytes),
+                dc: 0,
+                id: stickerIdBig,
+              };
+            }
+          } else if (origDesc?.extras?.sticker) {
+            extras.sticker = origDesc.extras.sticker;
+          } else {
+            let contentForHash = plainBytes;
+            let effectHash: Uint8Array | undefined;
+            let effectSize = 0;
+            if (mime === 'application/x-tgsticker') {
+              try {
+                contentForHash = unpackTgsIfGzip(plainBytes);
+                const hiddenEffect = extractSpiderStickerEffect(plainBytes);
+                if (hiddenEffect && hiddenEffect.length > 0) {
+                  effectHash = stickerContentHash(unpackTgsIfGzip(hiddenEffect));
+                  effectSize = hiddenEffect.length;
+                }
+              } catch {
+                contentForHash = plainBytes;
+              }
+            }
+            extras.sticker = {
+              hash: stickerContentHash(contentForHash),
+              effect: effectHash,
+              effectSize,
+              dc: 0,
+              id: stickerIdBig,
+            };
+          }
+
+          if (!attributes.some((a) => a.type === 'sticker')) {
+            const fileNameAttr = attributes.find((a) => a.type === 'filename');
+            attributes = [
+              { type: 'filename', fileName: fileNameAttr?.fileName || knownMeta?.fileName || `sticker.${ext}` },
+              { type: 'imageSize', w, h },
+              { type: 'sticker', alt: sticker.emoji || '', stickerset: { type: 'empty' } },
+            ];
+          }
+        }
+
         const fileKey = randomBytes(32);
         const cipherBytes = encryptFileBytes(plainBytes, fileKey);
         const plainSize = BigInt(plainBytes.length);
         const cipherSize = encryptedFileLength(plainSize);
         const descBytes = packMediaDescriptor({
           kind: msg.content.photo ? MEDIA_KIND_PHOTO : MEDIA_KIND_DOCUMENT,
-          flags: 0,
+          flags: origDesc?.flags ?? 0,
           fileKey,
           plainSize,
           cipherSize,
           realSize: -1n,
-          w: msg.content.photo?.sizes?.[0]?.width || 0,
-          h: msg.content.photo?.sizes?.[0]?.height || 0,
-          sizeType: 'y',
-          mime: knownMeta.mime || 'application/octet-stream',
-          attributes: knownMeta.fileName ? [{ type: 'filename', fileName: knownMeta.fileName }] : [],
+          w,
+          h,
+          sizeType: origDesc?.sizeType || 'y',
+          mime,
+          attributes,
+          preview,
           lat: 0,
           lon: 0,
           accuracy: 0,
@@ -4123,6 +4235,15 @@ export class SpidergramDesktopRuntime {
           { isScheduled, cacheKey: `${fwdCacheKey}:m`, arcCtx: { dialogId: toDialogId, topicId: threadId, date: nowSec, out: true, forwarded: context === CONTEXT_FORWARD, channelState: isWebChannelChatId(toChat.id) ? 1 : 0 } },
         );
         const wire = sealed.wire;
+        if (!isScheduled && this.currentUserId !== 0n) {
+          const outWireHex = wireIdHex(wire);
+          const fnAttr = attributes.find((a) => a.type === 'filename');
+          this.archive.putMediaFile(
+            this.currentUserId, outWireHex, fnAttr?.fileName || 'file', mime, plainBytes,
+          ).catch((err) => {
+            this.reportArchiveError(this.currentUserId, 'putMediaFile', err);
+          });
+        }
         const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
           ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
           : undefined;

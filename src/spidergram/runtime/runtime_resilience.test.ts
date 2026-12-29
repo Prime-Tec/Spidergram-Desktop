@@ -13,6 +13,8 @@ import { createAnnounce, createKeysMessages } from '../core/control';
 import { makeSpiderChatKey } from '../core/keys';
 import { randomBytes } from '../core/crypto';
 import { RELAY_TYPE_CONTROL } from '../core/relayCodec';
+import { packEffectGzip, packSpiderStickerContainer } from '../core/stickers';
+import { spiderDialogIdToWebChatId } from '../engine/peerId';
 import { MemoryWalArchiveBackend, type V2AtomicCommitPlan } from '../engine/archive';
 import { createMemoryAccountLockProvider } from '../v2';
 import { Mailbox, now } from './laterTestWorld';
@@ -708,5 +710,340 @@ describe('Concurrent mailbox readers (two requests and two windows)', () => {
 
     await bob2.relay.pollDialogForKeys(BOB, ALICE);
     expect(bob2.v2.relayBoxesForDialogSync(BOB, ALICE).some((b) => b.epochHex === nextEpochHex)).toBe(true);
+  });
+});
+
+describe('Forwarded stickers and archive file separation', () => {
+  const ALICE = 954_001n;
+  const BOB = 954_002n;
+  const GROUP_ID = -954_001n;
+  const aliceChat = makeDmChat(ALICE);
+  const bobChat = makeDmChat(BOB);
+  const groupWebId = spiderDialogIdToWebChatId(GROUP_ID, true);
+  const groupChat = {
+    id: groupWebId,
+    accessHash: '987654321',
+    title: 'Encrypted Sticker Group',
+    type: 'chatTypeSuperGroup',
+  } as ApiChat;
+  const plainChat = makeDmChat(954_009n);
+
+  let mailbox: Mailbox;
+  let aliceArchive: FaultyArchiveBackend;
+  let bobArchive: FaultyArchiveBackend;
+  let alice: SpidergramDesktopRuntime;
+  let bob: SpidergramDesktopRuntime;
+  let sentCaptures: Array<{ chatId: string; text?: string; attachment?: { blobUrl: string; filename: string } }>;
+  let rawMediaByUrl: Map<string, Uint8Array>;
+
+  beforeEach(async () => {
+    vi.stubGlobal('self', globalThis);
+    mailbox = new Mailbox();
+    aliceArchive = new FaultyArchiveBackend();
+    bobArchive = new FaultyArchiveBackend();
+    sentCaptures = [];
+    rawMediaByUrl = new Map();
+
+    const makeRt = async (uid: bigint, archive: FaultyArchiveBackend, captureSends: boolean) => {
+      const rt = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+        store: makeFaultyStore(new Map(), { failSaves: false }),
+        archiveBackend: archive,
+        relayHttpClient: mailbox.http,
+      });
+      rt.registerUpdateEmitter(() => undefined);
+      rt.registerRawApiCaller((async (fn: string, ...args: unknown[]) => {
+        if (fn === 'sendMessage') {
+          const p = args[0] as { chat?: ApiChat; text?: string; attachment?: { blobUrl: string; filename: string } };
+          if (captureSends && p?.chat) {
+            sentCaptures.push({ chatId: p.chat.id, text: p.text, attachment: p.attachment });
+          }
+          return { id: sentCaptures.length + 700 };
+        }
+        if (fn === 'downloadMedia') {
+          const p = args[0] as { url?: string };
+          const bytes = p?.url ? rawMediaByUrl.get(p.url) : undefined;
+          if (!bytes) return undefined;
+          return { dataBlob: new Blob([bytes.slice().buffer], { type: 'application/octet-stream' }), mimeType: 'application/octet-stream' };
+        }
+        if (fn === 'fetchMembers') {
+          return { members: [{ userId: ALICE.toString(), isOwner: true, isAdmin: true }] };
+        }
+        return undefined;
+      }) as never);
+      rt.setCurrentUser(uid.toString());
+      rt.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' });
+      await rt.ensureLoaded();
+      await rt.v2.ensureAccountLoaded(uid);
+      rt.v2.noteServerTime(now());
+      rt.onWorkerUpdate({ '@type': 'updateChat', id: aliceChat.id, chat: aliceChat });
+      rt.onWorkerUpdate({ '@type': 'updateChat', id: bobChat.id, chat: bobChat });
+      rt.onWorkerUpdate({ '@type': 'updateChat', id: groupChat.id, chat: groupChat });
+      rt.onWorkerUpdate({ '@type': 'updateChat', id: plainChat.id, chat: plainChat });
+      return rt;
+    };
+
+    alice = await makeRt(ALICE, aliceArchive, true);
+    bob = await makeRt(BOB, bobArchive, false);
+
+    // Establish v2 DM between Alice & Bob
+    await alice.v2.initFreshV2Chat(ALICE, BOB, false);
+    await bob.v2.initFreshV2Chat(BOB, ALICE, false);
+    const aDmAnn = await alice.v2.sendAnnounceV2(ALICE, BOB, true);
+    const bDmAnn = await bob.v2.sendAnnounceV2(BOB, ALICE, true);
+    await alice.v2.onControlV2(ALICE, BOB, BOB, bDmAnn!, now(), false);
+    await bob.v2.onControlV2(BOB, ALICE, ALICE, aDmAnn!, now(), false);
+    for (const c of sentCaptures.filter((s) => s.chatId === bobChat.id && s.text && s.text !== aDmAnn)) {
+      await bob.v2.onControlV2(BOB, ALICE, ALICE, c.text!, now(), false);
+    }
+    expect(bob.v2.hasSendableV2EpochSync(BOB, ALICE)).toBe(true);
+
+    // Establish v2 group between Alice (admin) & Bob
+    sentCaptures.length = 0;
+    const adminInfo = {
+      '@type': 'updateChatFullInfo' as const,
+      id: groupChat.id,
+      fullInfo: {
+        adminMembersById: {
+          [ALICE.toString()]: { userId: ALICE.toString(), isAdmin: true },
+        },
+      },
+    };
+    alice.onWorkerUpdate(adminInfo as never);
+    bob.onWorkerUpdate(adminInfo as never);
+    await alice.v2.initFreshV2Chat(ALICE, GROUP_ID, false);
+    await bob.v2.initFreshV2Chat(BOB, GROUP_ID, false);
+    const aGrpAnn = await alice.v2.sendAnnounceV2(ALICE, GROUP_ID, false);
+    const bGrpAnn = await bob.v2.sendAnnounceV2(BOB, GROUP_ID, false);
+    await alice.v2.onControlV2(ALICE, GROUP_ID, BOB, bGrpAnn!, now(), false);
+    await bob.v2.onControlV2(BOB, GROUP_ID, ALICE, aGrpAnn!, now(), false);
+    const aliceDev = alice.v2.deviceStateSync(ALICE)!;
+    const bobDev = bob.v2.deviceStateSync(BOB)!;
+    await bob.v2.approveDevice(BOB, GROUP_ID, ALICE, aliceDev.deviceId, aliceDev.ed25519Pub);
+    sentCaptures.length = 0;
+    await alice.v2.approveDevice(ALICE, GROUP_ID, BOB, bobDev.deviceId, bobDev.ed25519Pub);
+    for (const c of sentCaptures.filter((s) => s.chatId === groupChat.id && s.text)) {
+      await bob.v2.onControlV2(BOB, GROUP_ID, ALICE, c.text!, now(), false);
+    }
+    expect(alice.v2.hasSendableV2EpochSync(ALICE, GROUP_ID)).toBe(true);
+    expect(bob.v2.hasSendableV2EpochSync(BOB, GROUP_ID)).toBe(true);
+    sentCaptures.length = 0;
+  });
+
+  afterEach(async () => {
+    alice.relay.stop();
+    bob.relay.stop();
+    await alice.v2.shutdownAll();
+    await bob.v2.shutdownAll();
+  });
+
+  it('keeps forwarded plain and encrypted stickers as stickers in encrypted DMs and groups without confusing archive files', async () => {
+    const lottieJson = new TextEncoder().encode('{"v":"5.7.4","fr":60,"ip":0,"op":60,"w":512,"h":512,"layers":[]}');
+    const effectJson = new TextEncoder().encode('{"v":"5.7.4","fr":60,"ip":0,"op":30,"w":512,"h":512,"layers":[{"ty":4}]}');
+    const packedContainer = packSpiderStickerContainer(lottieJson, packEffectGzip(effectJson));
+    const webpBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]);
+
+    // 1. Alice sends an encrypted Premium Lottie sticker to Bob (DM)
+    rawMediaByUrl.set('sticker88001', packedContainer);
+    rawMediaByUrl.set('sticker88001?size=f', effectJson);
+    const sendStickerPre = await alice.beforeCallApi('sendMessage', [{
+      chat: bobChat,
+      sticker: {
+        mediaType: 'sticker',
+        id: '88001',
+        stickerSetInfo: { isMissing: true },
+        emoji: '🔥',
+        isLottie: true,
+        isVideo: false,
+        hasEffect: true,
+        width: 512,
+        height: 512,
+      },
+    }] as never);
+    expect(sendStickerPre.handled).toBe(false);
+    const sendStickerArgs = (sendStickerPre as {
+      handled: false;
+      args: [{ text: string; attachment: { blobUrl: string } }];
+    }).args[0];
+    const cipherBuf1 = new Uint8Array(await (await fetch(sendStickerArgs.attachment.blobUrl)).arrayBuffer());
+    rawMediaByUrl.set('document99001', cipherBuf1);
+
+    // Bob receives and opens the encrypted sticker
+    const bobOrigStickerMsg: ApiMessage = {
+      id: 801,
+      chatId: aliceChat.id,
+      senderId: ALICE.toString(),
+      isOutgoing: false,
+      date: now(),
+      content: {
+        text: { text: sendStickerArgs.text },
+        document: { mediaType: 'document', id: '99001', fileName: 'spidergram', size: cipherBuf1.length, mimeType: 'application/octet-stream' },
+      },
+    };
+    await bob.decryptApiMessageAsync(bobOrigStickerMsg);
+    expect(bobOrigStickerMsg.content.sticker).toBeDefined();
+    expect(bobOrigStickerMsg.content.sticker?.isLottie).toBe(true);
+    expect(bobOrigStickerMsg.content.sticker?.emoji).toBe('🔥');
+    expect(bobOrigStickerMsg.content.sticker?.hasEffect).toBe(true);
+
+    // Download & decrypt on Bob (caches in decryptedMediaCache + archive media store)
+    const dlSticker = await bob.beforeCallApi('downloadMedia', [{
+      url: `sticker${bobOrigStickerMsg.content.sticker!.id}`,
+      mediaFormat: 2,
+    }] as never);
+    expect(dlSticker.handled).toBe(true);
+
+    // Clear Bob's RAM cache to also prove forwarding works from encrypted archive media store
+    (bob as unknown as { decryptedMediaCache: Map<string, unknown> }).decryptedMediaCache.clear();
+
+    // 2. Alice also sends a regular file in the encrypted group to verify archive separation
+    const regularFileBytes = new TextEncoder().encode('Обычный документ в архиве');
+    const regularBlobUrl = URL.createObjectURL(new Blob([regularFileBytes], { type: 'text/plain' }));
+    const sendFilePre = await alice.beforeCallApi('sendMessage', [{
+      chat: groupChat,
+      attachment: {
+        blobUrl: regularBlobUrl,
+        filename: 'report.txt',
+        mimeType: 'text/plain',
+        size: regularFileBytes.length,
+        shouldSendAsFile: true,
+        uniqueId: 'file_sep_1',
+      },
+    }] as never);
+    expect(sendFilePre.handled).toBe(false);
+    const sendFileArgs = (sendFilePre as {
+      handled: false;
+      args: [{ text: string; attachment: { blobUrl: string } }];
+    }).args[0];
+    const cipherFileBuf = new Uint8Array(await (await fetch(sendFileArgs.attachment.blobUrl)).arrayBuffer());
+    rawMediaByUrl.set('document99002', cipherFileBuf);
+    const bobFileMsg: ApiMessage = {
+      id: 802,
+      chatId: groupChat.id,
+      senderId: ALICE.toString(),
+      isOutgoing: false,
+      date: now(),
+      content: {
+        text: { text: sendFileArgs.text },
+        document: { mediaType: 'document', id: '99002', fileName: 'spidergram', size: cipherFileBuf.length, mimeType: 'application/octet-stream' },
+      },
+    };
+    await bob.decryptApiMessageAsync(bobFileMsg);
+    expect(bobFileMsg.content.document).toBeDefined();
+    expect(bobFileMsg.content.sticker).toBeUndefined();
+
+    // 3. Bob forwards the encrypted Lottie sticker from DM into the encrypted GROUP!
+    const bobFwdCaptures: Array<{ chatId: string; text?: string; attachment?: { blobUrl: string } }> = [];
+    bob.registerRawApiCaller((async (fn: string, ...args: unknown[]) => {
+      if (fn === 'sendMessage') {
+        const p = args[0] as { chat?: ApiChat; text?: string; attachment?: { blobUrl: string } };
+        if (p?.chat) bobFwdCaptures.push({ chatId: p.chat.id, text: p.text, attachment: p.attachment });
+        return { id: 850 };
+      }
+      if (fn === 'downloadMedia') {
+        const p = args[0] as { url?: string };
+        const bytes = p?.url ? rawMediaByUrl.get(p.url) : undefined;
+        if (!bytes) return undefined;
+        return { dataBlob: new Blob([bytes.slice().buffer], { type: 'application/octet-stream' }), mimeType: 'application/octet-stream' };
+      }
+      return undefined;
+    }) as never);
+
+    const fwdToGroup = await bob.beforeCallApi('forwardMessages', [{
+      fromChat: aliceChat,
+      toChat: groupChat,
+      messages: [bobOrigStickerMsg],
+    }] as never);
+    expect(fwdToGroup.handled).toBe(true);
+    expect(bobFwdCaptures.length).toBe(1);
+    const fwdGroupCipher = new Uint8Array(await (await fetch(bobFwdCaptures[0].attachment!.blobUrl)).arrayBuffer());
+    rawMediaByUrl.set('document99003', fwdGroupCipher);
+
+    // Alice receives the forwarded sticker in the encrypted group -> MUST stay a sticker with Lottie + emoji + effect!
+    const aliceGroupSticker: ApiMessage = {
+      id: 851,
+      chatId: groupChat.id,
+      senderId: BOB.toString(),
+      isOutgoing: false,
+      date: now(),
+      content: {
+        text: { text: bobFwdCaptures[0].text! },
+        document: { mediaType: 'document', id: '99003', fileName: 'spidergram', size: fwdGroupCipher.length, mimeType: 'application/octet-stream' },
+      },
+    };
+    await alice.decryptApiMessageAsync(aliceGroupSticker);
+    expect(aliceGroupSticker.content.sticker).toBeDefined();
+    expect(aliceGroupSticker.content.document).toBeUndefined();
+    expect(aliceGroupSticker.content.sticker?.isLottie).toBe(true);
+    expect(aliceGroupSticker.content.sticker?.emoji).toBe('🔥');
+    expect(aliceGroupSticker.content.sticker?.hasEffect).toBe(true);
+    expect(aliceGroupSticker.forwardInfo).toBeDefined();
+
+    // 4. Alice forwards a PLAIN WebP sticker from a plain chat into the encrypted DM (Bob)!
+    rawMediaByUrl.set('sticker88002', webpBytes);
+    sentCaptures.length = 0;
+    const plainStickerMsg: ApiMessage = {
+      id: 860,
+      chatId: plainChat.id,
+      senderId: '954009',
+      isOutgoing: false,
+      date: now(),
+      content: {
+        sticker: {
+          mediaType: 'sticker',
+          id: '88002',
+          stickerSetInfo: { isMissing: true },
+          emoji: '😎',
+          isLottie: false,
+          isVideo: false,
+          width: 512,
+          height: 512,
+        },
+      },
+    };
+    const fwdPlainToDm = await alice.beforeCallApi('forwardMessages', [{
+      fromChat: plainChat,
+      toChat: bobChat,
+      messages: [plainStickerMsg],
+    }] as never);
+    expect(fwdPlainToDm.handled).toBe(true);
+    expect(sentCaptures.length).toBe(1);
+    const fwdDmCipher = new Uint8Array(await (await fetch(sentCaptures[0].attachment!.blobUrl)).arrayBuffer());
+    rawMediaByUrl.set('document99004', fwdDmCipher);
+
+    // Bob receives the forwarded plain sticker in DM -> MUST stay a sticker (not a document)!
+    const bobDmSticker: ApiMessage = {
+      id: 861,
+      chatId: aliceChat.id,
+      senderId: ALICE.toString(),
+      isOutgoing: false,
+      date: now(),
+      content: {
+        text: { text: sentCaptures[0].text! },
+        document: { mediaType: 'document', id: '99004', fileName: 'spidergram', size: fwdDmCipher.length, mimeType: 'application/octet-stream' },
+      },
+    };
+    await bob.decryptApiMessageAsync(bobDmSticker);
+    expect(bobDmSticker.content.sticker).toBeDefined();
+    expect(bobDmSticker.content.document).toBeUndefined();
+    expect(bobDmSticker.content.sticker?.emoji).toBe('😎');
+    expect(bobDmSticker.content.sticker?.isLottie).toBe(false);
+    expect(bobDmSticker.content.sticker?.width).toBe(512);
+    expect(bobDmSticker.forwardInfo).toBeDefined();
+
+    // 5. Re-reading the earlier regular file from Bob's archive still yields a document, never a sticker
+    const bobFileReplay: ApiMessage = {
+      id: 802,
+      chatId: groupChat.id,
+      senderId: ALICE.toString(),
+      isOutgoing: false,
+      date: now(),
+      content: {
+        text: { text: sendFileArgs.text },
+        document: { mediaType: 'document', id: '99002', fileName: 'spidergram', size: cipherFileBuf.length, mimeType: 'application/octet-stream' },
+      },
+    };
+    await bob.decryptApiMessageAsync(bobFileReplay);
+    expect(bobFileReplay.content.document?.fileName).toBe('report.txt');
+    expect(bobFileReplay.content.sticker).toBeUndefined();
   });
 });
