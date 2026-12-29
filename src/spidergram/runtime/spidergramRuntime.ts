@@ -1831,6 +1831,7 @@ export class SpidergramDesktopRuntime {
             chat: selfChat,
             attachment,
             isSilent: true,
+            shouldKeepDraft: true,
           } as MethodArgs<'sendMessage'>[0]) as { id?: number } | undefined;
           const rawId = res?.id;
           if (!rawId || rawId <= 0) return undefined;
@@ -2444,6 +2445,7 @@ export class SpidergramDesktopRuntime {
           mimeType: 'application/octet-stream',
           size: packet.length,
         },
+        shouldKeepDraft: true,
       } as Parameters<Methods['sendMessage']>[0]);
       return true;
     } catch {
@@ -2568,6 +2570,7 @@ export class SpidergramDesktopRuntime {
           shouldSendAsFile: true,
         },
         isSilent: true,
+        shouldKeepDraft: true,
       } as MethodArgs<'sendMessage'>[0]);
       const targetCode = v2Target
         ? v2SafetyCode16(v2Target.ed25519)
@@ -2580,6 +2583,7 @@ export class SpidergramDesktopRuntime {
         text: visibleLine,
         noWebPage: true,
         isSilent: true,
+        shouldKeepDraft: true,
       } as MethodArgs<'sendMessage'>[0]).catch(() => undefined);
       return { ok: true, message: 'История за 30 дней отправлена в чат для этого устройства' };
     } catch {
@@ -2798,7 +2802,7 @@ export class SpidergramDesktopRuntime {
     if (hasKey) {
       const chatObj = (peer || this.knownPeers.get(webChatId) || { id: webChatId }) as ApiChat;
       const noticeText = nextOn ? NO_COPY_ON_TEXT : NO_COPY_OFF_TEXT;
-      const pre = await this.interceptSendMessage([{ chat: chatObj, text: noticeText }]);
+      const pre = await this.interceptSendMessage([{ chat: chatObj, text: noticeText, shouldKeepDraft: true }]);
       if (!pre.handled && this.rawCallApi) {
         try {
           await this.rawCallApi('sendMessage', ...pre.args);
@@ -3832,7 +3836,11 @@ export class SpidergramDesktopRuntime {
     this.pendingV2SendsByDialog.delete(dialogId);
     for (const item of queued) {
       try {
-        const pre = await this.interceptSendMessage(item.args, item.retries + 1);
+        const retryArgs = [
+          { ...item.args[0], shouldKeepDraft: true },
+          ...item.args.slice(1),
+        ] as MethodArgs<'sendMessage'>;
+        const pre = await this.interceptSendMessage(retryArgs, item.retries + 1);
         if (!pre.handled) {
           const res = await this.rawCallApi('sendMessage', ...pre.args);
           await this.afterCallApi('sendMessage', pre.args, res);
@@ -4128,6 +4136,7 @@ export class SpidergramDesktopRuntime {
           isSilent,
           scheduledAt,
           noWebPage: true,
+          shouldKeepDraft: true,
           replyInfo: threadId > 0n ? { type: 'message', replyToMsgId: Number(threadId), replyToTopId: Number(threadId) } : undefined,
         });
         continue;
@@ -4184,6 +4193,7 @@ export class SpidergramDesktopRuntime {
           isSilent,
           scheduledAt,
           noWebPage: true,
+          shouldKeepDraft: true,
           replyInfo: threadId > 0n ? { type: 'message', replyToMsgId: Number(threadId), replyToTopId: Number(threadId) } : undefined,
         });
         continue;
@@ -4222,6 +4232,7 @@ export class SpidergramDesktopRuntime {
         isSilent,
         scheduledAt,
         noWebPage: true,
+        shouldKeepDraft: true,
         replyInfo: threadId > 0n ? { type: 'message', replyToMsgId: Number(threadId), replyToTopId: Number(threadId) } : undefined,
       });
 
@@ -8092,7 +8103,12 @@ export class SpidergramDesktopRuntime {
         return { wire: sealed.wire, box: sealed.relayTarget.boxHex };
       },
       telegramSend: (e, wire) => callTelegram('sendMessage', {
-        ...(e.send as MethodArgs<'sendMessage'>[0]), ...wireText(wire), chat: chatOf(e), scheduledAt: e.at, localMessage: this.laterMessage(e),
+        ...(e.send as MethodArgs<'sendMessage'>[0]),
+        ...wireText(wire),
+        chat: chatOf(e),
+        scheduledAt: e.at,
+        localMessage: this.laterMessage(e),
+        shouldKeepDraft: true,
       }),
       telegramEdit: (e, wire) => callTelegram('editMessage', {
         ...wireText(wire), chat: chatOf(e), message: this.laterMessage(e), isAppliedLocally: true,
@@ -8505,6 +8521,7 @@ export class SpidergramDesktopRuntime {
         entities,
         noWebPage: true,
         isSilent: true,
+        shouldKeepDraft: true,
       } as MethodArgs<'sendMessage'>[0]);
       return res !== undefined;
     } catch {
@@ -8742,6 +8759,7 @@ export class SpidergramDesktopRuntime {
           entities,
           noWebPage: true,
           isSilent: true,
+          shouldKeepDraft: true,
         } as MethodArgs<'sendMessage'>[0]);
       } catch {
         // Fallback to relay below

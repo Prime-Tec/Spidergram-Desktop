@@ -67,6 +67,7 @@ import {
   buildApiSponsoredMessageReportResult,
   buildThreadReadState,
 } from '../apiBuilders/chats';
+import { envelopeKind, SPIDER_CONTROL } from '../../../spidergram/core/codec';
 import {
   buildApiAiComposeTone,
   buildApiAiComposeToneExample,
@@ -393,17 +394,22 @@ export async function fetchMessagesById({ chat, messageIds }: { chat: ApiChat; m
 
 let mediaQueue = Promise.resolve();
 
+function shouldKeepDraftForSend(shouldKeepDraft?: boolean, text?: string): boolean {
+  return Boolean(shouldKeepDraft) || envelopeKind(text) === SPIDER_CONTROL;
+}
+
 export function sendMessageLocal(
   params: SendMessageParams,
 ) {
   const {
     chat, lastMessageId, text, entities, richMessage, replyInfo, suggestedPostInfo,
     attachment, sticker, story, gif, audio, poll, todo,
-    contact, scheduledAt, scheduleRepeatPeriod, groupedId, sendAs, wasDrafted, isInvertedMedia, effectId, isPending,
-    messagePriceInStars, dice,
+    contact, scheduledAt, scheduleRepeatPeriod, groupedId, sendAs, wasDrafted, shouldKeepDraft,
+    isInvertedMedia, effectId, isPending, messagePriceInStars, dice,
   } = params;
 
   if (!chat) return undefined;
+  const keepDraft = shouldKeepDraftForSend(shouldKeepDraft, text);
 
   const {
     message: localMessage,
@@ -441,7 +447,7 @@ export function sendMessageLocal(
     chatId: chat.id,
     message: localMessage,
     poll: localPoll,
-    wasDrafted,
+    wasDrafted: keepDraft ? undefined : wasDrafted,
   });
 
   return Promise.resolve(localMessage);
@@ -457,10 +463,11 @@ export function sendApiMessage(
     attachment, sticker, story, gif, audio, poll, todo, contact, dice,
 
     isSilent, scheduledAt, scheduleRepeatPeriod, groupedId, noWebPage, sendAs, shouldUpdateStickerSetOrder,
-    isInvertedMedia, effectId, webPageMediaSize, webPageUrl, messagePriceInStars,
+    shouldKeepDraft, isInvertedMedia, effectId, webPageMediaSize, webPageUrl, messagePriceInStars,
   } = params;
 
   if (!chat) return undefined;
+  const keepDraft = shouldKeepDraftForSend(shouldKeepDraft, text);
 
   let isSendCompleted = false;
   const timeout = setTimeout(() => {
@@ -495,7 +502,9 @@ export function sendApiMessage(
       isSilent,
       scheduledAt,
       scheduleRepeatPeriod,
+      sendAs,
       messagePriceInStars,
+      shouldKeepDraft: keepDraft,
     }, randomId, localMessage, onProgress, cancelSendingStatusTimeout);
   }
 
@@ -621,7 +630,7 @@ export function sendApiMessage(
     const inputRichMessage = richMessage && buildInputRichMessage(richMessage);
 
     const args: SharedArgs = {
-      clearDraft: true,
+      clearDraft: keepDraft ? undefined : true,
       message: richMessage ? DEFAULT_PRIMITIVES.STRING : text || DEFAULT_PRIMITIVES.STRING,
       entities: richMessage ? undefined : entities ? entities.map(buildMtpMessageEntity) : undefined,
       peer: buildInputPeer(chat.id, chat.accessHash),
@@ -912,6 +921,7 @@ const groupedUploads: Record<string, {
   singleMediaByIndex: Record<number, GramJs.InputSingleMedia>;
   localMessages: Record<string, ApiMessage>;
   cancelSendingStatusTimeouts: Record<string, NoneToVoidFunction>;
+  shouldKeepDraft: boolean;
 }> = {};
 
 function sendGroupedMedia(
@@ -928,6 +938,7 @@ function sendGroupedMedia(
     scheduleRepeatPeriod,
     sendAs,
     messagePriceInStars,
+    shouldKeepDraft,
   }: {
     chat: ApiChat;
     text?: string;
@@ -941,6 +952,7 @@ function sendGroupedMedia(
     scheduleRepeatPeriod?: number;
     sendAs?: ApiPeer;
     messagePriceInStars?: number;
+    shouldKeepDraft?: boolean;
   },
   randomId: GramJs.long,
   localMessage: ApiMessage,
@@ -948,13 +960,17 @@ function sendGroupedMedia(
   cancelSendingStatusTimeout: NoneToVoidFunction,
 ) {
   let groupIndex = -1;
+  const keepDraft = shouldKeepDraftForSend(shouldKeepDraft, text);
   if (!groupedUploads[groupedId]) {
     groupedUploads[groupedId] = {
       counter: 0,
       singleMediaByIndex: {},
       localMessages: {},
       cancelSendingStatusTimeouts: {},
+      shouldKeepDraft: keepDraft,
     };
+  } else if (keepDraft) {
+    groupedUploads[groupedId].shouldKeepDraft = true;
   }
 
   groupIndex = groupedUploads[groupedId].counter++;
@@ -1014,12 +1030,14 @@ function sendGroupedMedia(
       return;
     }
 
-    const { singleMediaByIndex, localMessages, cancelSendingStatusTimeouts } = groupedUploads[groupedId];
+    const {
+      singleMediaByIndex, localMessages, cancelSendingStatusTimeouts, shouldKeepDraft: keepGroupDraft,
+    } = groupedUploads[groupedId];
     delete groupedUploads[groupedId];
     const count = Object.values(singleMediaByIndex).length;
 
     const request = new GramJs.messages.SendMultiMedia({
-      clearDraft: true,
+      clearDraft: keepGroupDraft ? undefined : true,
       peer: buildInputPeer(chat.id, chat.accessHash),
       multiMedia: Object.values(singleMediaByIndex), // Object keys are usually ordered
       replyTo: replyInfo && buildInputReplyTo(replyInfo),
@@ -1391,20 +1409,20 @@ export async function uploadRichMedia({
 }
 
 async function uploadMedia(
-  chat: ApiChat, message: ApiMessage, attachment: ApiAttachment, onProgress: ApiOnProgress,
+  chat: ApiChat, message: ApiMessage, attachment: ApiAttachment, onProgress?: ApiOnProgress,
 ) {
   const patchedOnProgress: ApiOnProgress = (progress) => {
-    if (onProgress.isCanceled) {
+    if (onProgress?.isCanceled) {
       patchedOnProgress.isCanceled = true;
     } else {
-      onProgress(progress, getMessageKey(message));
+      onProgress?.(progress, getMessageKey(message));
     }
   };
-  patchedOnProgress.abortController = onProgress.abortController;
+  patchedOnProgress.abortController = onProgress?.abortController;
 
   const media = await uploadAttachment(chat, attachment, patchedOnProgress);
   // A concurrent upload, such as a video cover, can outlast the cancellation of the main one
-  if (onProgress.isCanceled) throw new Error('USER_CANCELED');
+  if (onProgress?.isCanceled) throw new Error('USER_CANCELED');
 
   return media;
 }
