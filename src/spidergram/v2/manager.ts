@@ -64,7 +64,13 @@ import {
   V2_NOT_SAVED,
 } from './engine';
 import { AccountCoreLock, defaultAccountLockProvider, type AccountLockProvider } from './lock';
-import { SpiderV2Store, type V2ArchiveWriteContext, type V2HeldAdminControl, type V2StoreCrashHook } from './store';
+import {
+  SpiderV2Store,
+  type V2ArchiveWriteContext,
+  type V2HeldAdminControl,
+  type V2StoreCrashHook,
+  type V2TgPendingKeyPacket,
+} from './store';
 
 // ---- Protocol runtime bounds (matching Android SpiderV2Manager.java & v2-design.md) -----------
 
@@ -293,6 +299,8 @@ class AccountRuntime {
   readonly pendingKeysAwaitingMembers = new Map<string, V2HeldAdminControl[]>();
   /** Group KEYS_V2 / VOUCH_V2 packets held while Telegram group admin data is unknown or stale (persisted in store). */
   readonly pendingAdminCheckControls = new Map<string, V2HeldAdminControl[]>();
+  /** Per-dialog Telegram channel outbox for key packets awaiting Telegram ack (independent of relay ack, R8). */
+  readonly tgPendingKeyPackets = new Map<string, V2TgPendingKeyPacket[]>();
   readonly scheduledEpochRefresh = new Map<string, ReturnType<typeof setTimeout>>();
   readonly lastAutoEpochRefreshFailMs = new Map<string, number>();
   /** Tracks per-dialog syncGeneration for which Phase 1 top sweep has already completed. */
@@ -813,6 +821,13 @@ export class SpiderV2Manager {
         rt.pendingAdminCheckControls.set(heldDialogId.toString(), held);
       }
     }
+    rt.tgPendingKeyPackets.clear();
+    for (const tgDialogId of rt.store.listTgPendingKeyDialogIds()) {
+      const pkts = rt.store.loadTgPendingKeyPackets(tgDialogId);
+      if (pkts.length > 0) {
+        rt.tgPendingKeyPackets.set(tgDialogId.toString(), pkts);
+      }
+    }
     const clearPlainDialogs: bigint[] = [];
     for (const wCid of rt.store.listChatIds()) {
       const dialogId = rt.store.resolveDialogIdForWireChat(wCid);
@@ -970,6 +985,27 @@ export class SpiderV2Manager {
     const wCid = wireChatId(ownerUid, dialogId);
     const cs = rt.engine.chat(wCid);
     return cs.protocolVersion >= 2 && rt.engine.pendingEpochPackets(wCid).length > 0;
+  }
+
+  v2UpgradedAtSync(ownerUid: bigint, dialogId: bigint): number {
+    if (ownerUid === 0n || dialogId === 0n) return 0;
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized) return 0;
+    return Number(rt.engine.chat(wireChatId(ownerUid, dialogId)).v2UpgradedAt);
+  }
+
+  hasTrustedOtherUserDeviceSync(ownerUid: bigint, dialogId: bigint): boolean {
+    if (ownerUid === 0n || dialogId === 0n) return false;
+    if (dialogId === ownerUid) return true; // Saved Messages
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized) return false;
+    const cs = rt.engine.chat(wireChatId(ownerUid, dialogId));
+    for (const p of cs.knownDevices.values()) {
+      if (p.userId !== ownerUid && p.trusted && !p.rejected && !cs.excludedUsers.has(p.userId)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   listV2DialogsSync(ownerUid: bigint): bigint[] {
@@ -1211,9 +1247,11 @@ export class SpiderV2Manager {
 
   // ---- Step 0 fix #1: clean epoch recovery & deterministic SHA-256 leader stagger -------------
 
-  private hasTrustedV2PeerWithPreKey(cs: V2ChatState): boolean {
+  private hasTrustedV2PeerWithPreKey(cs: V2ChatState, ownerUid: bigint, isSelfChat: boolean): boolean {
+    if (isSelfChat) return true;
     for (const p of cs.knownDevices.values()) {
-      if (!p.trusted || p.rejected) continue;
+      if (!p.trusted || p.rejected || cs.excludedUsers.has(p.userId)) continue;
+      if (p.userId === ownerUid) continue;
       if (p.capsLevel >= CAPS_LEVEL_V2 && p.highestPreKeyId > 0 && p.x25519Pub && p.mlkemPub) {
         return true;
       }
@@ -1283,7 +1321,8 @@ export class SpiderV2Manager {
     if (cs.protocolVersion < 2 || rt.engine.hasSendableOrPendingCleanEpoch(wCid)) {
       return false;
     }
-    if (!this.autoEngine.isAutoEnabled(rt.ownerUid, dialogId) || !this.hasTrustedV2PeerWithPreKey(cs)) {
+    const isSelfChat = dialogId === rt.ownerUid;
+    if (!this.autoEngine.isAutoEnabled(rt.ownerUid, dialogId) || !this.hasTrustedV2PeerWithPreKey(cs, rt.ownerUid, isSelfChat)) {
       return false;
     }
     const nowMs = monotonicMs();
@@ -1301,7 +1340,7 @@ export class SpiderV2Manager {
       }
     }
     const isInitialEpoch = cs.epochs.size === 0;
-    const rr = rt.engine.rotateEpoch(wCid, isInitialEpoch);
+    const rr = rt.engine.rotateEpoch(wCid, isInitialEpoch, isSelfChat);
     if (!rr.ok || !rr.epochId) {
       rt.lastAutoEpochRefreshFailMs.set(dKey, nowMs);
       return false;
@@ -1451,6 +1490,8 @@ export class SpiderV2Manager {
   private async retryPendingOutboxAndMissingEpochs(rt: AccountRuntime): Promise<void> {
     if (!rt.isActiveLeader()) return;
     const outbox: PendingOutboxDispatch[] = [];
+    const tgRetry: Array<{ dialogId: bigint; wCid: bigint; item: V2TgPendingKeyPacket }> = [];
+    const nowSec = this.serverNowSeconds();
     await rt.enqueue(async () => {
       if (!rt.isActiveLeader()) return;
       for (const wCid of rt.store.listChatIds()) {
@@ -1461,9 +1502,43 @@ export class SpiderV2Manager {
           outbox.push({ dialogId, wireChatId: wCid, epochId: ob.epochId, packets: ob.packets });
         }
       }
+      // Also collect Telegram-unconfirmed packets whose epoch is still current & unexpired (R8)
+      for (const [dk, list] of Array.from(rt.tgPendingKeyPackets.entries())) {
+        let dialogId = 0n;
+        try {
+          dialogId = BigInt(dk);
+        } catch {
+          continue;
+        }
+        const wCid = wireChatId(rt.ownerUid, dialogId);
+        const cs = rt.engine.chat(wCid);
+        const active = rt.engine.activeSendEpoch(wCid);
+        const kept: V2TgPendingKeyPacket[] = [];
+        for (const item of list) {
+          const ep = cs.epochs.get(item.epochHex);
+          const expired = nowSec - item.createdAt >= 30 * 86400;
+          const superseded = active !== undefined && active.epochSeq > item.epochSeq;
+          if (!ep || expired || superseded) continue;
+          kept.push(item);
+          tgRetry.push({ dialogId, wCid, item });
+        }
+        if (kept.length !== list.length) {
+          if (kept.length > 0) rt.tgPendingKeyPackets.set(dk, kept);
+          else rt.tgPendingKeyPackets.delete(dk);
+          await rt.store.saveTgPendingKeyPackets(dialogId, kept);
+        }
+      }
     });
+    const dispatchedWires = new Set<string>();
     for (const d of outbox) {
+      for (const pkt of d.packets) dispatchedWires.add(pkt);
       await this.dispatchEpochPackets(rt, d.dialogId, d.wireChatId, d.epochId, d.packets, undefined);
+    }
+    for (const entry of tgRetry) {
+      if (dispatchedWires.has(entry.item.wire) || !rt.isActiveLeader()) continue;
+      const epBytes = fromHex(entry.item.epochHex);
+      if (!epBytes) continue;
+      await this.trySendSingleEpochPacketTelegram(rt, entry.dialogId, entry.wCid, epBytes, entry.item.wire);
     }
   }
 
@@ -2248,13 +2323,24 @@ export class SpiderV2Manager {
           ? `✅ Spidergram: подтверждено устройство: ${v.targetUserId.toString()}`
           : `⛔ Spidergram: отклонено устройство: ${v.targetUserId.toString()}.`;
       } else if (type === TYPE_MEMBERS_V2) {
+        const senderIsAdmin = !dm && adminsKnown && senderId > 0n
+          && Boolean(this.transport.isGroupAdmin?.(ownerUid, dialogId, senderId));
+        const hasExternalV1Keys = this.keyStore.keysForChat(ownerUid, dialogId).length > 0;
         const res = rt.engine.onMembersV2(wCid, wire, {
           transportSenderUid: senderId,
           isDm: dm,
           dmPeerUid: dm ? dialogId : undefined,
+          adminsKnown,
+          senderIsAdmin,
+          hasExternalV1Keys,
         });
         if (res.reason === V2_NOT_SAVED) {
           notSaved = true;
+          return;
+        }
+        if (res.reason === 'need_admin_role') {
+          await holdForAdminCheck();
+          shown = '🔑 Spidergram: проверяем права администратора группы';
           return;
         }
         await this.flushOrReload(rt);
@@ -2410,7 +2496,7 @@ export class SpiderV2Manager {
     await rt.enqueue(async () => {
       if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
-      res = rt.engine.rotateEpoch(wCid, bypassRateLimit);
+      res = rt.engine.rotateEpoch(wCid, bypassRateLimit, dialogId === ownerUid);
       await this.flushOrReload(rt);
       if (res.ok && res.epochId) {
         rt.epochToDialog.set(toHex(res.epochId), dialogId);
@@ -2431,9 +2517,9 @@ export class SpiderV2Manager {
   }
 
   /**
-   * Per-packet confirmation (Памятка п. 8): confirms EACH packet individually ONLY after
-   * (a) durable backup-channel outbox write targeting prior known boxes (excluding excludeEpochHex), OR
-   * (b) error-free Telegram server ack for that exact packet.
+   * Per-packet confirmation (R8): confirms EACH packet individually ONLY after
+   * (a) real HTTP 200 delivery via backup channel, OR (b) error-free Telegram server ack.
+   * Each channel tracks its own unconfirmed packets independently (Telegram retries until ack, supersede, or expiry).
    */
   private async dispatchEpochPackets(
     rt: AccountRuntime,
@@ -2447,33 +2533,96 @@ export class SpiderV2Manager {
     const epCopy = epochId.slice();
     const epHex = toHex(epCopy);
 
+    // Record packets in persistent Telegram channel outbox before trying channels
+    await rt.enqueue(async () => {
+      if (!rt.isActiveLeader()) return;
+      const ep = rt.engine.chat(wCid).epochs.get(epHex);
+      if (!ep) return;
+      const dk = dialogId.toString();
+      const list = rt.tgPendingKeyPackets.get(dk) ?? [];
+      let changed = false;
+      for (const pkt of packets) {
+        if (!pkt || list.some((x) => x.wire === pkt)) continue;
+        list.push({ epochHex: epHex, epochSeq: ep.epochSeq, createdAt: Number(ep.createdAt), wire: pkt });
+        changed = true;
+      }
+      if (changed) {
+        rt.tgPendingKeyPackets.set(dk, list);
+        await rt.store.saveTgPendingKeyPackets(dialogId, list);
+      }
+    });
+
     for (const pkt of packets) {
       if (!pkt || !rt.isActiveLeader()) continue;
 
-      // 1. Durable backup-channel write targeting PREVIOUS boxes only (excludeEpochHex!)
-      const relayDurable = await this.transport.postControlRelayDurable(
+      // 1. Backup channel: returns true ONLY on real HTTP 200 (never on local queue write!)
+      const relayDelivered = await this.transport.postControlRelayDurable(
         rt.ownerUid, dialogId, pkt, extraRelayKeys, epHex,
       ).catch(() => false);
-      if (relayDurable) {
+      if (relayDelivered) {
         await this.confirmSingleEpochPacket(rt, dialogId, wCid, epCopy, pkt);
       }
 
-      // 2. Always send via Telegram too; confirm this exact packet ONLY on real server ack
-      const pktKey = wireIdHex(pkt);
-      const nowMs = monotonicMs();
-      const prevSent = rt.inFlightKeyPackets.get(pktKey);
-      if (prevSent !== undefined && nowMs - prevSent < INFLIGHT_KEY_PACKET_TTL_MS) {
-        continue;
+      // 2. Telegram channel: tracked independently via tgPendingKeyPackets until real Telegram ack
+      await this.trySendSingleEpochPacketTelegram(rt, dialogId, wCid, epCopy, pkt);
+    }
+  }
+
+  private async trySendSingleEpochPacketTelegram(
+    rt: AccountRuntime,
+    dialogId: bigint,
+    wCid: bigint,
+    epochId: Uint8Array,
+    pkt: string,
+  ): Promise<boolean> {
+    if (!pkt || !rt.isActiveLeader()) return false;
+    const pktKey = wireIdHex(pkt);
+    const nowMs = monotonicMs();
+    const prevSent = rt.inFlightKeyPackets.get(pktKey);
+    if (prevSent !== undefined && nowMs - prevSent < INFLIGHT_KEY_PACKET_TTL_MS) {
+      return false;
+    }
+    rt.inFlightKeyPackets.set(pktKey, nowMs);
+    try {
+      const tgAck = await this.transport.sendControlTelegram(rt.ownerUid, dialogId, pkt).catch(() => false);
+      if (tgAck) {
+        await rt.enqueue(async () => {
+          if (!rt.isActiveLeader()) return;
+          const dk = dialogId.toString();
+          const list = rt.tgPendingKeyPackets.get(dk);
+          if (list) {
+            const next = list.filter((x) => x.wire !== pkt);
+            if (next.length !== list.length) {
+              if (next.length > 0) rt.tgPendingKeyPackets.set(dk, next);
+              else rt.tgPendingKeyPackets.delete(dk);
+              await rt.store.saveTgPendingKeyPackets(dialogId, next);
+            }
+          }
+        });
+        await this.confirmSingleEpochPacket(rt, dialogId, wCid, epochId, pkt);
+        return true;
       }
-      rt.inFlightKeyPackets.set(pktKey, nowMs);
-      try {
-        const tgAck = await this.transport.sendControlTelegram(rt.ownerUid, dialogId, pkt).catch(() => false);
-        if (tgAck) {
-          await this.confirmSingleEpochPacket(rt, dialogId, wCid, epCopy, pkt);
-        }
-      } finally {
-        rt.inFlightKeyPackets.delete(pktKey);
+      return false;
+    } finally {
+      rt.inFlightKeyPackets.delete(pktKey);
+    }
+  }
+
+  /** Called by SpiderRelayEngine when a previously queued v2 control packet achieves HTTP 200 delivery. */
+  async onRelayControlDelivered(ownerUid: bigint, dialogId: bigint, wire: string): Promise<void> {
+    if (ownerUid === 0n || dialogId === 0n || !wire) return;
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || !rt.isActiveLeader()) return;
+    const wCid = wireChatId(ownerUid, dialogId);
+    const matchingEpochs: Uint8Array[] = [];
+    await rt.enqueue(async () => {
+      if (!rt.isActiveLeader()) return;
+      for (const ob of rt.engine.pendingEpochPackets(wCid)) {
+        if (ob.packets.includes(wire)) matchingEpochs.push(ob.epochId);
       }
+    });
+    for (const epId of matchingEpochs) {
+      await this.confirmSingleEpochPacket(rt, dialogId, wCid, epId, wire);
     }
   }
 
@@ -2864,7 +3013,7 @@ export class SpiderV2Manager {
       if (cur
         && (cur.sendChain.nextIndex >= EPOCH_ROTATE_MESSAGES || now - cur.createdAt >= EPOCH_ROTATE_SECONDS)
         && rt.engine.pendingEpochPackets(wCid).length === 0) {
-        const bg = rt.engine.rotateEpoch(wCid, true);
+        const bg = rt.engine.rotateEpoch(wCid, true, sourceDialogId === ownerUid);
         if (bg.ok && bg.epochId && bg.packets.length > 0) {
           await this.flushOrReload(rt);
           rt.epochToDialog.set(toHex(bg.epochId), sourceDialogId);
@@ -2920,12 +3069,34 @@ export class SpiderV2Manager {
 
   // ---- Receiving v2 messages (single & batch) + UNKNOWN_EPOCH resolution ----------------------
 
-  /** Synchronous read-only archive lookup so live echo / cached messages decrypt without UI flicker. */
-  peekArchiveSync(ownerUid: bigint, dialogId: bigint, wireId: Uint8Array): V2RecvResult | undefined {
+  /** Synchronous read-only archive lookup verifying sender & context (R5). */
+  peekArchiveSync(
+    ownerUid: bigint,
+    dialogId: bigint,
+    wireId: Uint8Array,
+    transportSenderUid = 0n,
+  ): V2RecvResult | undefined {
     const rt = this.runtimes.get(ownerUid);
     if (!rt || rt.forgotten || !rt.initialized) return undefined;
     const cached = rt.store.getArchive(wireId);
     if (!cached || cached.chatId !== wireChatId(ownerUid, dialogId)) return undefined;
+    const isForwardedRec = Boolean(cached.forwarded);
+    if (!isForwardedRec && transportSenderUid > 0n && cached.senderUserId > 0n && cached.senderUserId !== transportSenderUid) {
+      return {
+        status: 'INVALID_SIGNATURE',
+        isMedia: false,
+        senderUserId: transportSenderUid,
+        senderDeviceId: 0n,
+        msgIndex: -1,
+        archiveFailed: false,
+        needRotation: false,
+        snapshotRollbackDetected: false,
+        duplicateIndexAnomaly: false,
+        trustedLock: false,
+        legacyFormat: false,
+        authorUnverified: true,
+      };
+    }
     return {
       status: 'FROM_ARCHIVE',
       body: cached.body,
@@ -2940,6 +3111,7 @@ export class SpiderV2Manager {
       duplicateIndexAnomaly: false,
       trustedLock: cached.trustedLock ?? true,
       legacyFormat: cached.legacyFormat ?? false,
+      forwarded: isForwardedRec,
     };
   }
 
@@ -2959,7 +3131,7 @@ export class SpiderV2Manager {
     if (!rt.isActiveLeader()) {
       // The leader may have archived this message after the last archive reload in this window
       await this.archive.get(ownerUid, wireIdHex(wire)).catch(() => undefined);
-      return this.peekArchiveSync(ownerUid, dialogId, wireIdBytes(wire));
+      return this.peekArchiveSync(ownerUid, dialogId, wireIdBytes(wire), transportSenderUid);
     }
 
     const wCid = wireChatId(ownerUid, dialogId);
@@ -3548,6 +3720,7 @@ export class SpiderV2Manager {
     rt.inFlightKeyPackets.clear();
     rt.pendingKeysAwaitingMembers.clear();
     rt.pendingAdminCheckControls.clear();
+    rt.tgPendingKeyPackets.clear();
     rt.lastAutoEpochRefreshFailMs.clear();
     rt.catchupTopSweptGen.clear();
 

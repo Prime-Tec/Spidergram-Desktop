@@ -836,6 +836,9 @@ export class SpidergramDesktopRuntime {
       onPeerCaps: (ownerUid, dialogId, userId, deviceId, capsLevel) => {
         void this.v2.notePeerCapsLevel(ownerUid, dialogId, userId, deviceId, capsLevel);
       },
+      onV2ControlDelivered: (ownerUid, dialogId, wire) => (
+        this.v2.onRelayControlDelivered(ownerUid, dialogId, wire)
+      ),
     });
 
     this.plaintextRuleStores = [this.keyStore, this.auto, this.securityPrefs];
@@ -1495,6 +1498,118 @@ export class SpidergramDesktopRuntime {
     this.scheduleArchiveBackfill(ownerUid);
     void this.probeSavedMessagesForBackup(ownerUid);
     void this.checkSavedMessagesHistoryTransfers(ownerUid);
+    if (this.telegramConnected) {
+      void this.flushPendingTelegramDeletes(ownerUid).catch(() => undefined);
+    }
+  }
+
+  private async enqueuePendingTelegramDelete(
+    ownerUid: bigint,
+    chat: ApiChat,
+    messageIds: number[],
+    shouldDeleteForAll: boolean,
+  ): Promise<void> {
+    if (ownerUid === 0n || messageIds.length === 0) return;
+    const store = this.v2.storeFor(ownerUid);
+    if (!store) return;
+    let list: Array<{
+      id: string;
+      chatId: string;
+      accessHash?: string;
+      type?: ApiChat['type'];
+      messageIds: number[];
+      shouldDeleteForAll: boolean;
+      createdAt: number;
+    }> = [];
+    try {
+      const raw = store.getMeta('pending_tg_deletes');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) list = parsed;
+      }
+    } catch {
+      list = [];
+    }
+    const nowSec = this.v2.serverNowSeconds();
+    list = list.filter((x) => nowSec - (x.createdAt || 0) <= 30 * 86400);
+    list.push({
+      id: `${nowSec}:${Math.random().toString(36).slice(2, 10)}`,
+      chatId: chat.id,
+      accessHash: chat.accessHash,
+      type: chat.type,
+      messageIds: [...messageIds],
+      shouldDeleteForAll,
+      createdAt: nowSec,
+    });
+    if (list.length > 256) list = list.slice(-256);
+    await store.putMeta('pending_tg_deletes', JSON.stringify(list));
+  }
+
+  private async flushPendingTelegramDeletes(ownerUid: bigint): Promise<void> {
+    if (ownerUid === 0n || !this.telegramConnected || !this.rawCallApi || !this.v2.isLeader(ownerUid)) return;
+    const store = this.v2.storeFor(ownerUid);
+    if (!store) return;
+    const raw = store.getMeta('pending_tg_deletes');
+    if (!raw) return;
+    let list: Array<{
+      id: string;
+      chatId: string;
+      accessHash?: string;
+      type?: ApiChat['type'];
+      messageIds: number[];
+      shouldDeleteForAll: boolean;
+      createdAt: number;
+    }> = [];
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      await store.deleteMeta('pending_tg_deletes');
+      return;
+    }
+    if (list.length === 0) return;
+    const nowSec = this.v2.serverNowSeconds();
+    const sentIds = new Set<string>();
+    for (const item of list) {
+      if (!this.telegramConnected || ownerUid !== this.currentUserId || !this.v2.isLeader(ownerUid)) break;
+      if (nowSec - (item.createdAt || 0) > 30 * 86400) {
+        sentIds.add(item.id);
+        continue;
+      }
+      const peer = (this.knownPeers.get(item.chatId) as ApiChat | undefined) ?? ({
+        id: item.chatId,
+        accessHash: item.accessHash,
+        type: item.type ?? (isWebChannelChatId(item.chatId) ? 'chatTypeSuperGroup' : 'chatTypePrivate'),
+      } as ApiChat);
+      try {
+        await this.rawCallApi('deleteMessages', {
+          chat: peer,
+          messageIds: item.messageIds,
+          shouldDeleteForAll: item.shouldDeleteForAll,
+        } as MethodArgs<'deleteMessages'>[0]);
+        sentIds.add(item.id);
+      } catch {
+        // Keep for next reconnect
+      }
+    }
+    if (sentIds.size > 0) {
+      let current: typeof list = [];
+      try {
+        const latest = store.getMeta('pending_tg_deletes');
+        if (latest) {
+          const parsed = JSON.parse(latest);
+          if (Array.isArray(parsed)) current = parsed;
+        }
+      } catch {
+        current = [];
+      }
+      const remaining = current.filter((x) => !sentIds.has(x.id));
+      if (remaining.length > 0) {
+        await store.putMeta('pending_tg_deletes', JSON.stringify(remaining));
+      } else {
+        await store.deleteMeta('pending_tg_deletes');
+      }
+    }
   }
 
   private deactivateLeaderServicesForAccount(ownerUid: bigint): void {
@@ -3463,9 +3578,11 @@ export class SpidergramDesktopRuntime {
 
         const handledLocallyIds = [...relayIds];
         let remainingTgIds = tgIds;
-        if (!this.telegramConnected && target && deviceId && tgWireById.size > 0) {
-          for (const id of tgWireById.keys()) handledLocallyIds.push(id);
-          remainingTgIds = tgIds.filter((id) => !tgWireById.has(id));
+        if (!this.telegramConnected && tgIds.length > 0) {
+          // B11: Persist offline Telegram deletion on disk with the exact shouldDeleteForAll choice
+          await this.enqueuePendingTelegramDelete(this.currentUserId, params.chat, tgIds, Boolean(params.shouldDeleteForAll));
+          for (const id of tgIds) handledLocallyIds.push(id);
+          remainingTgIds = [];
         }
 
         // Only broadcast RELAY_TYPE_DELETE when deleting for everyone (never on local-only delete!)
@@ -4060,6 +4177,9 @@ export class SpidergramDesktopRuntime {
         }
         throw new SpiderBlockedSendError('keys_pending', V2_TEXT_KEYS_PENDING);
       }
+      if (!this.v2.hasTrustedOtherUserDeviceSync(ownerUid, dialogId)) {
+        throw new SpiderBlockedSendError('no_key', 'Spidergram: в этом чате нет подтверждённых устройств');
+      }
       throw new SpiderBlockedSendError('no_key', 'Spidergram: ключ шифрования для этого чата ещё не получен');
     }
     const v1Key = this.getEffectiveSendingKey(ownerUid, dialogId, topicId);
@@ -4067,6 +4187,9 @@ export class SpidergramDesktopRuntime {
       return { mode: 'v1', dialogId, key: v1Key };
     }
     if (this.shouldBlockPlaintext(webChatId, topicId)) {
+      if (this.v2.isV2ChatSync(ownerUid, dialogId) && !this.v2.hasTrustedOtherUserDeviceSync(ownerUid, dialogId)) {
+        throw new SpiderBlockedSendError('no_key', 'Spidergram: в этом чате нет подтверждённых устройств');
+      }
       throw new SpiderBlockedSendError('no_key', 'Spidergram: ключ шифрования для этого чата ещё не получен');
     }
     return { mode: 'plain' };
@@ -6958,6 +7081,7 @@ export class SpidergramDesktopRuntime {
           if (this.telegramConnected) {
             this.groupAdminsRefreshCooldownMs.clear();
             void this.v2.onTelegramConnected(this.currentUserId);
+            void this.flushPendingTelegramDeletes(this.currentUserId).catch(() => undefined);
             if (this.circle.isEnabled()) {
               void this.circle.ensureJoined(this.currentUserId).then(() => {
                 this.circle.startPolling(this.currentUserId, Boolean(this.openWebChatId));
@@ -7962,10 +8086,12 @@ export class SpidergramDesktopRuntime {
   ): boolean {
     if (this.hideReplaced(msg, ownerUid, dialogId, senderUid, wid, Boolean(relayInfo))) return true;
     const archivedRec = this.archive.getSync(ownerUid, wid);
+    const effectiveForwarded = isForwarded || Boolean(res.forwarded)
+      || Boolean(archivedRec && (archivedRec.flags & ARCHIVE_FLAG_FORWARDED) !== 0);
     const adminTransferred = Boolean(archivedRec && (archivedRec.flags & ARCHIVE_FLAG_ADMIN_TRANSFERRED) !== 0);
     const untrustedFromArchive = Boolean(archivedRec && (archivedRec.flags & ARCHIVE_FLAG_UNTRUSTED_LOCK) !== 0);
 
-    if (res.status === 'SENDER_REJECTED' || res.status === 'INVALID_SIGNATURE') {
+    if (res.status === 'SENDER_REJECTED' || res.status === 'INVALID_SIGNATURE' || res.authorUnverified) {
       msg.content = { text: { text: V2_TEXT_AUTHOR_UNVERIFIED } };
       this.msgMeta.set(messageKey(msg), {
         encrypted: true,
@@ -8056,8 +8182,18 @@ export class SpidergramDesktopRuntime {
     };
 
     if (res.isMedia) {
-      const desc = unpackMediaDescriptor(res.body);
-      if (!desc) return false;
+      let desc: SpiderMediaDescriptor | undefined;
+      try {
+        desc = unpackMediaDescriptor(res.body);
+      } catch {
+        desc = undefined;
+      }
+      if (!desc) {
+        msg.content = { text: { text: '🔒 Spidergram: повреждённое сообщение' } };
+        meta.trustedLock = false;
+        this.msgMeta.set(messageKey(msg), meta);
+        return true;
+      }
       this.rememberMediaDescriptor(messageKey(msg), desc);
       const origDocId = msg.content.document?.id;
       const origTtlSeconds = msg.content?.ttlSeconds;
@@ -8091,16 +8227,21 @@ export class SpidergramDesktopRuntime {
       }
       this.applyExtras(msg, desc.extras, ownerUid, dialogId, wChat, senderUid, meta);
     } else {
-      const body = unpackBody(res.body);
-      const completedEntities = completeSpiderEntities(body.text, body.entities);
-      msg.content = {
-        text: toApiFormattedText(body.text, completedEntities),
-      };
-      this.applyExtras(msg, body.extras, ownerUid, dialogId, wChat, senderUid, meta);
+      try {
+        const body = unpackBody(res.body);
+        const completedEntities = completeSpiderEntities(body.text, body.entities);
+        msg.content = {
+          text: toApiFormattedText(body.text, completedEntities),
+        };
+        this.applyExtras(msg, body.extras, ownerUid, dialogId, wChat, senderUid, meta);
+      } catch {
+        msg.content = { text: { text: '🔒 Spidergram: повреждённое сообщение' } };
+        meta.trustedLock = false;
+      }
     }
 
-    this.noteVersions(msg, isForwarded, ownerUid, dialogId, senderUid, meta);
-    if (isForwarded && archivedRec && !relayInfo && isChatMessageNumber(msg)
+    this.noteVersions(msg, effectiveForwarded, ownerUid, dialogId, senderUid, meta);
+    if (effectiveForwarded && archivedRec && !relayInfo && isChatMessageNumber(msg)
       && !this.v2.isStandbyOrAcquiringSync(ownerUid)) {
       void this.archive.updateMsgId(ownerUid, wid, dialogId, msg.id).catch(() => undefined);
     }
@@ -8239,7 +8380,7 @@ export class SpidergramDesktopRuntime {
       const wid = wireIdHex(rawText);
       const widBytes = wireIdBytes(rawText);
       const viewOnce = Boolean(msg.content?.ttlSeconds);
-      const cached = this.v2.peekArchiveSync(ownerUid, dialogId, widBytes);
+      const cached = this.v2.peekArchiveSync(ownerUid, dialogId, widBytes, senderUid);
       if (cached) {
         return this.applyV2RecvResultToMessage(msg, ownerUid, dialogId, senderUid, rawText, wid, cached, false, relayInfo, viewOnce);
       }
@@ -8298,7 +8439,11 @@ export class SpidergramDesktopRuntime {
       try {
         opened = openEnvelopeAny(env, key.aeadKey, CONTEXT_MESSAGE, wChat, senderUid);
         if (onV2Chat) {
-          legacyDowngrade = true;
+          const upgradedAt = this.v2.v2UpgradedAtSync(ownerUid, dialogId);
+          const msgDateSec = msg.date && msg.date > 0 ? msg.date : this.v2.serverNowSeconds();
+          if (upgradedAt <= 0 || msgDateSec > upgradedAt + 300) {
+            legacyDowngrade = true;
+          }
         }
       } catch {
         // Encrypted message forwarded into an unencrypted chat (e.g. Saved Messages) using CONTEXT_FORWARD
@@ -8316,11 +8461,23 @@ export class SpidergramDesktopRuntime {
     if (!opened) {
       const archived = this.archive.getSync(ownerUid, wid);
       if (archived && (archived.dialogId === dialogId || (archived.flags & ARCHIVE_FLAG_FORWARDED) !== 0)) {
+        isForwarded = (archived.flags & ARCHIVE_FLAG_FORWARDED) !== 0;
+        if (!isForwarded && senderUid > 0n && archived.senderId > 0n && archived.senderId !== senderUid) {
+          msg.content = { text: { text: V2_TEXT_AUTHOR_UNVERIFIED } };
+          this.msgMeta.set(messageKey(msg), {
+            encrypted: true,
+            relayOnly: Boolean(relayInfo?.relayOnly),
+            wireId: wid,
+            trustedLock: false,
+            authorUnverified: true,
+            viewOnce,
+          });
+          return true;
+        }
         opened = {
           media: (archived.flags & ARCHIVE_FLAG_IS_MEDIA) !== 0,
           body: archived.body,
         };
-        isForwarded = (archived.flags & ARCHIVE_FLAG_FORWARDED) !== 0;
         legacyDowngrade = (archived.flags & ARCHIVE_FLAG_LEGACY_FORMAT) !== 0;
         archiveAdminTransferred = (archived.flags & ARCHIVE_FLAG_ADMIN_TRANSFERRED) !== 0;
         archiveUntrusted = (archived.flags & ARCHIVE_FLAG_UNTRUSTED_LOCK) !== 0;
@@ -8373,8 +8530,18 @@ export class SpidergramDesktopRuntime {
     };
 
     if (opened.media) {
-      const desc = unpackMediaDescriptor(opened.body);
-      if (!desc) return false;
+      let desc: SpiderMediaDescriptor | undefined;
+      try {
+        desc = unpackMediaDescriptor(opened.body);
+      } catch {
+        desc = undefined;
+      }
+      if (!desc) {
+        msg.content = { text: { text: '🔒 Spidergram: повреждённое сообщение' } };
+        meta.trustedLock = false;
+        this.msgMeta.set(messageKey(msg), meta);
+        return true;
+      }
       this.rememberMediaDescriptor(messageKey(msg), desc);
       const origDocId = msg.content.document?.id;
       const origTtlSeconds = msg.content?.ttlSeconds;
@@ -8408,12 +8575,17 @@ export class SpidergramDesktopRuntime {
       }
       this.applyExtras(msg, desc.extras, ownerUid, dialogId, wChat, senderUid, meta);
     } else {
-      const body = unpackBody(opened.body);
-      const completedEntities = completeSpiderEntities(body.text, body.entities);
-      msg.content = {
-        text: toApiFormattedText(body.text, completedEntities),
-      };
-      this.applyExtras(msg, body.extras, ownerUid, dialogId, wChat, senderUid, meta);
+      try {
+        const body = unpackBody(opened.body);
+        const completedEntities = completeSpiderEntities(body.text, body.entities);
+        msg.content = {
+          text: toApiFormattedText(body.text, completedEntities),
+        };
+        this.applyExtras(msg, body.extras, ownerUid, dialogId, wChat, senderUid, meta);
+      } catch {
+        msg.content = { text: { text: '🔒 Spidergram: повреждённое сообщение' } };
+        meta.trustedLock = false;
+      }
     }
 
     // View-once media is never archived, and only the window that owns the account writes the archive
@@ -9110,6 +9282,9 @@ export class SpidergramDesktopRuntime {
           throw new Error('account logged out');
         }
         if (!sealed.relayTarget) {
+          if (this.v2.isV2ChatSync(ownerUid, dialogId) && !this.v2.hasTrustedOtherUserDeviceSync(ownerUid, dialogId)) {
+            throw new SpiderBlockedSendError('no_key', 'Spidergram: в этом чате нет подтверждённых устройств');
+          }
           throw new SpiderBlockedSendError('no_key', 'Spidergram: ключ шифрования для этого чата ещё не получен');
         }
         return { wire: sealed.wire, box: sealed.relayTarget.boxHex };

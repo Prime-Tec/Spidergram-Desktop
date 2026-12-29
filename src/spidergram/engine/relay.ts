@@ -90,6 +90,7 @@ export interface V2RelayBridge {
   onServerTime(serverSec: number): void;
   onPollFinished(ownerUid: bigint, cleanComplete: boolean): Promise<void>;
   onPeerCaps?(ownerUid: bigint, dialogId: bigint, userId: bigint, deviceId: bigint, capsLevel: number): void;
+  onV2ControlDelivered?(ownerUid: bigint, dialogId: bigint, wire: string): Promise<void> | void;
 }
 
 interface StoredV2ControlOutboxItem {
@@ -193,6 +194,8 @@ export class SpiderRelayEngine {
   private readonly forgottenAccounts = new Set<bigint>();
   private readonly accountGen = new Map<bigint, number>();
   private v2ControlOutbox: StoredV2ControlOutboxItem[] = [];
+  private v2OutboxFlushPromise?: Promise<void>;
+  private v2OutboxFlushRerun = false;
   private v2Bridge?: V2RelayBridge;
   private writeGuard?: (ownerUid: bigint) => boolean;
   private nextLocalId = -1;
@@ -699,9 +702,11 @@ export class SpiderRelayEngine {
 
     const nowSec = Math.floor(Date.now() / 1000);
     const wid = wireIdHex(wire);
+    const trackedIds: string[] = [];
     let added = false;
     for (const ft of finalTargets) {
       const boxId = `${ownerUid}:${dialogId}:${toHex(sha256(ft.relayKey)).slice(0, 16)}:${wid}`;
+      trackedIds.push(boxId);
       if (!this.v2ControlOutbox.some((x) => x.id === boxId)) {
         this.v2ControlOutbox.push({
           id: boxId,
@@ -718,9 +723,11 @@ export class SpiderRelayEngine {
     if (added) {
       await this.persistV2Outbox();
     }
-    // Kick off best-effort immediate delivery (already durably saved in DPAPI outbox!)
-    void this.flushV2ControlOutbox();
-    return true;
+    // R8: Writing to local queue is NOT confirmation — confirm ONLY after relay HTTP 200 delivery!
+    await this.flushV2ControlOutbox();
+    if (!this.isAccountActive(ownerUid, gen)) return false;
+    const stillQueued = new Set(this.v2ControlOutbox.map((x) => x.id));
+    return trackedIds.some((id) => !stillQueued.has(id));
   }
 
   /** Best-effort send of ANNOUNCE_V2 / VOUCH_V2 over current mailboxes (deduplicated per mailbox). */
@@ -796,24 +803,43 @@ export class SpiderRelayEngine {
     }
   }
 
-  /** Flushes persisted v2 control outbox items over HTTP. */
+  /** Flushes persisted v2 control outbox items over HTTP: single concurrent run, removes ONLY sent/expired IDs. */
   async flushV2ControlOutbox(): Promise<void> {
+    if (this.v2OutboxFlushPromise) {
+      this.v2OutboxFlushRerun = true;
+      await this.v2OutboxFlushPromise;
+      return;
+    }
+    const run = async () => {
+      do {
+        this.v2OutboxFlushRerun = false;
+        await this.flushV2ControlOutboxOnce();
+      } while (this.v2OutboxFlushRerun && this.v2ControlOutbox.length > 0);
+    };
+    this.v2OutboxFlushPromise = run().finally(() => {
+      this.v2OutboxFlushPromise = undefined;
+    });
+    await this.v2OutboxFlushPromise;
+  }
+
+  private async flushV2ControlOutboxOnce(): Promise<void> {
     if (this.v2ControlOutbox.length === 0) return;
-    const remaining: StoredV2ControlOutboxItem[] = [];
-    let changed = false;
+    const removedIds = new Set<string>();
+    const deliveredCallbacks: Array<{ ownerUid: bigint; dialogId: bigint; wire: string }> = [];
     const nowSec = Math.floor(Date.now() / 1000);
-    for (const item of Array.from(this.v2ControlOutbox)) {
+    const snapshot = [...this.v2ControlOutbox];
+
+    for (const item of snapshot) {
       if (nowSec - item.createdAt > 14 * 86400) {
-        changed = true;
+        removedIds.add(item.id);
         continue;
       }
       const ownerUid = BigInt(item.ownerUid);
       if (this.forgottenAccounts.has(ownerUid)) {
-        changed = true;
+        removedIds.add(item.id);
         continue;
       }
       if (!this.canPollAccount(ownerUid)) {
-        remaining.push(item);
         continue;
       }
       const gen = this.genOf(ownerUid);
@@ -821,7 +847,7 @@ export class SpiderRelayEngine {
       const signer = this.resolveOwnRelaySigner(ownerUid);
       const raw = unwrapBytes(item.wire);
       if (!signer || !raw) {
-        changed = true;
+        removedIds.add(item.id);
         continue;
       }
       const relayKey = fromBase64(item.relayKeyB64);
@@ -845,18 +871,22 @@ export class SpiderRelayEngine {
           replyTo: 0,
           envelope: raw,
         });
-        changed = true;
+        removedIds.add(item.id);
+        if (this.isAccountActive(ownerUid, gen)) {
+          deliveredCallbacks.push({ ownerUid, dialogId, wire: item.wire });
+        }
       } catch {
-        if (!this.forgottenAccounts.has(ownerUid) && this.genOf(ownerUid) === gen) {
-          remaining.push(item);
-        } else {
-          changed = true;
+        if (this.forgottenAccounts.has(ownerUid) || this.genOf(ownerUid) !== gen) {
+          removedIds.add(item.id);
         }
       }
     }
-    if (changed) {
-      this.v2ControlOutbox = remaining;
+    if (removedIds.size > 0) {
+      this.v2ControlOutbox = this.v2ControlOutbox.filter((it) => !removedIds.has(it.id));
       await this.persistV2Outbox();
+    }
+    for (const cb of deliveredCallbacks) {
+      await Promise.resolve(this.v2Bridge?.onV2ControlDelivered?.(cb.ownerUid, cb.dialogId, cb.wire)).catch(() => undefined);
     }
   }
 

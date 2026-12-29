@@ -96,6 +96,13 @@ export interface V2HeldAdminControl {
   readonly sourceRelayKey?: Uint8Array;
 }
 
+export interface V2TgPendingKeyPacket {
+  readonly epochHex: string;
+  readonly epochSeq: number;
+  readonly createdAt: number;
+  readonly wire: string;
+}
+
 export type V2StoreCrashHook = (stage: string, afterCommit: boolean) => void;
 
 interface PendingBatchRecord {
@@ -502,6 +509,7 @@ export class SpiderV2Store implements V2Storage {
       v2Auth: rec.v2Auth ? rec.v2Auth.slice() : undefined,
       legacyFormat: (rec.flags & ARCHIVE_FLAG_LEGACY_FORMAT) !== 0,
       trustedLock: (rec.flags & ARCHIVE_FLAG_UNTRUSTED_LOCK) === 0,
+      forwarded: (rec.flags & ARCHIVE_FLAG_FORWARDED) !== 0,
     };
   }
 
@@ -1041,6 +1049,49 @@ export class SpiderV2Store implements V2Storage {
     }))));
     const blob = sealStoreBlob(key, 'held_admin', this.ownerUid, be64(dialogId), encoded);
     await this.putMeta(metaKey, toBase64(blob));
+  }
+
+  loadTgPendingKeyPackets(dialogId: bigint): V2TgPendingKeyPacket[] {
+    const raw = this.meta.get(`tg_key_outbox:${dialogId.toString()}`);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as Array<{ e: string; s: number; c: number; w: string }>;
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((it) => it && typeof it.e === 'string' && typeof it.w === 'string')
+        .map((it) => ({ epochHex: it.e, epochSeq: Number(it.s) || 0, createdAt: Number(it.c) || 0, wire: it.w }));
+    } catch {
+      return [];
+    }
+  }
+
+  listTgPendingKeyDialogIds(): bigint[] {
+    const out: bigint[] = [];
+    for (const k of this.meta.keys()) {
+      if (!k.startsWith('tg_key_outbox:')) continue;
+      try {
+        const d = BigInt(k.slice('tg_key_outbox:'.length));
+        if (d !== 0n) out.push(d);
+      } catch {
+        // Ignore
+      }
+    }
+    return out;
+  }
+
+  async saveTgPendingKeyPackets(dialogId: bigint, items: readonly V2TgPendingKeyPacket[]): Promise<void> {
+    if (this.forgotten) return;
+    const metaKey = `tg_key_outbox:${dialogId.toString()}`;
+    if (items.length === 0) {
+      await this.deleteMeta(metaKey);
+      return;
+    }
+    await this.putMeta(metaKey, JSON.stringify(items.map((it) => ({
+      e: it.epochHex,
+      s: it.epochSeq,
+      c: it.createdAt,
+      w: it.wire,
+    }))));
   }
 
   private buildArchiveRecord(e: V2ArchiveEntry, ctx?: V2ArchiveWriteContext): SpiderArchiveRecord {

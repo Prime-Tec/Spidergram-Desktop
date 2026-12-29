@@ -679,7 +679,10 @@ export function sendApiMessage(
       }
 
       cancelSendingStatusTimeout();
-      if (update) handleLocalMessageUpdate(localMessage, update);
+      if (update) {
+        return handleLocalMessageUpdate(localMessage, update) ?? localMessage;
+      }
+      return undefined;
     } catch (error: any) {
       cancelSendingStatusTimeout();
 
@@ -688,6 +691,7 @@ export function sendApiMessage(
       }
 
       markMessageAsFailed(localMessage, error);
+      return undefined;
     }
   })();
 
@@ -3144,6 +3148,7 @@ export function handleLocalMessageUpdate(
   // Edge case for "Send When Online"
   const isSentBefore = 'date' in messageUpdate && messageUpdate.date < getServerTime();
 
+  let resultMessage: ApiMessage | undefined;
   if (newScheduledMessage?.isVideoProcessingPending) {
     sendApiUpdate({
       '@type': 'updateVideoProcessingPending',
@@ -3167,6 +3172,7 @@ export function handleLocalMessageUpdate(
         ? messageUpdate.ttlPeriod
         : localMessage.ttlPeriod,
     };
+    resultMessage = updatedMessage;
 
     sendApiUpdate({
       '@type': localMessage.isScheduled && !isSentBefore
@@ -3181,6 +3187,7 @@ export function handleLocalMessageUpdate(
   }
 
   handleGramJsUpdate(update);
+  return resultMessage;
 }
 
 export async function fetchOutboxReadDate({ chat, messageId }: { chat: ApiChat; messageId: number }) {
