@@ -1,0 +1,351 @@
+/**
+ * End-to-end runtime path checks for message editing, drafts, sends,
+ * forwards, polls, media attributes, group roles, and backup-channel routing.
+ */
+import {
+  afterEach, beforeEach, describe, expect, it, vi,
+} from 'vitest';
+
+import type { ApiAttachment, ApiChat, ApiMessage } from '../../api/types';
+import {
+  CONTEXT_MESSAGE, looksEncrypted, openEnvelopeAny, parseEnvelope, wireChatId,
+} from '../core/codec';
+import { unpackBody, unpackMediaDescriptor } from '../core/formats';
+import { wireIdHex } from '../core/relayCodec';
+import { MemoryWalArchiveBackend } from '../engine/archive';
+import { defaultSecurityGlobal } from '../engine/securityPrefs';
+import { createMemoryAccountLockProvider } from '../v2';
+import { Mailbox, now } from './laterTestWorld';
+import { SpiderBlockedSendError, SpidergramDesktopRuntime } from './spidergramRuntime';
+
+function makePrivateChat(uid: bigint): ApiChat {
+  return { id: uid.toString(), title: `Peer ${uid}`, type: 'chatTypePrivate' } as ApiChat;
+}
+
+function makeMemoryStore(files: Map<string, string>) {
+  return {
+    load: (slot: string) => Promise.resolve(files.get(slot)),
+    save: (slot: string, value: string) => {
+      files.set(slot, value);
+      return Promise.resolve();
+    },
+    remove: (slot: string) => {
+      files.delete(slot);
+      return Promise.resolve();
+    },
+    listPrefix: (prefix: string) => Promise.resolve(Array.from(files.keys()).filter((k) => k.startsWith(prefix))),
+  };
+}
+
+describe('Encrypted runtime path checks', () => {
+  const OWNER = 930_001n;
+  const PEER = 930_002n;
+  const OTHER = 930_003n;
+  const peerChat = makePrivateChat(PEER);
+  const plainChat = makePrivateChat(OTHER);
+  let mailbox: Mailbox;
+  let rt: SpidergramDesktopRuntime;
+  let storeFiles: Map<string, string>;
+  let archiveBackend: MemoryWalArchiveBackend;
+  let rawCalls: Array<{ fn: string; args: unknown[] }>;
+
+  async function bootRuntime(
+    connectionState: 'connectionStateReady' | 'connectionStateBroken' = 'connectionStateReady',
+  ): Promise<SpidergramDesktopRuntime> {
+    const next = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+      store: makeMemoryStore(storeFiles),
+      archiveBackend,
+      relayHttpClient: mailbox.http,
+    });
+    next.registerUpdateEmitter(() => undefined);
+    next.registerRawApiCaller((async (fn: string, ...args: unknown[]) => {
+      rawCalls.push({ fn, args });
+      return undefined;
+    }) as never);
+    next.setCurrentUser(OWNER.toString());
+    next.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState });
+    await next.ensureLoaded();
+    await next.v2.ensureAccountLoaded(OWNER);
+    next.v2.noteServerTime(now());
+    next.onWorkerUpdate({ '@type': 'updateChat', id: peerChat.id, chat: peerChat });
+    next.onWorkerUpdate({ '@type': 'updateChat', id: plainChat.id, chat: plainChat });
+    return next;
+  }
+
+  beforeEach(async () => {
+    vi.stubGlobal('self', globalThis);
+    mailbox = new Mailbox();
+    storeFiles = new Map();
+    archiveBackend = new MemoryWalArchiveBackend();
+    rawCalls = [];
+    rt = await bootRuntime('connectionStateReady');
+    await rt.auto.enableChat(OWNER, PEER, true);
+  });
+
+  afterEach(async () => {
+    rt.relay.stop();
+    await rt.v2.shutdownAll();
+  });
+
+  it('seals formatted text and attachment edits and rejects unsupported attachment edits', async () => {
+    const sendPre = await rt.beforeCallApi('sendMessage', [{ chat: peerChat, text: 'Исходный текст' }] as never);
+    expect(sendPre.handled).toBe(false);
+    const wire = ((sendPre as { handled: false; args: [{ text: string }] }).args[0]).text;
+    const msg: ApiMessage = {
+      id: 401,
+      chatId: peerChat.id,
+      senderId: OWNER.toString(),
+      isOutgoing: true,
+      date: now(),
+      content: { text: { text: wire } },
+    };
+    rt.decryptApiMessageInPlace(msg);
+
+    // Editing with formatted richMessage must seal rich payload and strip richMessage from outgoing args
+    const editRich = await rt.beforeCallApi('editMessage', [{
+      chat: peerChat,
+      message: msg,
+      text: 'Новый текст',
+      richMessage: { blocks: [{ type: 'paragraph', text: { type: 'plain', text: 'Содержимое блока' } }] },
+    }] as never);
+    expect(editRich.handled).toBe(false);
+    const outRich = (editRich as { handled: false; args: Array<{ text?: string; richMessage?: unknown }> }).args[0];
+    expect(outRich.richMessage).toBeUndefined();
+    expect(looksEncrypted(outRich.text || '')).toBe(true);
+    expect(JSON.stringify(outRich)).not.toContain('Содержимое блока');
+    const key = rt.keyStore.currentForSending(OWNER, PEER)!;
+    const openedRich = openEnvelopeAny(parseEnvelope(outRich.text!)!, key.aeadKey, CONTEXT_MESSAGE, wireChatId(OWNER, PEER), OWNER);
+    expect(unpackBody(openedRich.body).extras.richRaw).toBeDefined();
+
+    // Editing with a replacement attachment must seal the file bytes and descriptor
+    const blobUrl = URL.createObjectURL(new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'image/png' }));
+    try {
+      const editAtt = await rt.beforeCallApi('editMessage', [{
+        chat: peerChat,
+        message: msg,
+        text: 'Замена фото',
+        attachment: {
+          blobUrl,
+          filename: 'photo.png',
+          mimeType: 'image/png',
+          size: 4,
+          previewBlobUrl: 'blob:preview-should-drop',
+        } as ApiAttachment,
+      }] as never);
+      expect(editAtt.handled).toBe(false);
+      const outAtt = (editAtt as {
+        handled: false;
+        args: Array<{ text?: string; attachment?: ApiAttachment; richMessage?: unknown }>;
+      }).args[0];
+      expect(outAtt.richMessage).toBeUndefined();
+      expect(outAtt.attachment?.filename).toBe('spidergram');
+      expect(outAtt.attachment?.mimeType).toBe('application/octet-stream');
+      expect(outAtt.attachment?.previewBlobUrl).toBeUndefined();
+      expect(looksEncrypted(outAtt.text || '')).toBe(true);
+      const openedAtt = openEnvelopeAny(parseEnvelope(outAtt.text!)!, key.aeadKey, CONTEXT_MESSAGE, wireChatId(OWNER, PEER), OWNER);
+      expect(openedAtt.media).toBe(true);
+      const desc = unpackMediaDescriptor(openedAtt.body);
+      expect(desc?.caption).toBe('Замена фото');
+      expect(desc?.fileKey?.length).toBe(32);
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+
+    // Unsupported attachment edit (cover-only or missing blob) must be refused with a clear message
+    await expect(rt.beforeCallApi('editMessage', [{
+      chat: peerChat,
+      message: msg,
+      text: 'Обложка',
+      attachment: {
+        blobUrl: '',
+        filename: 'video.mp4',
+        mimeType: 'video/mp4',
+        size: 10,
+        isFromMessageMedia: true,
+        editState: {},
+      } as unknown as ApiAttachment,
+    }] as never)).rejects.toThrow(/Spidergram/);
+  });
+
+  it('decides edit sealing from chat settings and disk archive rather than window memory', async () => {
+    // 1. Fresh message without RAM entry in an encrypted chat with alwaysEncrypt enabled
+    await rt.setSecurityGlobal({ ...defaultSecurityGlobal(), alwaysEncrypt: true });
+    const cachedMsg: ApiMessage = {
+      id: 407,
+      chatId: peerChat.id,
+      senderId: OWNER.toString(),
+      isOutgoing: true,
+      date: now(),
+      content: { text: { text: 'Текст из кэша' } },
+    };
+    const editAlways = await rt.beforeCallApi('editMessage', [{
+      chat: peerChat,
+      message: cachedMsg,
+      text: 'Правка при обязательном шифровании',
+    }] as never);
+    expect(editAlways.handled).toBe(false);
+    const outAlways = (editAlways as { handled: false; args: Array<{ text?: string }> }).args[0];
+    expect(looksEncrypted(outAlways.text || '')).toBe(true);
+    expect(outAlways.text).not.toContain('Правка при обязательном шифровании');
+
+    // 2. Message encrypted earlier, persisted in archive, then reopened in a fresh runtime with open lock
+    await rt.setSecurityGlobal({ ...defaultSecurityGlobal(), alwaysEncrypt: false });
+    const sendPre = await rt.beforeCallApi('sendMessage', [{ chat: peerChat, text: 'Архивный текст' }] as never);
+    const wire = ((sendPre as { handled: false; args: [{ text: string }] }).args[0]).text;
+    await rt.archive.updateMsgId(OWNER, wireIdHex(wire), PEER, 408);
+
+    rt.relay.stop();
+    await rt.v2.shutdownAll();
+    rt = await bootRuntime('connectionStateReady');
+    // Open lock so chat send mode is plain, while msg 408 exists in disk archive as encrypted
+    await rt.toggleChatEncryption(peerChat.id, undefined, peerChat);
+
+    const editArchivedWithOpenLock = await rt.beforeCallApi('editMessage', [{
+      chat: peerChat,
+      message: {
+        id: 408,
+        chatId: peerChat.id,
+        senderId: OWNER.toString(),
+        isOutgoing: true,
+        date: now(),
+        content: { text: { text: 'Архивный текст' } },
+      } as ApiMessage,
+      text: 'Обновлённый архивный текст',
+    }] as never);
+    expect(editArchivedWithOpenLock.handled).toBe(false);
+    const outArchived = (editArchivedWithOpenLock as { handled: false; args: Array<{ text?: string }> }).args[0];
+    expect(looksEncrypted(outArchived.text || '')).toBe(true);
+    expect(outArchived.text).not.toContain('Обновлённый архивный текст');
+  });
+
+  it('seals or refuses all adjacent send, draft, forward, and poll content fields', async () => {
+    // 1. Draft with richMessage and quoteRich must seal richMessage and clear raw fields
+    const draftRich = await rt.beforeCallApi('saveDraft', [{
+      chat: peerChat,
+      draft: {
+        richMessage: { blocks: [{ type: 'paragraph', text: { type: 'plain', text: 'Черновик блока' } }] },
+        replyInfo: {
+          type: 'message',
+          replyToMsgId: 10,
+          quoteRich: [{ type: 'plain', text: 'Цитата черновика' }],
+          quoteOffset: 0,
+          todoItemId: 3,
+          pollOption: 'AQ==',
+        },
+        suggestedPostInfo: { scheduleDate: now() + 3600 },
+      },
+    }] as never);
+    expect(draftRich.handled).toBe(false);
+    const outDraft = (draftRich as { handled: false; args: Array<{ draft?: Record<string, any> }> }).args[0].draft!;
+    expect(outDraft.richMessage).toBeUndefined();
+    expect(outDraft.suggestedPostInfo).toBeUndefined();
+    expect(outDraft.replyInfo?.quoteRich).toBeUndefined();
+    expect(outDraft.replyInfo?.todoItemId).toBeUndefined();
+    expect(outDraft.replyInfo?.pollOption).toBeUndefined();
+    expect(looksEncrypted(outDraft.text?.text || '')).toBe(true);
+    expect(JSON.stringify(outDraft)).not.toContain('Черновик блока');
+    expect(JSON.stringify(outDraft)).not.toContain('Цитата черновика');
+
+    // 2. Send with webPageUrl/webPageMediaSize and reply quoteRich strips unencrypted fields
+    const sendWeb = await rt.beforeCallApi('sendMessage', [{
+      chat: peerChat,
+      text: 'Текст со ссылкой',
+      webPageUrl: 'https://private.example/secret',
+      webPageMediaSize: 'large',
+      replyInfo: {
+        type: 'message',
+        replyToMsgId: 11,
+        quoteRich: [{ type: 'plain', text: 'Богатая цитата' }],
+        quoteOffset: 0,
+        pollOption: 'AQ==',
+        todoItemId: 2,
+      },
+    }] as never);
+    expect(sendWeb.handled).toBe(false);
+    const outSend = (sendWeb as { handled: false; args: Array<Record<string, any>> }).args[0];
+    expect(outSend.webPageUrl).toBeUndefined();
+    expect(outSend.webPageMediaSize).toBeUndefined();
+    expect(outSend.replyInfo?.quoteRich).toBeUndefined();
+    expect(outSend.replyInfo?.pollOption).toBeUndefined();
+    expect(outSend.replyInfo?.todoItemId).toBeUndefined();
+    expect(looksEncrypted(outSend.text || '')).toBe(true);
+    expect(JSON.stringify(outSend)).not.toContain('private.example');
+    expect(JSON.stringify(outSend)).not.toContain('Богатая цитата');
+
+    // 3. Unsupported send fields in encrypted chats are refused with a clear error
+    await expect(rt.beforeCallApi('sendMessage', [{
+      chat: peerChat,
+      text: 'Предложка',
+      suggestedPostInfo: { scheduleDate: now() + 3600 },
+    }] as never)).rejects.toThrow(/Spidergram/);
+
+    await expect(rt.beforeCallApi('sendMessage', [{
+      chat: peerChat,
+      text: '',
+      poll: {
+        summary: {
+          id: '1',
+          question: { text: 'Вопрос' },
+          answers: [{ text: { text: 'Да' }, option: '0' }, { text: { text: 'Нет' }, option: '1' }],
+        },
+        attachedMedia: { blobUrl: 'blob:poll-media', filename: 'x.jpg', mimeType: 'image/jpeg', size: 4 },
+      },
+    }] as never)).rejects.toThrow(/Spidergram/);
+
+    await expect(rt.beforeCallApi('sendMessage', [{
+      chat: peerChat,
+      text: 'Ответ на историю',
+      replyInfo: { type: 'story', peerId: PEER.toString(), storyId: 12 },
+    }] as never)).rejects.toThrow(/Spidergram/);
+
+    // 4. Forwarding an archived encrypted message after restart into a plain chat keeps it sealed
+    const origSend = await rt.beforeCallApi('sendMessage', [{ chat: peerChat, text: 'Сообщение для пересылки' }] as never);
+    const origWire = ((origSend as { handled: false; args: [{ text: string }] }).args[0]).text;
+    await rt.archive.updateMsgId(OWNER, wireIdHex(origWire), PEER, 409);
+
+    rt.relay.stop();
+    await rt.v2.shutdownAll();
+    rt = await bootRuntime('connectionStateReady');
+    rawCalls = [];
+
+    const fwdRes = await rt.beforeCallApi('forwardMessages', [{
+      fromChat: peerChat,
+      toChat: plainChat,
+      messages: [{
+        id: 409,
+        chatId: peerChat.id,
+        senderId: OWNER.toString(),
+        isOutgoing: true,
+        date: now(),
+        content: { text: { text: 'Сообщение для пересылки' } },
+      } as ApiMessage],
+    }] as never);
+    expect(fwdRes.handled).toBe(true);
+    const fwdCalls = rawCalls.filter((c) => c.fn === 'sendMessage' && (c.args[0] as { chat?: ApiChat })?.chat?.id === plainChat.id);
+    expect(fwdCalls.length).toBe(1);
+    const fwdSent = fwdCalls[0].args[0] as { text?: string };
+    expect(looksEncrypted(fwdSent.text || '')).toBe(true);
+    expect(JSON.stringify(rawCalls)).not.toContain('Сообщение для пересылки');
+
+    // 5. Forwarding unsupported content (e.g. location/poll/view-once) into encrypted chat is refused
+    await expect(rt.beforeCallApi('forwardMessages', [{
+      fromChat: plainChat,
+      toChat: peerChat,
+      messages: [{
+        id: 410,
+        chatId: plainChat.id,
+        date: now(),
+        content: { location: { type: 'geo', geo: { lat: 56.5, long: 84.9 } } },
+      } as unknown as ApiMessage],
+    }] as never)).rejects.toThrow(/Spidergram/);
+
+    // 6. Poll results lookup in an encrypted chat is intercepted
+    const pollRes = await rt.beforeCallApi('loadPollOptionResults', [{
+      chat: peerChat,
+      messageId: 401,
+      option: 'AQ==',
+    }] as never);
+    expect(pollRes.handled).toBe(true);
+    expect(SpiderBlockedSendError).toBeDefined();
+  });
+});

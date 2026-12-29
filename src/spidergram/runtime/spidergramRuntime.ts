@@ -15,6 +15,7 @@ import type {
   ApiChat,
   ApiChatFolder,
   ApiFormattedText,
+  ApiInputReplyInfo,
   ApiMessage,
   ApiMessageEntity,
   ApiMessageReplyInfo,
@@ -423,8 +424,26 @@ const PLAINTEXT_CHECKED_METHODS = new Set<keyof Methods>([
   'uploadRichMedia', 'translateText', 'translateRichMessage', 'fetchMessageSummary', 'transcribeAudio',
   'togglePeerTranslations', 'toggleAutoTranslation', 'searchMessagesInChat', 'forwardMessages', 'forwardApiMessages',
   'forwardMessagesLocal', 'sendPollVote', 'appendPollAnswer', 'closePoll', 'toggleTodoCompleted', 'appendTodoList',
-  'editTodo', 'saveDraft',
+  'editTodo', 'saveDraft', 'editMessage', 'loadPollOptionResults',
 ]);
+const CLEARED_ENCRYPTED_SEND_FIELDS = {
+  poll: undefined,
+  todo: undefined,
+  richMessage: undefined,
+  contact: undefined,
+  sticker: undefined,
+  gif: undefined,
+  audio: undefined,
+  story: undefined,
+  dice: undefined,
+  suggestedPostInfo: undefined,
+  suggestedMedia: undefined,
+  webPageUrl: undefined,
+  webPageMediaSize: undefined,
+  attachments: undefined,
+  effectId: undefined,
+  noWebPage: true,
+} as const;
 export const V2_TEXT_STANDBY_BLOCKED = 'Spidergram: ключ активен в другом окне приложения';
 export const V2_TEXT_ACCOUNT_UNREADABLE = 'Spidergram: не удалось прочитать данные защиты этого аккаунта';
 export const V2_SCHEDULED_WARN_SECONDS = 25 * 86400;
@@ -3098,13 +3117,18 @@ export class SpidergramDesktopRuntime {
         // Honor SpiderNoCopy: forbid forwarding from protected private chats
         return { handled: true, response: undefined };
       }
-      const hasEncryptedSource = Boolean(
-        params?.fromChat && params?.messages?.some((m) => this.isMessageEncrypted(params.fromChat!.id, m)),
+      const hasEncryptedSource = params?.fromChat && params?.messages
+        ? (await Promise.all(
+          params.messages.map((m) => this.isMessageEncryptedOnDisk(this.currentUserId, params.fromChat!.id, m)),
+        )).some((r) => r.encrypted)
+        : false;
+      const sourceBlocksPlaintext = Boolean(
+        params?.fromChat && this.shouldBlockPlaintext(params.fromChat.id),
       );
       const targetBlocksPlaintext = Boolean(
         params?.toChat && this.shouldBlockPlaintext(params.toChat.id, params.toThreadId),
       );
-      if (hasEncryptedSource || targetBlocksPlaintext) {
+      if (hasEncryptedSource || sourceBlocksPlaintext || targetBlocksPlaintext) {
         if (fnName === 'forwardMessagesLocal') {
           return { handled: true, response: undefined };
         }
@@ -3115,12 +3139,12 @@ export class SpidergramDesktopRuntime {
 
     if (fnName === 'sendPollVote') {
       const [params] = args as unknown as [{ chat: ApiChat; messageId: number; options: string[] }];
-      const meta = params?.chat ? this.msgMeta.get(`${params.chat.id}:${params.messageId}`) : undefined;
-      if (meta?.boardId && meta.boardKind === 'poll') {
-        await this.sendEncryptedPollVote(params.chat.id, params.messageId, meta.boardId, params.options);
+      const board = params?.chat ? await this.resolveBoardMeta(params.chat.id, params.messageId) : undefined;
+      if (board?.boardId && board.boardKind === 'poll') {
+        await this.sendEncryptedPollVote(params.chat.id, params.messageId, board.boardId, params.options);
         return { handled: true, response: undefined };
       }
-      if (params?.chat && this.shouldBlockPlaintext(params.chat.id)) {
+      if ((params?.chat && this.shouldBlockPlaintext(params.chat.id)) || board?.isEncrypted) {
         throw new SpiderBlockedSendError(
           this.v2.isLeader(this.currentUserId) ? 'no_key' : 'standby',
           'Spidergram: голосование в незашифрованном опросе запрещено в зашифрованном чате',
@@ -3130,12 +3154,12 @@ export class SpidergramDesktopRuntime {
 
     if (fnName === 'appendPollAnswer') {
       const [params] = args as unknown as [{ chat: ApiChat; messageId: number; text: string }];
-      const meta = params?.chat ? this.msgMeta.get(`${params.chat.id}:${params.messageId}`) : undefined;
-      if (meta?.boardId && meta.boardKind === 'poll') {
-        await this.sendEncryptedPollAddOption(params.chat.id, meta.boardId, params.text);
+      const board = params?.chat ? await this.resolveBoardMeta(params.chat.id, params.messageId) : undefined;
+      if (board?.boardId && board.boardKind === 'poll') {
+        await this.sendEncryptedPollAddOption(params.chat.id, board.boardId, params.text);
         return { handled: true, response: undefined };
       }
-      if (params?.chat && this.shouldBlockPlaintext(params.chat.id)) {
+      if ((params?.chat && this.shouldBlockPlaintext(params.chat.id)) || board?.isEncrypted) {
         throw new SpiderBlockedSendError(
           this.v2.isLeader(this.currentUserId) ? 'no_key' : 'standby',
           'Spidergram: добавление варианта опроса запрещено без шифрования',
@@ -3145,12 +3169,12 @@ export class SpidergramDesktopRuntime {
 
     if (fnName === 'closePoll') {
       const [params] = args as unknown as [{ chat: ApiChat; messageId: number }];
-      const meta = params?.chat ? this.msgMeta.get(`${params.chat.id}:${params.messageId}`) : undefined;
-      if (meta?.boardId && meta.boardKind === 'poll') {
-        await this.sendEncryptedPollClose(params.chat.id, meta.boardId);
+      const board = params?.chat ? await this.resolveBoardMeta(params.chat.id, params.messageId) : undefined;
+      if (board?.boardId && board.boardKind === 'poll') {
+        await this.sendEncryptedPollClose(params.chat.id, board.boardId);
         return { handled: true, response: undefined };
       }
-      if (params?.chat && this.shouldBlockPlaintext(params.chat.id)) {
+      if ((params?.chat && this.shouldBlockPlaintext(params.chat.id)) || board?.isEncrypted) {
         throw new SpiderBlockedSendError(
           this.v2.isLeader(this.currentUserId) ? 'no_key' : 'standby',
           'Spidergram: закрытие незашифрованного опроса запрещено в зашифрованном чате',
@@ -3158,14 +3182,26 @@ export class SpidergramDesktopRuntime {
       }
     }
 
+    if (fnName === 'loadPollOptionResults') {
+      const [params] = args as unknown as [{ chat?: ApiChat; messageId?: number }];
+      if (params?.chat) {
+        const board = params.messageId !== undefined
+          ? await this.resolveBoardMeta(params.chat.id, params.messageId)
+          : undefined;
+        if (this.shouldBlockPlaintext(params.chat.id) || board?.isEncrypted) {
+          return { handled: true, response: undefined };
+        }
+      }
+    }
+
     if (fnName === 'toggleTodoCompleted') {
       const [params] = args as unknown as [{ chat: ApiChat; messageId: number; completedIds: number[]; incompletedIds: number[] }];
-      const meta = params?.chat ? this.msgMeta.get(`${params.chat.id}:${params.messageId}`) : undefined;
-      if (meta?.boardId && meta.boardKind === 'todo') {
-        await this.sendEncryptedTodoMarks(params.chat.id, params.messageId, meta.boardId, params.completedIds, params.incompletedIds);
+      const board = params?.chat ? await this.resolveBoardMeta(params.chat.id, params.messageId) : undefined;
+      if (board?.boardId && board.boardKind === 'todo') {
+        await this.sendEncryptedTodoMarks(params.chat.id, params.messageId, board.boardId, params.completedIds, params.incompletedIds);
         return { handled: true, response: undefined };
       }
-      if (params?.chat && this.shouldBlockPlaintext(params.chat.id)) {
+      if ((params?.chat && this.shouldBlockPlaintext(params.chat.id)) || board?.isEncrypted) {
         throw new SpiderBlockedSendError(
           this.v2.isLeader(this.currentUserId) ? 'no_key' : 'standby',
           'Spidergram: изменение незашифрованного списка задач запрещено в зашифрованном чате',
@@ -3175,12 +3211,14 @@ export class SpidergramDesktopRuntime {
 
     if (fnName === 'appendTodoList') {
       const [params] = args as unknown as [{ chat: ApiChat; message: ApiMessage; items: Array<{ id: number; title: ApiFormattedText }> }];
-      const meta = params?.chat && params?.message ? this.msgMeta.get(`${params.chat.id}:${params.message.id}`) : undefined;
-      if (meta?.boardId && meta.boardKind === 'todo') {
-        await this.sendEncryptedTodoAppend(params.chat.id, meta.boardId, params.items);
+      const board = params?.chat && params?.message
+        ? await this.resolveBoardMeta(params.chat.id, params.message.id)
+        : undefined;
+      if (board?.boardId && board.boardKind === 'todo') {
+        await this.sendEncryptedTodoAppend(params.chat.id, board.boardId, params.items);
         return { handled: true, response: undefined };
       }
-      if (params?.chat && this.shouldBlockPlaintext(params.chat.id)) {
+      if ((params?.chat && this.shouldBlockPlaintext(params.chat.id)) || board?.isEncrypted) {
         throw new SpiderBlockedSendError(
           this.v2.isLeader(this.currentUserId) ? 'no_key' : 'standby',
           'Spidergram: добавление задач запрещено без шифрования',
@@ -3190,12 +3228,14 @@ export class SpidergramDesktopRuntime {
 
     if (fnName === 'editTodo') {
       const [params] = args as unknown as [{ chat: ApiChat; message: ApiMessage; todo: { todo: { title: ApiFormattedText; items: Array<{ id: number; title: ApiFormattedText }>; othersCanAppend?: boolean; othersCanComplete?: boolean } } }];
-      const meta = params?.chat && params?.message ? this.msgMeta.get(`${params.chat.id}:${params.message.id}`) : undefined;
-      if (meta?.boardId && meta.boardKind === 'todo') {
-        await this.sendEncryptedTodoEdit(params.chat.id, meta.boardId, params.todo);
+      const board = params?.chat && params?.message
+        ? await this.resolveBoardMeta(params.chat.id, params.message.id)
+        : undefined;
+      if (board?.boardId && board.boardKind === 'todo') {
+        await this.sendEncryptedTodoEdit(params.chat.id, board.boardId, params.todo);
         return { handled: true, response: undefined };
       }
-      if (params?.chat && this.shouldBlockPlaintext(params.chat.id)) {
+      if ((params?.chat && this.shouldBlockPlaintext(params.chat.id)) || board?.isEncrypted) {
         throw new SpiderBlockedSendError(
           this.v2.isLeader(this.currentUserId) ? 'no_key' : 'standby',
           'Spidergram: редактирование списка задач запрещено без шифрования',
@@ -3430,7 +3470,10 @@ export class SpidergramDesktopRuntime {
         threadId?: number | string;
         draft?: {
           text?: ApiFormattedText;
-          replyInfo?: { type?: string; replyToMsgId?: number; replyToPeerId?: string; quoteText?: ApiFormattedText; quoteOffset?: number };
+          richMessage?: MethodArgs<'sendMessage'>[0]['richMessage'];
+          replyInfo?: ApiInputReplyInfo;
+          suggestedPostInfo?: unknown;
+          effectId?: string;
         };
       }];
       if (params?.chat && params.draft) {
@@ -3440,16 +3483,37 @@ export class SpidergramDesktopRuntime {
         const isV2 = this.v2.isV2ChatSync(this.currentUserId, dialogId);
         const isLeader = this.v2.isLeader(this.currentUserId);
         const v1Key = (isV2 || !isLeader) ? undefined : this.getEffectiveSendingKey(this.currentUserId, dialogId, tid);
-        const strippedReply = params.draft.replyInfo?.quoteText
-          && (mustEncrypt || Boolean(v1Key) || this.quotesEncryptedMessage(params.chat.id, params.draft.replyInfo))
-          ? { ...params.draft.replyInfo, quoteText: undefined, quoteOffset: undefined }
+        const encryptDraft = isV2 || Boolean(v1Key) || mustEncrypt;
+        const quotesEnc = !encryptDraft
+          && params.draft.replyInfo?.type === 'message'
+          && await this.quotesEncryptedMessageAsync(this.currentUserId, params.chat.id, params.draft.replyInfo);
+        const strippedReply = (encryptDraft || quotesEnc)
+          ? (params.draft.replyInfo?.type === 'ephemeral' && encryptDraft
+            ? undefined
+            : this.stripSensitiveReplyFields(params.draft.replyInfo))
           : params.draft.replyInfo;
 
-        if (params.draft.text?.text && (isV2 || v1Key || mustEncrypt)) {
+        const hasText = Boolean(params.draft.text?.text);
+        const hasRich = Boolean(params.draft.richMessage);
+        if ((hasText || hasRich) && encryptDraft) {
           if (!isLeader) {
             return { handled: true, response: undefined };
           }
-          const body = packBody(params.draft.text.text, apiEntitiesToTl(params.draft.text.entities));
+          const extras: SpiderExtras = {};
+          let plainText = params.draft.text?.text || '';
+          let tlEntities = apiEntitiesToTl(params.draft.text?.entities);
+          if (params.draft.richMessage) {
+            const richRaw = encodeRichMessageSafe(params.draft.richMessage);
+            if (!richRaw) {
+              return { handled: true, response: undefined };
+            }
+            extras.richRaw = richRaw;
+            if (!plainText) {
+              plainText = richMessageToPlainFallback(params.draft.richMessage.blocks);
+              tlEntities = [];
+            }
+          }
+          const body = packBody(plainText, tlEntities, undefined, extras);
           let wire: string | undefined;
           if (isV2 || (!v1Key && this.v2.hasLiveV2EpochsSync(this.currentUserId, dialogId))) {
             wire = this.v2.sealDraftSync(this.currentUserId, dialogId, body);
@@ -3460,17 +3524,36 @@ export class SpidergramDesktopRuntime {
             );
           }
           if (!wire) {
-            // Fail-closed: never upload plaintext draft for encrypted/waiting/v2 chat!
             return { handled: true, response: undefined };
           }
           const nextParams = {
             ...params,
-            draft: { ...params.draft, text: { text: wire }, replyInfo: strippedReply },
+            draft: {
+              ...params.draft,
+              text: { text: wire },
+              richMessage: undefined,
+              suggestedPostInfo: undefined,
+              effectId: undefined,
+              replyInfo: strippedReply,
+            },
           };
           return { handled: false, args: [nextParams] as unknown as MethodArgs<T> };
         }
         if (!v1Key && !isV2 && mustEncrypt) {
           return { handled: true, response: undefined };
+        }
+        if (encryptDraft && (params.draft.suggestedPostInfo || params.draft.effectId || strippedReply !== params.draft.replyInfo)) {
+          const nextParams = {
+            ...params,
+            draft: {
+              ...params.draft,
+              richMessage: undefined,
+              suggestedPostInfo: undefined,
+              effectId: undefined,
+              replyInfo: strippedReply,
+            },
+          };
+          return { handled: false, args: [nextParams] as unknown as MethodArgs<T> };
         }
         if (strippedReply !== params.draft.replyInfo) {
           const nextParams = {
@@ -3492,6 +3575,109 @@ export class SpidergramDesktopRuntime {
     if (!replyInfo || !replyInfo.replyToMsgId) return false;
     const refChat = replyInfo.replyToPeerId || chatId;
     return Boolean(this.msgMeta.get(`${refChat}:${replyInfo.replyToMsgId}`)?.encrypted);
+  }
+
+  private async quotesEncryptedMessageAsync(
+    ownerUid: bigint,
+    chatId: string,
+    replyInfo?: { type?: string; replyToMsgId?: number; replyToPeerId?: string },
+  ): Promise<boolean> {
+    if (!replyInfo || !replyInfo.replyToMsgId) return false;
+    if (this.quotesEncryptedMessage(chatId, replyInfo)) return true;
+    const refChat = replyInfo.replyToPeerId || chatId;
+    if (isRelayUiMessageId(replyInfo.replyToMsgId)) return true;
+    if (this.msgToWireId.has(`${refChat}:${replyInfo.replyToMsgId}`)) return true;
+    const refDialog = safeToSpiderDialogId(refChat);
+    if (ownerUid !== 0n && refDialog !== 0n && Number.isInteger(replyInfo.replyToMsgId) && replyInfo.replyToMsgId > 0) {
+      const rec = await this.archive.findByDialogMsg(ownerUid, refDialog, replyInfo.replyToMsgId).catch(() => undefined);
+      if (rec) return true;
+    }
+    return false;
+  }
+
+  private stripSensitiveReplyFields<T extends ApiInputReplyInfo | undefined>(replyInfo: T): T {
+    if (!replyInfo || replyInfo.type !== 'message') return replyInfo;
+    if (replyInfo.quoteText || replyInfo.quoteRich || replyInfo.quoteOffset !== undefined
+      || replyInfo.todoItemId !== undefined || replyInfo.pollOption !== undefined) {
+      return {
+        ...replyInfo,
+        quoteText: undefined,
+        quoteRich: undefined,
+        quoteOffset: undefined,
+        todoItemId: undefined,
+        pollOption: undefined,
+      } as T;
+    }
+    return replyInfo;
+  }
+
+  private async isMessageEncryptedOnDisk(
+    ownerUid: bigint,
+    webChatId: string,
+    msg: Partial<ApiMessage> | undefined,
+  ): Promise<{ encrypted: boolean; record?: SpiderArchiveRecord }> {
+    if (!webChatId || !msg) return { encrypted: false };
+    const dialogId = safeToSpiderDialogId(webChatId);
+    const isRelay = msg.id !== undefined && isRelayUiMessageId(msg.id);
+    const wireHex = msg.id !== undefined ? this.msgToWireId.get(`${webChatId}:${msg.id}`) : undefined;
+    let record: SpiderArchiveRecord | undefined;
+    if (ownerUid !== 0n && !msg.isScheduled) {
+      if (wireHex) {
+        record = await this.archive.get(ownerUid, wireHex).catch(() => undefined);
+      } else if (msg.id !== undefined && Number.isInteger(msg.id) && msg.id > 0 && dialogId !== 0n) {
+        record = await this.archive.findByDialogMsg(ownerUid, dialogId, msg.id).catch(() => undefined);
+      }
+    }
+    const inLater = Boolean(msg.isScheduled && msg.id !== undefined && dialogId !== 0n && this.later.find(dialogId, msg.id));
+    const encrypted = this.isMessageEncrypted(webChatId, msg) || isRelay || Boolean(wireHex) || Boolean(record) || inLater;
+    return { encrypted, record };
+  }
+
+  private async resolveBoardMeta(
+    webChatId: string,
+    msgId: number,
+  ): Promise<{ boardId?: bigint; boardKind?: 'poll' | 'todo'; isEncrypted: boolean }> {
+    const meta = this.msgMeta.get(`${webChatId}:${msgId}`);
+    if (meta?.boardId && meta.boardKind) {
+      return { boardId: meta.boardId, boardKind: meta.boardKind, isEncrypted: true };
+    }
+    const dialogId = safeToSpiderDialogId(webChatId);
+    const wireHex = this.msgToWireId.get(`${webChatId}:${msgId}`);
+    let record: SpiderArchiveRecord | undefined;
+    if (this.currentUserId !== 0n) {
+      if (wireHex) {
+        record = await this.archive.get(this.currentUserId, wireHex).catch(() => undefined);
+      } else if (Number.isInteger(msgId) && msgId > 0 && dialogId !== 0n) {
+        record = await this.archive.findByDialogMsg(this.currentUserId, dialogId, msgId).catch(() => undefined);
+      }
+    }
+    if (record && (record.flags & ARCHIVE_FLAG_IS_MEDIA) === 0) {
+      try {
+        const { extras } = unpackBody(record.body);
+        const wChat = wireChatId(this.currentUserId, dialogId);
+        if (extras.poll) {
+          const boardId = this.boards.registerPoll(
+            this.currentUserId, dialogId, wChat, record.senderId, record.date, extras.poll,
+          );
+          this.boardToMessage.set(boardId.toString(), {
+            chatId: webChatId, msgId, isCreator: record.senderId === this.currentUserId, kind: 'poll',
+          });
+          return { boardId, boardKind: 'poll', isEncrypted: true };
+        }
+        if (extras.todo) {
+          const boardId = this.boards.registerTasks(
+            this.currentUserId, dialogId, wChat, record.senderId, record.date, extras.todo,
+          );
+          this.boardToMessage.set(boardId.toString(), {
+            chatId: webChatId, msgId, isCreator: record.senderId === this.currentUserId, kind: 'todo',
+          });
+          return { boardId, boardKind: 'todo', isEncrypted: true };
+        }
+      } catch {
+        // Ignore malformed archive body
+      }
+    }
+    return { isEncrypted: Boolean(meta?.encrypted || record || isRelayUiMessageId(msgId)) };
   }
 
   private checkScheduledTooFarWarning(webChatId: string, dialogId: bigint, scheduledAt?: number): void {
@@ -3680,8 +3866,10 @@ export class SpidergramDesktopRuntime {
     const targetMode = await this.resolveSendMode(this.currentUserId, toChat.id, toDialogId, threadId);
     const toWireChat = wireChatId(this.currentUserId, toDialogId);
 
+    const sourceBlocksPlaintext = this.shouldBlockPlaintext(fromChat.id);
     for (const msg of messages) {
-      const msgIsEncrypted = this.isMessageEncrypted(fromChat.id, msg);
+      const msgDisk = await this.isMessageEncryptedOnDisk(this.currentUserId, fromChat.id, msg);
+      const msgIsEncrypted = msgDisk.encrypted || sourceBlocksPlaintext;
       let sendTarget: { mode: 'v2'; dialogId: bigint } | { mode: 'v1'; dialogId: bigint; key: SpiderChatKey };
       let context = CONTEXT_MESSAGE;
 
@@ -3714,6 +3902,15 @@ export class SpidergramDesktopRuntime {
         context = CONTEXT_FORWARD;
       }
 
+      if (msg.content.ttlSeconds || this.msgMeta.get(messageKey({ chatId: fromChat.id, id: msg.id, isScheduled: msg.isScheduled }))?.viewOnce) {
+        throw new Error('Spidergram: одноразовые сообщения нельзя пересылать');
+      }
+      if (msg.content.pollId || msg.content.todo || msg.content.widget || msg.content.location || msg.content.game
+        || msg.content.invoice || msg.content.storyData || msg.content.giveaway || msg.content.giveawayResults
+        || msg.content.paidMedia || msg.content.dice) {
+        throw new Error('Spidergram: этот тип сообщения нельзя переслать в зашифрованном виде');
+      }
+
       const origSenderUid = msg.forwardInfo?.fromId
         ? safeToSpiderDialogId(msg.forwardInfo.fromId)
         : resolveSenderUid(msg, this.currentUserId, fromDialogId);
@@ -3735,17 +3932,19 @@ export class SpidergramDesktopRuntime {
         msg.content.photo || msg.content.document || msg.content.video
         || msg.content.audio || msg.content.voice || msg.content.sticker,
       );
-      const plainText = (hasMedia && noCaptions) ? '' : (msg.content.text?.text || '');
-      const tlEntities = (hasMedia && noCaptions) ? [] : apiEntitiesToTl(msg.content.text?.entities);
+      let plainText = (hasMedia && noCaptions) ? '' : (msg.content.text?.text || '');
+      let tlEntities = (hasMedia && noCaptions) ? [] : apiEntitiesToTl(msg.content.text?.entities);
       const nowSec = this.v2.serverNowSeconds();
       const fwdCacheKey = `fwd:${fromDialogId}:${toDialogId}:${msg.id}:${nowSec}`;
 
       // Fail-closed if an encrypted message has media we haven't decrypted into a re-encryptable blob
       if (hasMedia) {
         const mediaId = msg.content.photo?.id || msg.content.document?.id || msg.content.video?.id
-          || msg.content.audio?.id || msg.content.voice?.id;
+          || msg.content.audio?.id || msg.content.voice?.id || msg.content.sticker?.id;
         const knownMeta = mediaId
-          ? (this.findMediaMeta(`photo${mediaId}`) || this.findMediaMeta(`document${mediaId}`))
+          ? (this.findMediaMeta(`photo${mediaId}`)
+            || this.findMediaMeta(`document${mediaId}`)
+            || this.findMediaMeta(`sticker${mediaId}`))
           : undefined;
         const cachedBlob = knownMeta ? this.decryptedMediaCache.get(knownMeta.mediaUrl) : undefined;
         if (!knownMeta || !cachedBlob) {
@@ -3815,6 +4014,78 @@ export class SpidergramDesktopRuntime {
         continue;
       }
 
+      if (msg.content.contact) {
+        const c = msg.content.contact;
+        let contactUid = 0n;
+        try {
+          contactUid = c.userId ? BigInt(c.userId) : 0n;
+        } catch {
+          contactUid = 0n;
+        }
+        const descBytes = packMediaDescriptor({
+          kind: MEDIA_KIND_CONTACT,
+          flags: 0,
+          plainSize: 0n,
+          cipherSize: 0n,
+          realSize: -1n,
+          w: 0,
+          h: 0,
+          sizeType: '',
+          mime: '',
+          attributes: [],
+          lat: 0,
+          lon: 0,
+          accuracy: 0,
+          title: '',
+          address: '',
+          provider: '',
+          venueId: '',
+          venueType: '',
+          phone: c.phoneNumber || '',
+          firstName: c.firstName || '',
+          lastName: c.lastName || '',
+          vcard: '',
+          userId: contactUid,
+          caption: noCaptions ? '' : plainText,
+          entities: noCaptions ? [] : tlEntities,
+          extras,
+        });
+        const sealedContact = await this.sealOutgoingPayload(
+          this.currentUserId, sendTarget, context, descBytes, true,
+          { isScheduled, cacheKey: `${fwdCacheKey}:c`, arcCtx: { dialogId: toDialogId, topicId: threadId, date: nowSec, out: true, forwarded: context === CONTEXT_FORWARD, channelState: isWebChannelChatId(toChat.id) ? 1 : 0 } },
+        );
+        const wire = sealedContact.wire;
+        const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
+          ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
+          : undefined;
+        await this.rawCallApi('sendMessage', {
+          chat: toChat,
+          text: wire,
+          entities: wireEntities,
+          isSilent,
+          scheduledAt,
+          noWebPage: true,
+          replyInfo: threadId > 0n ? { type: 'message', replyToMsgId: Number(threadId), replyToTopId: Number(threadId) } : undefined,
+        });
+        continue;
+      }
+
+      if (msg.content.richMessage) {
+        const richRaw = encodeRichMessageSafe(msg.content.richMessage);
+        if (!richRaw) {
+          throw new Error('Spidergram: форматированное сообщение содержит внешние медиа или запрещённые кнопки');
+        }
+        extras.richRaw = richRaw;
+        if (!plainText) {
+          plainText = richMessageToPlainFallback(msg.content.richMessage.blocks);
+          tlEntities = [];
+        }
+      }
+
+      if (!plainText && !extras.richRaw) {
+        throw new Error('Spidergram: этот тип сообщения нельзя переслать в зашифрованном виде');
+      }
+
       const body = packBody(plainText, tlEntities, undefined, extras);
       const sealed = await this.sealOutgoingPayload(
         this.currentUserId, sendTarget, context, body, false,
@@ -3855,7 +4126,13 @@ export class SpidergramDesktopRuntime {
     }
   }
 
-  private async interceptSendMessage(args: MethodArgs<'sendMessage'>, retryCount = 0) {
+  private async interceptSendMessage(
+    args: MethodArgs<'sendMessage'>,
+    retryCount = 0,
+  ): Promise<
+    { handled: true; response: unknown }
+    | { handled: false; args: MethodArgs<'sendMessage'>; afterSend?: (res?: unknown) => void }
+  > {
     const [params, ...rest] = args;
     const chat = params?.chat;
     if (!chat || this.currentUserId === 0n) {
@@ -3881,11 +4158,13 @@ export class SpidergramDesktopRuntime {
         this.outgoingIntentByMsgKey.set(`${chat.id}:${localMsgId}`, false);
       }
       let nextOrdinaryParams = params;
-      // Plain chat/topic quoting an encrypted message: strip quoted plaintext (matches Android wirePlain)
-      if (replyInfo?.type === 'message' && replyInfo.quoteText && this.quotesEncryptedMessage(chat.id, replyInfo)) {
+      // Plain chat/topic quoting an encrypted message: strip quoted fields (matches Android wirePlain)
+      if (replyInfo?.type === 'message'
+        && (replyInfo.quoteText || replyInfo.quoteRich || replyInfo.todoItemId !== undefined || replyInfo.pollOption !== undefined)
+        && await this.quotesEncryptedMessageAsync(this.currentUserId, chat.id, replyInfo)) {
         nextOrdinaryParams = {
           ...nextOrdinaryParams,
-          replyInfo: { ...replyInfo, quoteText: undefined, quoteOffset: undefined },
+          replyInfo: this.stripSensitiveReplyFields(replyInfo),
         };
       }
       // Stage 2 SpiderNotes: animated custom emoji in text & DM message effects without Premium
@@ -3952,19 +4231,30 @@ export class SpidergramDesktopRuntime {
       if (myConfirm) extras.confirmDevices = myConfirm;
     }
 
-    // Carry quote inside ciphertext (Telegram cannot quote ciphertext!)
+    if (params.suggestedPostInfo || params.suggestedMedia) {
+      throw new Error('Spidergram: предложенные публикации не поддерживаются в зашифрованном чате');
+    }
+    if ((params as { attachments?: unknown[] }).attachments?.length) {
+      throw new Error('Spidergram: такой способ отправки вложений не поддерживается в зашифрованном чате');
+    }
+    if (replyInfo?.type === 'story') {
+      throw new Error('Spidergram: ответы на истории не поддерживаются в зашифрованном чате');
+    }
+    if (replyInfo?.type === 'ephemeral') {
+      throw new Error('Spidergram: этот тип ответа не поддерживается в зашифрованном чате');
+    }
+
+    // Carry quote inside ciphertext and strip sensitive reply fields from Telegram payload
     let nextReplyInfo = replyInfo;
-    if (replyInfo?.type === 'message' && replyInfo.quoteText?.text) {
-      extras.quote = {
-        text: replyInfo.quoteText.text,
-        entities: apiEntitiesToTl(replyInfo.quoteText.entities),
-        offset: replyInfo.quoteOffset ?? 0,
-      };
-      nextReplyInfo = {
-        ...replyInfo,
-        quoteText: undefined,
-        quoteOffset: undefined,
-      };
+    if (replyInfo?.type === 'message') {
+      if (replyInfo.quoteText?.text) {
+        extras.quote = {
+          text: replyInfo.quoteText.text,
+          entities: apiEntitiesToTl(replyInfo.quoteText.entities),
+          offset: replyInfo.quoteOffset ?? 0,
+        };
+      }
+      nextReplyInfo = this.stripSensitiveReplyFields(replyInfo);
     }
 
     if (params.effectId) {
@@ -3977,6 +4267,15 @@ export class SpidergramDesktopRuntime {
 
     // Encrypt attachment if present (fail-closed, with SpiderParts >2GB splitting!)
     if (params.attachment) {
+      if (params.attachment.gif) {
+        return this.encryptAndSendGif(
+          { ...params, attachment: undefined, gif: params.attachment.gif },
+          rest, sendMode, dialogId, wireChat, threadId, extras, canPack, nextReplyInfo, sendCacheKey,
+        );
+      }
+      if (!params.attachment.blobUrl) {
+        throw new Error('Spidergram: это вложение нельзя зашифровать');
+      }
       return this.encryptAndSendAttachment(params, rest, sendMode, dialogId, wireChat, threadId, extras, canPack, nextReplyInfo, sendCacheKey);
     }
 
@@ -4040,12 +4339,11 @@ export class SpidergramDesktopRuntime {
         : undefined;
       const nextParams = {
         ...params,
-        contact: undefined,
+        ...CLEARED_ENCRYPTED_SEND_FIELDS,
+        attachment: undefined,
         text: wire,
         entities: wireEntities,
         replyInfo: nextReplyInfo,
-        noWebPage: true,
-        effectId: undefined,
       };
       return { handled: false as const, args: [nextParams, ...rest] as MethodArgs<'sendMessage'> };
     }
@@ -4071,6 +4369,9 @@ export class SpidergramDesktopRuntime {
 
     // v2.1: Encrypted polls (SpiderBoard)
     if (params.poll) {
+      if (params.poll.attachedMedia || params.poll.solutionMedia) {
+        throw new Error('Spidergram: опросы с прикреплённым медиа не поддерживаются в зашифрованном чате');
+      }
       const { poll, fallbackText } = buildSpiderPollFromNewPoll(params.poll);
       extras.poll = poll;
       plainText = fallbackText;
@@ -4224,14 +4525,11 @@ export class SpidergramDesktopRuntime {
 
     const nextParams = {
       ...params,
-      poll: undefined,
-      todo: undefined,
-      richMessage: undefined,
+      ...CLEARED_ENCRYPTED_SEND_FIELDS,
+      attachment: undefined,
       text: wire,
       entities: wireEntities,
       replyInfo: nextReplyInfo,
-      noWebPage: true, // Never leak link previews to Telegram!
-      effectId: undefined,
     };
 
     return {
@@ -4382,13 +4680,12 @@ export class SpidergramDesktopRuntime {
 
     const nextParams = {
       ...params,
+      ...CLEARED_ENCRYPTED_SEND_FIELDS,
       ...clearFields,
       text: wire,
       entities: wireEntities,
       attachment: encryptedAttachment,
       replyInfo: nextReplyInfo,
-      noWebPage: true,
-      effectId: undefined,
     };
 
     return {
@@ -4707,12 +5004,11 @@ export class SpidergramDesktopRuntime {
 
     const nextParams = {
       ...params,
+      ...CLEARED_ENCRYPTED_SEND_FIELDS,
       text: wire,
       entities: wireEntities,
       attachment: encryptedAttachment,
       replyInfo: nextReplyInfo,
-      noWebPage: true,
-      effectId: undefined,
     };
 
     return {
@@ -4854,14 +5150,13 @@ export class SpidergramDesktopRuntime {
         };
         const pieceParams = {
           ...params,
+          ...CLEARED_ENCRYPTED_SEND_FIELDS,
           text: wire,
           entities: wireEntities,
           attachment: pieceAttachment,
           groupedId,
           shouldGroupMessages: true,
           replyInfo: i === 0 ? nextReplyInfo : undefined,
-          noWebPage: true,
-          effectId: undefined,
         };
         await this.rawCallApi('sendMessage', ...([pieceParams, ...rest] as MethodArgs<'sendMessage'>));
       }
@@ -4876,37 +5171,63 @@ export class SpidergramDesktopRuntime {
     if (!chat || this.currentUserId === 0n) {
       return { handled: false as const, args };
     }
+    await this.ensureLoaded();
+    await this.v2.ensureAccountLoaded(this.currentUserId);
     const dialogId = safeToSpiderDialogId(chat.id);
-    const isScheduled = Boolean(params.message.isScheduled);
-    const wasEncrypted = this.isMessageEncrypted(chat.id, params.message);
-    const sendMode = await this.resolveSendMode(this.currentUserId, chat.id, dialogId, 0n);
-    const entry = isScheduled ? this.later.find(dialogId, params.message.id) : undefined;
+    const isRelayMsg = isRelayUiMessageId(params.message.id);
+    const tgMsgId = !isRelayMsg && Number.isInteger(params.message.id) && params.message.id > 0 ? params.message.id : 0;
+    const entry = this.later.find(dialogId, params.message.id);
+    const isScheduled = Boolean(params.message.isScheduled) || Boolean(entry);
+
+    const origWireHex = this.msgToWireId.get(`${chat.id}:${params.message.id}`);
+    const diskInfo = isScheduled
+      ? { encrypted: Boolean(entry) || this.isMessageEncrypted(chat.id, params.message), record: undefined }
+      : await this.isMessageEncryptedOnDisk(this.currentUserId, chat.id, params.message);
+    const prevRecord = diskInfo.record;
+    const wasEncrypted = diskInfo.encrypted;
+
+    const fallbackTopic = this.extractTopicIdFromReplyInfo(params.message.replyInfo);
+    const preserveTopic = prevRecord && prevRecord.topicId > 0n ? prevRecord.topicId : fallbackTopic;
+
+    let sendMode = await this.resolveSendMode(this.currentUserId, chat.id, dialogId, preserveTopic);
     if (sendMode.mode === 'plain') {
       if (entry && !await this.later.giveToTelegram(entry)) return { handled: true as const, response: undefined };
-      return { handled: false as const, args };
+      if (!wasEncrypted) {
+        return { handled: false as const, args };
+      }
+      // Previously encrypted message must never be edited into plaintext even if lock is currently open
+      if (!this.v2.isLeader(this.currentUserId)) {
+        throw new SpiderBlockedSendError('standby', this.standbyText(this.currentUserId));
+      }
+      if (this.v2.isV2ChatSync(this.currentUserId, dialogId) || this.v2.hasLiveV2EpochsSync(this.currentUserId, dialogId)) {
+        const ready = await this.v2.ensureEpochForSend(this.currentUserId, dialogId);
+        if (ready !== 'SENDABLE') {
+          throw new SpiderBlockedSendError(
+            ready === 'KEYS_PENDING' ? 'keys_pending' : 'no_key',
+            ready === 'KEYS_PENDING' ? V2_TEXT_KEYS_PENDING : 'Spidergram: нет ключа чата для правки зашифрованного сообщения',
+          );
+        }
+        sendMode = { mode: 'v2', dialogId };
+      } else {
+        const chatKey = this.keyStore.keysForChat(this.currentUserId, dialogId)[0];
+        if (!chatKey || !this.keyStore.isSaved(this.currentUserId)) {
+          throw new SpiderBlockedSendError('no_key', 'Spidergram: нет ключа чата для правки зашифрованного сообщения');
+        }
+        sendMode = { mode: 'v1', dialogId, key: chatKey };
+      }
     }
     if (entry) {
       await this.editLater(entry, params);
       return { handled: true as const, response: undefined };
     }
-    if (isScheduled && (params.richMessage || params.attachment)) {
+    if (params.richMessage && params.attachment) {
+      throw new Error('Spidergram: нельзя одновременно заменить вложение и форматированный текст');
+    }
+    if (isScheduled && params.attachment) {
       throw new Error('Spidergram: такую правку отложенного сообщения нельзя зашифровать');
     }
-    if (!wasEncrypted && !isScheduled && params.message.id > 0) {
-      return { handled: false as const, args };
-    }
 
-    const origWireHex = this.msgToWireId.get(`${chat.id}:${params.message.id}`);
-    const isRelayMsg = isRelayUiMessageId(params.message.id);
-    const tgMsgId = !isRelayMsg && Number.isInteger(params.message.id) && params.message.id > 0 ? params.message.id : 0;
     const nowEdit = this.v2.serverNowSeconds();
-    const prevRecord = !isScheduled
-      ? (origWireHex
-        ? await this.archive.get(this.currentUserId, origWireHex).catch(() => undefined)
-        : (tgMsgId > 0 ? await this.archive.findByDialogMsg(this.currentUserId, dialogId, tgMsgId).catch(() => undefined) : undefined))
-      : undefined;
-
-    const fallbackTopic = this.extractTopicIdFromReplyInfo(params.message.replyInfo);
     const fallbackReply = params.message.replyInfo?.type === 'message' && params.message.replyInfo.replyToMsgId
       ? params.message.replyInfo.replyToMsgId
       : 0;
@@ -4919,14 +5240,223 @@ export class SpidergramDesktopRuntime {
       }
     }
 
-    const preserveTopic = prevRecord && prevRecord.topicId > 0n ? prevRecord.topicId : fallbackTopic;
     const preserveReply = prevRecord && prevRecord.replyToMsgId > 0
       ? prevRecord.replyToMsgId
       : (Number.isInteger(fallbackReply) && fallbackReply > 0 ? fallbackReply : 0);
     const preserveGrouped = prevRecord && prevRecord.groupedId !== 0n ? prevRecord.groupedId : fallbackGrouped;
     const preserveDate = prevRecord && prevRecord.date > 0 ? prevRecord.date : (params.message.date || nowEdit);
+    const arcCtxBase: V2ArchiveWriteContext = {
+      dialogId,
+      topicId: preserveTopic,
+      msgId: tgMsgId,
+      date: preserveDate,
+      editDate: nowEdit,
+      replyToMsgId: preserveReply,
+      groupedId: preserveGrouped,
+      replyWire: prevRecord?.replyWire,
+      relayObjectId: prevRecord?.relayObjectId,
+      relayObjectSize: prevRecord?.relayObjectSize,
+      out: true,
+      relayOnly: isRelayMsg,
+      forwarded: Boolean(prevRecord && (prevRecord.flags & ARCHIVE_FLAG_FORWARDED) !== 0),
+      channelState: isWebChannelChatId(chat.id) ? 1 : 0,
+    };
 
-    const body = packBody(params.text || '', apiEntitiesToTl(params.entities));
+    // Preserve previous message extras (quote, effect, forward) without keeping stale rich/later fields
+    const preservedExtras: SpiderExtras = {};
+    let prevHasBoard = false;
+    if (prevRecord) {
+      try {
+        const prevExtras = (prevRecord.flags & ARCHIVE_FLAG_IS_MEDIA) !== 0
+          ? unpackMediaDescriptor(prevRecord.body)?.extras
+          : unpackBody(prevRecord.body).extras;
+        if (prevExtras) {
+          if (prevExtras.quote) preservedExtras.quote = prevExtras.quote;
+          if (prevExtras.effect) preservedExtras.effect = prevExtras.effect;
+          if (prevExtras.forward) preservedExtras.forward = prevExtras.forward;
+          if (prevExtras.poll || prevExtras.todo) prevHasBoard = true;
+        }
+      } catch {
+        // Ignore malformed previous body
+      }
+    }
+
+    // Editing with replacement attachment: seal bytes and descriptor or fail closed if unsupported
+    if (params.attachment) {
+      const att = params.attachment;
+      if (att.isFromMessageMedia && att.editState) {
+        throw new Error('Spidergram: изменение обложки видео не поддерживается в зашифрованном чате');
+      }
+      if (att.gif) {
+        throw new Error('Spidergram: замену на GIF нельзя зашифровать при правке сообщения');
+      }
+      if (!att.blobUrl) {
+        throw new Error('Spidergram: это вложение нельзя зашифровать при правке сообщения');
+      }
+      if (isRelayMsg || !this.telegramConnected) {
+        throw new Error('Spidergram: замена вложения при правке требует подключения к Telegram');
+      }
+      const blobResp = await fetch(att.blobUrl);
+      const plainBytes = new Uint8Array(await blobResp.arrayBuffer());
+      if (encryptedFileLength(BigInt(plainBytes.length)) > this.partCipherLimitBytes) {
+        throw new Error('Spidergram: при правке нельзя заменить файл размером больше 2 ГБ');
+      }
+      const canPack = this.auto.canPackChat(this.currentUserId, dialogId);
+      let toEncrypt: Uint8Array = plainBytes;
+      let realSize = -1n;
+      if (canPack) {
+        const packed = packFileBytes(plainBytes);
+        if (packed) {
+          toEncrypt = packed;
+          realSize = BigInt(plainBytes.length);
+        }
+      }
+      const fileKey = randomBytes(32);
+      const cipherBytes = encryptFileBytes(toEncrypt, fileKey);
+      const plainSize = BigInt(toEncrypt.length);
+      const cipherSize = encryptedFileLength(plainSize);
+      const isPhoto = !att.shouldSendAsFile && att.mimeType.startsWith('image/') && !att.mimeType.includes('gif');
+      const attrs: TlDocumentAttribute[] = [];
+      if (!isPhoto) {
+        attrs.push({ type: 'filename', fileName: att.filename || 'file' });
+        if (att.quick) {
+          if (att.mimeType.startsWith('video/')) {
+            attrs.push({
+              type: 'video',
+              duration: att.quick.duration || 0,
+              w: att.quick.width || 0,
+              h: att.quick.height || 0,
+              roundMessage: Boolean(att.isRoundVideo),
+              supportsStreaming: false,
+            });
+          } else if (att.mimeType.startsWith('image/')) {
+            attrs.push({ type: 'imageSize', w: att.quick.width || 0, h: att.quick.height || 0 });
+          }
+        }
+        if (att.voice) {
+          attrs.push({
+            type: 'audio',
+            voice: true,
+            duration: att.voice.duration || 0,
+            waveform: att.voice.waveform ? new Uint8Array(att.voice.waveform) : undefined,
+          });
+        }
+      }
+      const viewOnce = Boolean(att.ttlSeconds && att.ttlSeconds > 0);
+      const descBytes = packMediaDescriptor({
+        kind: isPhoto ? MEDIA_KIND_PHOTO : MEDIA_KIND_DOCUMENT,
+        flags: att.shouldSendAsSpoiler ? 1 : 0,
+        fileKey,
+        plainSize,
+        cipherSize,
+        realSize,
+        w: att.quick?.width || 0,
+        h: att.quick?.height || 0,
+        sizeType: 'y',
+        mime: att.mimeType || 'application/octet-stream',
+        attributes: attrs,
+        lat: 0,
+        lon: 0,
+        accuracy: 0,
+        title: '',
+        address: '',
+        provider: '',
+        venueId: '',
+        venueType: '',
+        phone: '',
+        firstName: '',
+        lastName: '',
+        vcard: '',
+        userId: 0n,
+        caption: params.text || '',
+        entities: apiEntitiesToTl(params.entities),
+        extras: preservedExtras,
+      });
+      const sealedAtt = await this.sealOutgoingPayload(
+        this.currentUserId, sendMode, CONTEXT_MESSAGE, descBytes, true,
+        { viewOnce, isScheduled, arcCtx: arcCtxBase },
+      );
+      const wire = sealedAtt.wire;
+      const newWireHex = wireIdHex(wire);
+      if (!isScheduled && !viewOnce && !sealedAtt.archiveAlreadyWritten) {
+        let eFlags = ARCHIVE_FLAG_OUT | ARCHIVE_FLAG_CHANNEL_KNOWN | ARCHIVE_FLAG_IS_MEDIA;
+        if (isWebChannelChatId(chat.id)) eFlags |= ARCHIVE_FLAG_IS_CHANNEL;
+        if (prevRecord && (prevRecord.flags & ARCHIVE_FLAG_FORWARDED) !== 0) eFlags |= ARCHIVE_FLAG_FORWARDED;
+        try {
+          await this.archive.put(this.currentUserId, {
+            wireId: wireIdBytes(wire),
+            dialogId,
+            topicId: preserveTopic,
+            msgId: tgMsgId,
+            senderId: prevRecord && prevRecord.senderId > 0n ? prevRecord.senderId : this.currentUserId,
+            date: preserveDate,
+            editDate: nowEdit,
+            replyToMsgId: preserveReply,
+            groupedId: preserveGrouped,
+            replyWire: prevRecord?.replyWire,
+            relayObjectId: prevRecord?.relayObjectId,
+            relayObjectSize: prevRecord?.relayObjectSize,
+            lockKind: ARCHIVE_LOCK_TELEGRAM,
+            flags: eFlags,
+            body: descBytes,
+          });
+        } catch (err) {
+          this.reportArchiveError(this.currentUserId, 'edit', err);
+        }
+      }
+      if (!isScheduled && !viewOnce && this.currentUserId !== 0n) {
+        const outName = att.filename || (isPhoto ? 'photo.jpg' : 'file');
+        const outMime = att.mimeType || (isPhoto ? 'image/jpeg' : 'application/octet-stream');
+        this.archive.putMediaFile(this.currentUserId, newWireHex, outName, outMime, plainBytes).catch((err) => {
+          this.reportArchiveError(this.currentUserId, 'putMediaFile', err);
+        });
+      }
+      const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
+        ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
+        : undefined;
+      const cipherBlob = new Blob([cipherBytes.slice().buffer], { type: 'application/octet-stream' });
+      const encryptedAttachment: ApiAttachment = {
+        blobUrl: URL.createObjectURL(cipherBlob),
+        filename: 'spidergram',
+        mimeType: 'application/octet-stream',
+        size: cipherBytes.length,
+        shouldSendAsFile: true,
+        uniqueId: att.uniqueId,
+        ...(att.ttlSeconds ? { ttlSeconds: att.ttlSeconds } : {}),
+      };
+      return {
+        handled: false as const,
+        args: [{
+          ...params,
+          text: wire,
+          entities: wireEntities,
+          richMessage: undefined,
+          attachment: encryptedAttachment,
+          noWebPage: true,
+        }, ...rest] as MethodArgs<'editMessage'>,
+      };
+    }
+
+    const prevMeta = this.msgMeta.get(messageKey({ chatId: chat.id, id: params.message.id, isScheduled }));
+    if (prevMeta?.boardId || prevHasBoard) {
+      throw new Error('Spidergram: опрос или список задач нельзя изменить обычной текстовой правкой');
+    }
+
+    let plainText = params.text || '';
+    let tlEntities = apiEntitiesToTl(params.entities);
+    if (params.richMessage) {
+      const richRaw = encodeRichMessageSafe(params.richMessage);
+      if (!richRaw) {
+        throw new Error('Spidergram: форматированное сообщение содержит внешние медиа или запрещённые кнопки');
+      }
+      preservedExtras.richRaw = richRaw;
+      if (!plainText) {
+        plainText = richMessageToPlainFallback(params.richMessage.blocks);
+        tlEntities = [];
+      }
+    }
+
+    const body = packBody(plainText, tlEntities, undefined, preservedExtras);
     const sealed = await this.sealOutgoingPayload(
       this.currentUserId,
       sendMode,
@@ -4935,22 +5465,7 @@ export class SpidergramDesktopRuntime {
       false,
       {
         isScheduled,
-        arcCtx: {
-          dialogId,
-          topicId: preserveTopic,
-          msgId: tgMsgId,
-          date: preserveDate,
-          editDate: nowEdit,
-          replyToMsgId: preserveReply,
-          groupedId: preserveGrouped,
-          replyWire: prevRecord?.replyWire,
-          relayObjectId: prevRecord?.relayObjectId,
-          relayObjectSize: prevRecord?.relayObjectSize,
-          out: true,
-          relayOnly: isRelayMsg,
-          forwarded: Boolean(prevRecord && (prevRecord.flags & ARCHIVE_FLAG_FORWARDED) !== 0),
-          channelState: isWebChannelChatId(chat.id) ? 1 : 0,
-        },
+        arcCtx: arcCtxBase,
       },
     );
     const wire = sealed.wire;
@@ -5018,7 +5533,7 @@ export class SpidergramDesktopRuntime {
           chatId: chat.id,
           id: params.message.id,
           message: {
-            content: { text: { text: params.text || '', entities: params.entities } },
+            content: { text: { text: plainText, entities: params.entities } },
             isEdited: true,
             editDate: nowEdit,
           },
@@ -5033,7 +5548,14 @@ export class SpidergramDesktopRuntime {
 
     return {
       handled: false as const,
-      args: [{ ...params, text: wire, entities: wireEntities, noWebPage: true }, ...rest] as MethodArgs<'editMessage'>,
+      args: [{
+        ...params,
+        text: wire,
+        entities: wireEntities,
+        richMessage: undefined,
+        attachment: undefined,
+        noWebPage: true,
+      }, ...rest] as MethodArgs<'editMessage'>,
     };
   }
 
