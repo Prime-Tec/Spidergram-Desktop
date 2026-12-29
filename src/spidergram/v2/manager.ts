@@ -20,7 +20,13 @@ import { openHistoryTransfer, type OpenedHistoryTransfer } from '../core/history
 import type { SecureStoreBackend, SpiderKeyStore } from '../core/keys';
 import { wireIdBytes, wireIdHex } from '../core/relayCodec';
 import type { SpiderArchiveStore } from '../engine/archive';
-import type { SpiderAutoEngine } from '../engine/auto';
+import {
+  DEVICE_STATE_PENDING,
+  DEVICE_STATE_REJECTED,
+  DEVICE_STATE_TRUSTED,
+  type DeviceInfoView,
+  type SpiderAutoEngine,
+} from '../engine/auto';
 import type { SpiderSecurityPrefsStore } from '../engine/securityPrefs';
 import {
   ANNOUNCE_FLAG_NEED_EPOCH,
@@ -1034,6 +1040,70 @@ export class SpiderV2Manager {
       rejected: p.rejected,
       verified: p.verified,
     }));
+  }
+
+  /** Builds UI device views for a v2 chat strictly from the v2 engine state (R5). */
+  listDeviceViewsSync(ownerUid: bigint, dialogId: bigint): DeviceInfoView[] {
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized) return [];
+    const ds = rt.engine.deviceState();
+    const cs = rt.engine.chat(wireChatId(ownerUid, dialogId));
+    const out: DeviceInfoView[] = [{
+      deviceKey: `${ds.ownerUid}:${ds.deviceId}`,
+      userId: ds.ownerUid,
+      deviceId: ds.deviceId,
+      code: v2SafetyCode16(ds.ed25519Pub),
+      fullCode: v2FullSafetyCode24(ds.ed25519Pub),
+      isSelf: true,
+      state: DEVICE_STATE_TRUSTED,
+      verified: true,
+      firstSeen: 0n,
+    }];
+    for (const p of cs.knownDevices.values()) {
+      if (p.userId === ds.ownerUid && p.deviceId === ds.deviceId) continue;
+      if (cs.excludedUsers.has(p.userId)) continue;
+      const state = p.rejected
+        ? DEVICE_STATE_REJECTED
+        : p.trusted
+          ? DEVICE_STATE_TRUSTED
+          : DEVICE_STATE_PENDING;
+      out.push({
+        deviceKey: `${p.userId}:${p.deviceId}`,
+        userId: p.userId,
+        deviceId: p.deviceId,
+        code: v2SafetyCode16(p.ed25519Pub),
+        fullCode: v2FullSafetyCode24(p.ed25519Pub),
+        isSelf: false,
+        state,
+        verified: p.verified,
+        firstSeen: p.firstSeenAt,
+      });
+    }
+    return out;
+  }
+
+  /** Single authoritative trust check for relay items in a v2 chat (R5). */
+  getDeviceTrustStateSync(
+    ownerUid: bigint,
+    dialogId: bigint,
+    userId: bigint,
+    deviceId: bigint,
+  ): 'self' | 'trusted' | 'pending' | 'rejected' | 'excluded' | 'unknown' {
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized) return 'unknown';
+    const ds = rt.engine.deviceState();
+    if (userId === ds.ownerUid && deviceId === ds.deviceId) return 'self';
+    const cs = rt.engine.chat(wireChatId(ownerUid, dialogId));
+    if (cs.excludedUsers.has(userId)) return 'excluded';
+    const k = `${userId}:${deviceId}`;
+    const peer = cs.knownDevices.get(k);
+    if (peer) {
+      if (peer.rejected) return 'rejected';
+      return peer.trusted ? 'trusted' : 'pending';
+    }
+    const dec = cs.decisions.get(k);
+    if (dec && dec.verdict === VERDICT_REJECT) return 'rejected';
+    return 'unknown';
   }
 
   getPinnedEd25519Sync(ownerUid: bigint, dialogId: bigint, userId: bigint, deviceId: bigint): Uint8Array | undefined {

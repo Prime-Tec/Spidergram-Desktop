@@ -184,6 +184,7 @@ import {
 import {
   computeMessageAbout,
   type CustomEmojiSpan,
+  DEVICE_STATE_PENDING,
   type DeviceInfoView,
   extractTgWebAppDataFromUrl,
   GHOST_ONLINE,
@@ -600,6 +601,16 @@ export class SpidergramDesktopRuntime {
   /** Supergroups known to be migrating from an encrypted basic group: block plaintext until migration settles. */
   private readonly encryptedSupergroupTargets = new Set<string>();
   private readonly pendingSupergroupMigrations = new Map<string, Promise<void>>();
+  /** Relay edits received before the original message arrived (keyed by "ownerUid:dialogId:replyWireHex"). */
+  private readonly pendingRelayEdits = new Map<string, Array<{
+    ownerUid: bigint;
+    dialogId: bigint;
+    replyWireHex: string;
+    newWire: string;
+    senderUid: bigint;
+    date: number;
+    heldAtMs: number;
+  }>>();
   /** Known Telegram Premium users (SpiderLook never overrides real Telegram Premium) */
   private readonly premiumUsers = new Set<string>();
   /** Ciphertext size threshold above which files split into SpiderParts (overridable in tests) */
@@ -751,8 +762,11 @@ export class SpidergramDesktopRuntime {
           void this.retryPendingV2Sends(ownerUid, dialogId);
           this.notifyUi();
         },
-        onV2StateChanged: (ownerUid) => {
+        onV2StateChanged: (ownerUid, dialogId) => {
           this.broadcastStateSync(ownerUid);
+          if (dialogId !== 0n) {
+            void this.relay.replayHeldItemsForChat(ownerUid, dialogId).catch(() => undefined);
+          }
           this.notifyUi();
         },
         onPendingMessagesDecrypted: (ownerUid, dialogId, items) => {
@@ -800,6 +814,12 @@ export class SpidergramDesktopRuntime {
       activeSendRelayBox: (ownerUid, dialogId) => this.v2.activeSendRelayBoxSync(ownerUid, dialogId),
       getPinnedEd25519: (ownerUid, dialogId, userId, deviceId) => (
         this.v2.getPinnedEd25519Sync(ownerUid, dialogId, userId, deviceId)
+      ),
+      isV2Chat: (ownerUid, dialogId) => (
+        this.v2.isV2ChatSync(ownerUid, dialogId) || this.v2.hasLiveV2EpochsSync(ownerUid, dialogId)
+      ),
+      getDeviceTrustState: (ownerUid, dialogId, userId, deviceId) => (
+        this.v2.getDeviceTrustStateSync(ownerUid, dialogId, userId, deviceId)
       ),
       getOwnIdentityForRelay: (ownerUid) => {
         const ds = this.v2.deviceStateSync(ownerUid);
@@ -2308,17 +2328,30 @@ export class SpidergramDesktopRuntime {
     return this.securityPrefs.effective(this.currentUserId, dialogId);
   }
 
+  /** Authoritative device list for UI screens & pending badges (v2 engine for v2 chats, auto engine for v1). */
+  private listDevicesForChat(ownerUid: bigint, dialogId: bigint): DeviceInfoView[] {
+    if (ownerUid === 0n || dialogId === 0n) return [];
+    if (this.v2.isV2ChatSync(ownerUid, dialogId) || this.v2.hasLiveV2EpochsSync(ownerUid, dialogId)) {
+      return this.v2.listDeviceViewsSync(ownerUid, dialogId);
+    }
+    return this.auto.listDevices(ownerUid, dialogId);
+  }
+
   listEnabledWebChats(): Array<{ webChatId: string; dialogId: bigint; isPrivate: boolean; pending: number; noCopyByMe: boolean; noCopyByThem: boolean }> {
     const uid = this.currentUserId;
     if (uid === 0n) return [];
+    const dialogs = new Set<bigint>();
+    for (const did of this.auto.listEnabledDialogs(uid)) dialogs.add(did);
+    for (const did of this.v2.listV2DialogsSync(uid)) dialogs.add(did);
     const out: Array<{ webChatId: string; dialogId: bigint; isPrivate: boolean; pending: number; noCopyByMe: boolean; noCopyByThem: boolean }> = [];
-    for (const did of this.auto.listEnabledDialogs(uid)) {
+    for (const did of dialogs) {
       const mapped = this.dialogToWebChat.get(`${uid}:${did}`) ?? spiderDialogIdToWebChatId(did, false);
+      const pending = this.listDevicesForChat(uid, did).filter((d) => d.state === DEVICE_STATE_PENDING).length;
       out.push({
         webChatId: mapped,
         dialogId: did,
         isPrivate: did > 0n,
-        pending: this.auto.pendingDevices(uid, did).length,
+        pending,
         noCopyByMe: did > 0n && this.noCopy.byMe(uid, did),
         noCopyByThem: did > 0n && this.noCopy.byThem(uid, did),
       });
@@ -2430,7 +2463,7 @@ export class SpidergramDesktopRuntime {
     const hasSendableKey = uid !== 0n && dialogId !== 0n && this.hasAnySendableKey(uid, dialogId, topicId);
     const v2Ds = uid !== 0n ? this.v2.deviceStateSync(uid) : undefined;
     const id = uid !== 0n ? this.auto.getIdentity(uid) : undefined;
-    const devices = uid !== 0n && dialogId !== 0n ? this.auto.listDevices(uid, dialogId) : [];
+    const devices = uid !== 0n && dialogId !== 0n ? this.listDevicesForChat(uid, dialogId) : [];
     const upgradeStatus: V2UpgradeStatus = uid !== 0n && dialogId !== 0n
       ? this.v2.upgradeStatusSync(uid, dialogId)
       : {
@@ -2677,7 +2710,7 @@ export class SpidergramDesktopRuntime {
       } as MethodArgs<'sendMessage'>[0]);
       const targetCode = v2Target
         ? v2SafetyCode16(v2Target.ed25519)
-        : (this.auto.listDevices(uid, dialogId).find((d) => d.deviceKey === targetDeviceKey)?.code || targetDeviceKey);
+        : (this.listDevicesForChat(uid, dialogId).find((d) => d.deviceKey === targetDeviceKey)?.code || targetDeviceKey);
       const myName = this.currentUserDisplayName || 'Администратор';
       const label = targetLabel || `Устройство ${targetCode}`;
       const visibleLine = `🔑 Spidergram: ${myName} передал(а) историю за 30 дней для ${label} (${targetCode})`;
@@ -2839,6 +2872,9 @@ export class SpidergramDesktopRuntime {
       if (isV2) return false;
     }
     const autoOk = await this.auto.approveDevice(this.currentUserId, dialogId, dk, { isV2Chat: isV2 });
+    if (ok || autoOk) {
+      await this.relay.replayHeldItemsForChat(this.currentUserId, dialogId).catch(() => undefined);
+    }
     this.notifyUi();
     return isV2 ? ok : (autoOk || ok);
   }
@@ -2867,6 +2903,9 @@ export class SpidergramDesktopRuntime {
       if (isV2) return false;
     }
     const autoOk = await this.auto.rejectDevice(this.currentUserId, dialogId, dk, { isV2Chat: isV2 });
+    if (ok || autoOk) {
+      await this.relay.replayHeldItemsForChat(this.currentUserId, dialogId).catch(() => undefined);
+    }
     this.notifyUi();
     return isV2 ? ok : (autoOk || ok);
   }
@@ -3389,9 +3428,10 @@ export class SpidergramDesktopRuntime {
     }
 
     if (fnName === 'deleteMessages') {
-      const [params] = args as unknown as [{ chat: ApiChat; messageIds: number[] }];
+      const [params] = args as unknown as [{ chat: ApiChat; messageIds: number[]; shouldDeleteForAll?: boolean }];
       if (params?.chat && params.messageIds?.length) {
         const dialogId = safeToSpiderDialogId(params.chat.id);
+        const forAll = isWebChannelChatId(params.chat.id) || Boolean(params.shouldDeleteForAll);
         const relayIds = params.messageIds.filter((id) => isRelayUiMessageId(id));
         const tgIds = params.messageIds.filter((id) => !isRelayUiMessageId(id));
 
@@ -3428,7 +3468,8 @@ export class SpidergramDesktopRuntime {
           remainingTgIds = tgIds.filter((id) => !tgWireById.has(id));
         }
 
-        if (target && deviceId && wireBytes.length > 0) {
+        // Only broadcast RELAY_TYPE_DELETE when deleting for everyone (never on local-only delete!)
+        if (forAll && target && deviceId && wireBytes.length > 0) {
           const flat = new Uint8Array(wireBytes.length * 16);
           wireBytes.forEach((b, i) => flat.set(b, i * 16));
           const sendPromise = this.relay.sendItem(target, {
@@ -7995,6 +8036,9 @@ export class SpidergramDesktopRuntime {
     }
     this.msgToWireId.set(messageKey(msg), wid);
     this.pendingUnknownMsgByWire.delete(wid);
+    if (!relayInfo && this.pendingRelayEdits.has(`${ownerUid}:${dialogId}:${wid}`)) {
+      void this.replayPendingRelayEdits(ownerUid, dialogId, wid).catch(() => undefined);
+    }
 
     const wChat = wireChatId(ownerUid, dialogId);
     const legacyFormat = res.status === 'DOWNGRADE_LEGACY_V1' || res.legacyFormat
@@ -8312,6 +8356,9 @@ export class SpidergramDesktopRuntime {
       }
     }
     this.msgToWireId.set(messageKey(msg), wid);
+    if (!relayInfo && this.pendingRelayEdits.has(`${ownerUid}:${dialogId}:${wid}`)) {
+      void this.replayPendingRelayEdits(ownerUid, dialogId, wid).catch(() => undefined);
+    }
 
     const wChat = wireChatId(ownerUid, dialogId);
     const meta: SpiderMessageMeta = {
@@ -8632,6 +8679,21 @@ export class SpidergramDesktopRuntime {
       id: msg.id,
       message: msg,
     });
+    await this.replayPendingRelayEdits(delivered.ownerUid, delivered.dialogId, delivered.wireId);
+  }
+
+  private async replayPendingRelayEdits(ownerUid: bigint, dialogId: bigint, replyWireHex: string): Promise<void> {
+    const key = `${ownerUid}:${dialogId}:${replyWireHex}`;
+    const pending = this.pendingRelayEdits.get(key);
+    if (!pending || pending.length === 0) return;
+    this.pendingRelayEdits.delete(key);
+    const nowMs = Date.now();
+    for (const item of pending) {
+      if (nowMs - item.heldAtMs > 24 * 3600_000) continue;
+      await this.handleRelayEdit(
+        item.ownerUid, item.dialogId, item.replyWireHex, item.newWire, item.senderUid, item.date,
+      );
+    }
   }
 
   private async handleRelayEdit(
@@ -8642,20 +8704,39 @@ export class SpidergramDesktopRuntime {
     senderUid: bigint,
     date: number,
   ): Promise<void> {
-    const target = this.findMessageByWire(ownerUid, dialogId, replyWireHex);
-    if (!target) return;
+    if (this.v2.isUserExcludedSync(ownerUid, dialogId, senderUid) !== undefined
+      || this.auto.isUserExcluded(ownerUid, dialogId, senderUid) !== undefined) {
+      return;
+    }
     const prev = this.archive.getSync(ownerUid, replyWireHex);
+    const target = this.findMessageByWire(ownerUid, dialogId, replyWireHex);
+    // R5: Verify edit author BEFORE decrypting into UI or writing to archive!
+    if (!prev || prev.senderId <= 0n || !target) {
+      // Original message author is unknown yet -> hold edit until original arrives
+      const holdKey = `${ownerUid}:${dialogId}:${replyWireHex}`;
+      const nowMs = Date.now();
+      const list = (this.pendingRelayEdits.get(holdKey) ?? [])
+        .filter((it) => nowMs - it.heldAtMs <= 24 * 3600_000);
+      if (list.length < 64 && !list.some((it) => it.newWire === newWire && it.senderUid === senderUid)) {
+        list.push({ ownerUid, dialogId, replyWireHex, newWire, senderUid, date, heldAtMs: nowMs });
+      }
+      this.pendingRelayEdits.set(holdKey, list);
+      return;
+    }
+    if (prev.dialogId !== dialogId || prev.senderId !== senderUid) {
+      return;
+    }
     const isRelayTarget = isRelayUiMessageId(target.msgId);
     const msg: ApiMessage = {
       id: target.msgId,
       chatId: target.chatId,
-      date: prev && prev.date > 0 ? prev.date : date,
+      date: prev.date > 0 ? prev.date : date,
       editDate: date,
       isEdited: true,
       isOutgoing: senderUid === ownerUid,
       senderId: senderUid.toString(),
-      groupedId: prev && prev.groupedId !== 0n ? prev.groupedId.toString() : undefined,
-      replyInfo: prev ? this.buildRestoredReplyInfo(prev.topicId, prev.replyToMsgId) : undefined,
+      groupedId: prev.groupedId !== 0n ? prev.groupedId.toString() : undefined,
+      replyInfo: this.buildRestoredReplyInfo(prev.topicId, prev.replyToMsgId),
       content: { text: { text: newWire } },
     };
     const ok = await this.decryptApiMessageAsync(msg, isRelayTarget
@@ -8686,6 +8767,10 @@ export class SpidergramDesktopRuntime {
   private handleRelayDelete(
     ownerUid: bigint, dialogId: bigint, wireIds: string[], senderUid: bigint, isContent: boolean,
   ): void {
+    if (this.v2.isUserExcludedSync(ownerUid, dialogId, senderUid) !== undefined
+      || this.auto.isUserExcluded(ownerUid, dialogId, senderUid) !== undefined) {
+      return;
+    }
     const gone: string[] = [];
     for (const wid of wireIds) {
       const record = this.archive.getSync(ownerUid, wid);

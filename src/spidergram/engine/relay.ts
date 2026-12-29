@@ -12,6 +12,7 @@ import type { SpiderAutoEngine } from './auto';
 import { fromBase64, toBase64, toHex } from '../core/bytes';
 import { DESKTOP_CAPS_LEVEL, type SpiderCapsStore } from '../core/caps';
 import { SPIDER_CONTROL, unwrapBytes, wrapBytes } from '../core/codec';
+import { parseAnnounce } from '../core/control';
 import { randomBytes, sha256 } from '../core/crypto';
 import {
   deriveRelayDeviceName, hideRelayItem, isHiddenRelayItem, LIVE_NO_TELEGRAM, LIVE_QUIET,
@@ -68,11 +69,15 @@ export interface RelayBoxTarget {
   readonly legacyKey?: SpiderChatKey;
 }
 
+export type RelayDeviceTrustState = 'self' | 'trusted' | 'pending' | 'rejected' | 'excluded' | 'unknown';
+
 export interface V2RelayBridge {
   listV2Dialogs(ownerUid: bigint): bigint[];
   relayBoxesForDialog(ownerUid: bigint, dialogId: bigint): V2RelayBox[];
   activeSendRelayBox(ownerUid: bigint, dialogId: bigint): V2RelayBox | undefined;
   getPinnedEd25519(ownerUid: bigint, dialogId: bigint, userId: bigint, deviceId: bigint): Uint8Array | undefined;
+  isV2Chat?(ownerUid: bigint, dialogId: bigint): boolean;
+  getDeviceTrustState?(ownerUid: bigint, dialogId: bigint, userId: bigint, deviceId: bigint): RelayDeviceTrustState;
   getOwnIdentityForRelay(ownerUid: bigint): { userId: bigint; deviceId: bigint; ed25519Priv: Uint8Array } | undefined;
   onControlV2(
     ownerUid: bigint,
@@ -155,6 +160,19 @@ const DEFAULT_HTTP_CLIENT: RelayHttpClient = {
   getBytes: relayHttpGetBytes,
 };
 
+const MAX_HELD_ITEMS_PER_CHAT = 64;
+const HELD_ITEM_TTL_MS = 24 * 3600_000;
+
+interface HeldRelayItem {
+  readonly hKey: string;
+  readonly key: RelayBoxTarget;
+  readonly seq: number;
+  readonly raw: Uint8Array;
+  readonly userId: bigint;
+  readonly deviceId: bigint;
+  readonly heldAtMs: number;
+}
+
 export class SpiderRelayEngine {
   private readonly backend: SecureStoreBackend;
   private readonly keyStore: SpiderKeyStore;
@@ -169,6 +187,7 @@ export class SpiderRelayEngine {
   private readonly wireToLocal = new Map<string, number>();
   private readonly handled = new Set<string>();
   private readonly inFlight = new Set<string>();
+  private readonly heldItemsByChat = new Map<string, HeldRelayItem[]>();
   private readonly announceSent = new Set<string>();
   private readonly inFlightControls = new Set<string>();
   private readonly forgottenAccounts = new Set<bigint>();
@@ -277,6 +296,7 @@ export class SpiderRelayEngine {
       for (const k of Array.from(this.wireToLocal.keys())) if (k.startsWith(uidPrefix)) this.wireToLocal.delete(k);
       for (const k of Array.from(this.handled)) if (k.startsWith(uidPrefix)) this.handled.delete(k);
       for (const k of Array.from(this.inFlight)) if (k.startsWith(uidPrefix)) this.inFlight.delete(k);
+      for (const k of Array.from(this.heldItemsByChat.keys())) if (k.startsWith(uidPrefix)) this.heldItemsByChat.delete(k);
       for (const k of Array.from(this.announceSent)) {
         if (k.startsWith(annA) || k.startsWith(annW)) this.announceSent.delete(k);
       }
@@ -1190,6 +1210,73 @@ export class SpiderRelayEngine {
     }
   }
 
+  private resolveDeviceTrustState(ownerUid: bigint, dialogId: bigint, userId: bigint, deviceId: bigint): RelayDeviceTrustState {
+    if (this.v2Bridge?.isV2Chat?.(ownerUid, dialogId) && this.v2Bridge.getDeviceTrustState) {
+      return this.v2Bridge.getDeviceTrustState(ownerUid, dialogId, userId, deviceId);
+    }
+    const id = this.autoEngine.getIdentity(ownerUid);
+    if (id && userId === ownerUid && deviceId === id.bundle.deviceId) return 'self';
+    if (this.autoEngine.isUserExcluded(ownerUid, dialogId, userId) !== undefined) return 'excluded';
+    const dk = `${userId}:${deviceId}`;
+    const trust = this.autoEngine.computeChatTrust(ownerUid, dialogId);
+    if (trust?.rejected.has(dk)) return 'rejected';
+    if (trust?.trusted.has(dk)) return 'trusted';
+    if (this.autoEngine.getPinnedDevice(dk)) return 'pending';
+    return 'unknown';
+  }
+
+  private holdItemForTrustDecision(
+    hKey: string,
+    key: RelayBoxTarget,
+    seq: number,
+    raw: Uint8Array,
+    userId: bigint,
+    deviceId: bigint,
+  ): void {
+    const chatKey = `${key.ownerUid}:${key.dialogId}`;
+    const nowMs = Date.now();
+    const list = (this.heldItemsByChat.get(chatKey) ?? [])
+      .filter((it) => nowMs - it.heldAtMs <= HELD_ITEM_TTL_MS);
+    if (!list.some((it) => it.hKey === hKey)) {
+      list.push({ hKey, key, seq, raw: raw.slice(), userId, deviceId, heldAtMs: nowMs });
+      while (list.length > MAX_HELD_ITEMS_PER_CHAT) {
+        list.shift();
+      }
+    }
+    this.heldItemsByChat.set(chatKey, list);
+  }
+
+  /** Replays held relay items from previously unknown/pending devices after a trust decision arrives (R5). */
+  async replayHeldItemsForChat(ownerUid: bigint, dialogId: bigint): Promise<void> {
+    if (!this.canPollAccount(ownerUid)) return;
+    const chatKey = `${ownerUid}:${dialogId}`;
+    const list = this.heldItemsByChat.get(chatKey);
+    if (!list || list.length === 0) return;
+    const nowMs = Date.now();
+    const stillHeld: HeldRelayItem[] = [];
+    const toProcess: HeldRelayItem[] = [];
+    for (const entry of list) {
+      if (nowMs - entry.heldAtMs > HELD_ITEM_TTL_MS) continue;
+      const trust = this.resolveDeviceTrustState(ownerUid, dialogId, entry.userId, entry.deviceId);
+      if (trust === 'rejected' || trust === 'excluded') {
+        this.markHandled(entry.hKey);
+      } else if (trust === 'self' || trust === 'trusted') {
+        toProcess.push(entry);
+      } else {
+        stillHeld.push(entry);
+      }
+    }
+    if (stillHeld.length > 0) {
+      this.heldItemsByChat.set(chatKey, stillHeld);
+    } else {
+      this.heldItemsByChat.delete(chatKey);
+    }
+    for (const entry of toProcess) {
+      if (!this.canPollAccount(ownerUid)) break;
+      await this.handleRawItem(entry.key, entry.seq, entry.raw).catch(() => undefined);
+    }
+  }
+
   private async handleRawItem(key: RelayBoxTarget, seq: number, raw: Uint8Array): Promise<boolean> {
     if (!this.canPollAccount(key.ownerUid)) return false;
     const hKey = `${key.ownerUid}:${key.boxHex}:${seq}`;
@@ -1207,11 +1294,51 @@ export class SpiderRelayEngine {
       return true;
     }
 
-    // Verify Ed25519 signature against pinned device key (checking both v2 store and v1 autoEngine)
+    const trust = this.resolveDeviceTrustState(key.ownerUid, key.dialogId, item.userId, item.deviceId);
+    if (trust === 'rejected' || trust === 'excluded') {
+      this.markHandled(hKey);
+      return true;
+    }
+
+    const isService = item.type === RELAY_TYPE_CONTROL || item.type === RELAY_TYPE_HELLO;
     const senderDk = `${item.userId}:${item.deviceId}`;
-    const pinnedEd = this.v2Bridge?.getPinnedEd25519(key.ownerUid, key.dialogId, item.userId, item.deviceId)
+    let pinnedEd = this.v2Bridge?.getPinnedEd25519(key.ownerUid, key.dialogId, item.userId, item.deviceId)
       ?? this.autoEngine.getPinnedDevice(senderDk)?.ed25519;
-    if (!pinnedEd || !verifyRelayItem(v2, key.relayKey, pinnedEd)) {
+
+    // Allow a brand-new unknown device to introduce itself via signed ANNOUNCE_V2 / v1 ANNOUNCE over relay
+    if (!pinnedEd && item.type === RELAY_TYPE_CONTROL && item.envelope.length >= 2 && item.envelope[0] === SPIDER_CONTROL) {
+      if (item.envelope[1] === TYPE_ANNOUNCE_V2) {
+        const ann = parseAnnounceV2(wrapBytes(item.envelope));
+        if (ann && ann.userId === item.userId && ann.deviceId === item.deviceId) {
+          pinnedEd = ann.ed25519Pub;
+        }
+      } else {
+        const annV1 = parseAnnounce(item.envelope);
+        if (annV1 && annV1.bundle.userId === item.userId && annV1.bundle.deviceId === item.deviceId) {
+          pinnedEd = annV1.bundle.ed25519;
+        }
+      }
+    }
+
+    if (trust === 'unknown' || trust === 'pending') {
+      if (!isService) {
+        // Hold non-service items from unknown/pending devices without marking handled (replayed after approval)
+        if (pinnedEd && !verifyRelayItem(v2, key.relayKey, pinnedEd)) {
+          this.markHandled(hKey);
+          return true;
+        }
+        this.holdItemForTrustDecision(hKey, key, seq, raw, item.userId, item.deviceId);
+        return true;
+      }
+      if (!pinnedEd || !verifyRelayItem(v2, key.relayKey, pinnedEd)) {
+        if (!pinnedEd && trust === 'unknown') {
+          this.holdItemForTrustDecision(hKey, key, seq, raw, item.userId, item.deviceId);
+        } else {
+          this.markHandled(hKey);
+        }
+        return true;
+      }
+    } else if (!pinnedEd || !verifyRelayItem(v2, key.relayKey, pinnedEd)) {
       this.markHandled(hKey);
       return true;
     }

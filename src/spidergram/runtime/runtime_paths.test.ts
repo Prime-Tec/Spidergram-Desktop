@@ -820,6 +820,7 @@ describe('Encrypted runtime path checks', () => {
     const delOnline = await rt.beforeCallApi('deleteMessages', [{
       chat: peerChat,
       messageIds: [406],
+      shouldDeleteForAll: true,
     }] as never);
     expect(delOnline.handled).toBe(false);
     await mailbox.settle();
@@ -847,6 +848,7 @@ describe('Encrypted runtime path checks', () => {
     const delOffline = await rt.beforeCallApi('deleteMessages', [{
       chat: peerChat,
       messageIds: [416],
+      shouldDeleteForAll: true,
     }] as never);
     expect(delOffline.handled).toBe(true);
     expect(mailbox.asked.some((r) => r.op === 'send')).toBe(true);
