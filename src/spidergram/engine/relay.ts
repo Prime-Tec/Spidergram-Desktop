@@ -109,13 +109,13 @@ export interface RelayDeliveredLive {
 }
 
 export interface RelayCallbacks {
-  onRelayMessage?(msg: RelayDeliveredMessage): void;
-  onRelayEdit?(ownerUid: bigint, dialogId: bigint, replyWireHex: string, newWire: string, item: RelayItem): void;
+  onRelayMessage?(msg: RelayDeliveredMessage): void | Promise<void>;
+  onRelayEdit?(ownerUid: bigint, dialogId: bigint, replyWireHex: string, newWire: string, item: RelayItem): void | Promise<void>;
   /** `isContent`: Telegram could not be asked to delete them, so its copies are hidden here. */
-  onRelayDelete?(ownerUid: bigint, dialogId: bigint, wireIds: string[], senderUid: bigint, isContent: boolean): void;
-  onRelayRead?(ownerUid: bigint, dialogId: bigint, wireIds: string[], readerUid: bigint, contentRead: boolean): void;
-  onRelayReaction?(ownerUid: bigint, dialogId: bigint, replyWireHex: string, senderUid: bigint, reactions: RelayReaction[]): void;
-  onRelayBoard?(ownerUid: bigint, dialogId: bigint, senderUid: bigint, date: number, envelope: Uint8Array): void;
+  onRelayDelete?(ownerUid: bigint, dialogId: bigint, wireIds: string[], senderUid: bigint, isContent: boolean): void | Promise<void>;
+  onRelayRead?(ownerUid: bigint, dialogId: bigint, wireIds: string[], readerUid: bigint, contentRead: boolean): void | Promise<void>;
+  onRelayReaction?(ownerUid: bigint, dialogId: bigint, replyWireHex: string, senderUid: bigint, reactions: RelayReaction[]): void | Promise<void>;
+  onRelayBoard?(ownerUid: bigint, dialogId: bigint, senderUid: bigint, date: number, envelope: Uint8Array): void | Promise<void>;
   onRelayLive?(live: RelayDeliveredLive): void;
   onStatusChanged?(status: RelayStatus): void;
 }
@@ -928,44 +928,51 @@ export class SpiderRelayEngine {
     }
 
     if (cursorsChanged) {
-      await this.persist();
+      await this.persist().catch(() => undefined);
     }
     return anyMore;
   }
 
-  private async handleRawItem(key: RelayBoxTarget, seq: number, raw: Uint8Array): Promise<boolean> {
-    const hKey = `${key.ownerUid}:${key.boxHex}:${seq}`;
-    if (this.handled.has(hKey)) return true;
+  private markHandled(hKey: string): void {
     this.handled.add(hKey);
     if (this.handled.size > 4000) {
       const first = this.handled.values().next().value;
       if (first) this.handled.delete(first);
     }
+  }
+
+  private async handleRawItem(key: RelayBoxTarget, seq: number, raw: Uint8Array): Promise<boolean> {
+    const hKey = `${key.ownerUid}:${key.boxHex}:${seq}`;
+    if (this.handled.has(hKey)) return true;
 
     const v2 = isHiddenRelayItem(raw) ? unhideRelayItem(raw, key.relayKey, key.itemKey) : raw;
-    if (!v2) return true;
+    if (!v2) {
+      this.markHandled(hKey);
+      return true;
+    }
     const item = parseRelayItem(v2);
-    if (!item) return true;
+    if (!item) {
+      this.markHandled(hKey);
+      return true;
+    }
 
     // Verify Ed25519 signature against pinned device key (checking both v2 store and v1 autoEngine)
     const senderDk = `${item.userId}:${item.deviceId}`;
     const pinnedEd = this.v2Bridge?.getPinnedEd25519(key.ownerUid, key.dialogId, item.userId, item.deviceId)
       ?? this.autoEngine.getPinnedDevice(senderDk)?.ed25519;
     if (!pinnedEd || !verifyRelayItem(v2, key.relayKey, pinnedEd)) {
+      this.markHandled(hKey);
       return true;
     }
 
-    if (item.type === RELAY_TYPE_HELLO) {
-      if (item.envelope.length >= 1) {
-        await this.capsStore.note(item.userId, item.deviceId, item.envelope[0], key.ownerUid);
-        this.v2Bridge?.onPeerCaps?.(key.ownerUid, key.dialogId, item.userId, item.deviceId, item.envelope[0]);
-      }
-      return true;
-    }
-
-    if (item.type === RELAY_TYPE_CONTROL) {
-      const wire = wrapBytes(item.envelope);
-      try {
+    try {
+      if (item.type === RELAY_TYPE_HELLO) {
+        if (item.envelope.length >= 1) {
+          await this.capsStore.note(item.userId, item.deviceId, item.envelope[0], key.ownerUid);
+          this.v2Bridge?.onPeerCaps?.(key.ownerUid, key.dialogId, item.userId, item.deviceId, item.envelope[0]);
+        }
+      } else if (item.type === RELAY_TYPE_CONTROL) {
+        const wire = wrapBytes(item.envelope);
         if (
           item.envelope.length >= 2
           && item.envelope[0] === SPIDER_CONTROL
@@ -979,68 +986,51 @@ export class SpiderRelayEngine {
         } else {
           await this.autoEngine.onControlMessage(key.ownerUid, key.dialogId, item.userId, wire, item.date);
         }
-      } catch {
-        this.handled.delete(hKey);
-        return false;
+      } else if (item.type === RELAY_TYPE_MESSAGE) {
+        const wire = wrapBytes(item.envelope);
+        const wid = wireIdHex(wire);
+        const localId = this.allocateLocalId(key.ownerUid, wid);
+        await this.callbacks.onRelayMessage?.({
+          ownerUid: key.ownerUid,
+          dialogId: key.dialogId,
+          key: key.legacyKey,
+          boxTarget: key,
+          localId,
+          wire,
+          wireId: wid,
+          item,
+          relayOnly: (item.flags & RELAY_FLAG_RELAY_ONLY) !== 0,
+        });
+      } else if (item.type === RELAY_TYPE_EDIT && item.replyWire) {
+        const newWire = wrapBytes(item.envelope);
+        await this.callbacks.onRelayEdit?.(key.ownerUid, key.dialogId, toHex(item.replyWire), newWire, item);
+      } else if (item.type === RELAY_TYPE_DELETE) {
+        const ids = splitWireIds(item.envelope);
+        if (ids.length > 0) {
+          await this.callbacks.onRelayDelete?.(
+            key.ownerUid, key.dialogId, ids, item.userId, (item.flags & RELAY_FLAG_CONTENT) !== 0,
+          );
+        }
+      } else if (item.type === RELAY_TYPE_READ) {
+        const ids = splitWireIds(item.envelope);
+        if (ids.length > 0) {
+          await this.callbacks.onRelayRead?.(
+            key.ownerUid, key.dialogId, ids, item.userId, (item.flags & RELAY_FLAG_CONTENT) !== 0,
+          );
+        }
+      } else if (item.type === RELAY_TYPE_REACTION && item.replyWire) {
+        const reacts = unpackRelayReactions(item.envelope);
+        if (reacts) {
+          await this.callbacks.onRelayReaction?.(key.ownerUid, key.dialogId, toHex(item.replyWire), item.userId, reacts);
+        }
+      } else if (item.type === RELAY_TYPE_BOARD) {
+        await this.callbacks.onRelayBoard?.(key.ownerUid, key.dialogId, item.userId, Number(item.date), item.envelope);
       }
-      return true;
+    } catch {
+      return false;
     }
 
-    if (item.type === RELAY_TYPE_MESSAGE) {
-      const wire = wrapBytes(item.envelope);
-      const wid = wireIdHex(wire);
-      const localId = this.allocateLocalId(key.ownerUid, wid);
-      this.callbacks.onRelayMessage?.({
-        ownerUid: key.ownerUid,
-        dialogId: key.dialogId,
-        key: key.legacyKey,
-        boxTarget: key,
-        localId,
-        wire,
-        wireId: wid,
-        item,
-        relayOnly: (item.flags & RELAY_FLAG_RELAY_ONLY) !== 0,
-      });
-      return true;
-    }
-
-    if (item.type === RELAY_TYPE_EDIT && item.replyWire) {
-      const newWire = wrapBytes(item.envelope);
-      this.callbacks.onRelayEdit?.(key.ownerUid, key.dialogId, toHex(item.replyWire), newWire, item);
-      return true;
-    }
-
-    if (item.type === RELAY_TYPE_DELETE) {
-      const ids = splitWireIds(item.envelope);
-      if (ids.length > 0) {
-        this.callbacks.onRelayDelete?.(
-          key.ownerUid, key.dialogId, ids, item.userId, (item.flags & RELAY_FLAG_CONTENT) !== 0,
-        );
-      }
-      return true;
-    }
-
-    if (item.type === RELAY_TYPE_READ) {
-      const ids = splitWireIds(item.envelope);
-      if (ids.length > 0) {
-        this.callbacks.onRelayRead?.(
-          key.ownerUid, key.dialogId, ids, item.userId, (item.flags & RELAY_FLAG_CONTENT) !== 0,
-        );
-      }
-      return true;
-    }
-
-    if (item.type === RELAY_TYPE_REACTION && item.replyWire) {
-      const reacts = unpackRelayReactions(item.envelope);
-      if (reacts) {
-        this.callbacks.onRelayReaction?.(key.ownerUid, key.dialogId, toHex(item.replyWire), item.userId, reacts);
-      }
-      return true;
-    }
-
-    if (item.type === RELAY_TYPE_BOARD) {
-      this.callbacks.onRelayBoard?.(key.ownerUid, key.dialogId, item.userId, Number(item.date), item.envelope);
-    }
+    this.markHandled(hKey);
     return true;
   }
 }

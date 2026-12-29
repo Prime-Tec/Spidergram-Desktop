@@ -558,6 +558,8 @@ export class SpidergramDesktopRuntime {
   private readonly chatAnchors = new Map<string, Array<{ id: number; date: number }>>();
   /** Map "ownerUid:wireId" -> assigned Web A message ID (fractional anchorId + k/1e6 for relay messages) */
   private readonly relayWireToUiId = new Map<string, number>();
+  /** "ownerUid:wireId" already shown from the backup channel (prevents duplicates on re-read) */
+  private readonly shownRelayWires = new Set<string>();
   private relayFractionalSeq = 1;
   /** Decrypted blob URLs cache */
   private readonly decryptedMediaCache = new Map<string, { blob: Blob; mimeType: string }>();
@@ -656,12 +658,10 @@ export class SpidergramDesktopRuntime {
     this.auto.setOnMutated(onLocalStoreMutated);
 
     this.relay = new SpiderRelayEngine(this.store, this.keyStore, this.auto, this.capsStore, {
-      onRelayMessage: (msg) => {
-        void this.handleRelayMessage(msg);
-      },
-      onRelayEdit: (ownerUid, dialogId, replyWireHex, newWire, item) => {
-        void this.handleRelayEdit(ownerUid, dialogId, replyWireHex, newWire, item.userId, Number(item.date));
-      },
+      onRelayMessage: (msg) => this.handleRelayMessage(msg),
+      onRelayEdit: (ownerUid, dialogId, replyWireHex, newWire, item) => (
+        this.handleRelayEdit(ownerUid, dialogId, replyWireHex, newWire, item.userId, Number(item.date))
+      ),
       onRelayDelete: (ownerUid, dialogId, wireIds, senderUid, isContent) => {
         this.handleRelayDelete(ownerUid, dialogId, wireIds, senderUid, isContent);
       },
@@ -1538,6 +1538,7 @@ export class SpidergramDesktopRuntime {
     this.msgToWireId.clear();
     this.telegramWireToMsgId.clear();
     this.relayWireToUiId.clear();
+    this.shownRelayWires.clear();
     this.decryptedMediaCache.clear();
     this.notifyUi();
     if (errors.length > 0) throw errors[0];
@@ -7679,8 +7680,9 @@ export class SpidergramDesktopRuntime {
   }
 
   private async handleRelayMessage(delivered: RelayDeliveredMessage): Promise<void> {
-    // Deduplicate against already received Telegram message
-    if (this.telegramWireToMsgId.has(`${delivered.ownerUid}:${delivered.wireId}`)) {
+    const wireScope = `${delivered.ownerUid}:${delivered.wireId}`;
+    // Deduplicate against already received Telegram or already shown relay message
+    if (this.telegramWireToMsgId.has(wireScope) || this.shownRelayWires.has(wireScope)) {
       return;
     }
     const webChatId = this.resolveWebChatId(delivered.ownerUid, delivered.dialogId);
@@ -7714,6 +7716,11 @@ export class SpidergramDesktopRuntime {
       this.reportArchiveError(delivered.ownerUid, 'markRelayPlaced', err);
     });
 
+    this.shownRelayWires.add(wireScope);
+    if (this.shownRelayWires.size > 4000) {
+      const oldest = this.shownRelayWires.values().next().value;
+      if (oldest) this.shownRelayWires.delete(oldest);
+    }
     this.emitUpdate?.({
       '@type': 'newMessage',
       chatId: webChatId,

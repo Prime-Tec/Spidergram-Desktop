@@ -269,3 +269,129 @@ describe('Key persistence on write failures', () => {
     expect(bob.keyStore.byKeyId(BOB, nextKey.keyId)).toBeDefined();
   });
 });
+
+describe('Mailbox batch handling and mid-batch errors', () => {
+  const ALICE = 951_001n;
+  const BOB = 951_002n;
+  const aliceChat = makeDmChat(ALICE);
+  const bobChat = makeDmChat(BOB);
+
+  let mailbox: Mailbox;
+  let aliceFiles: Map<string, string>;
+  let bobFiles: Map<string, string>;
+  let aliceArchive: FaultyArchiveBackend;
+  let bobArchive: FaultyArchiveBackend;
+  let alice: SpidergramDesktopRuntime;
+  let bob: SpidergramDesktopRuntime;
+  let bobNewMessages: Array<{ id: number; text: string }>;
+
+  beforeEach(async () => {
+    vi.stubGlobal('self', globalThis);
+    mailbox = new Mailbox();
+    aliceFiles = new Map();
+    bobFiles = new Map();
+    aliceArchive = new FaultyArchiveBackend();
+    bobArchive = new FaultyArchiveBackend();
+    bobNewMessages = [];
+
+    const makeRt = async (
+      uid: bigint,
+      peerChat: ApiChat,
+      files: Map<string, string>,
+      archive: FaultyArchiveBackend,
+      onUpdate?: (u: Record<string, unknown>) => void,
+    ) => {
+      const rt = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+        store: makeFaultyStore(files, { failSaves: false }),
+        archiveBackend: archive,
+        relayHttpClient: mailbox.http,
+      });
+      rt.registerUpdateEmitter((u) => onUpdate?.(u as unknown as Record<string, unknown>));
+      rt.registerRawApiCaller((async () => ({ id: 100 })) as never);
+      rt.setCurrentUser(uid.toString());
+      rt.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' });
+      await rt.ensureLoaded();
+      await rt.v2.ensureAccountLoaded(uid);
+      rt.v2.noteServerTime(now());
+      rt.onWorkerUpdate({ '@type': 'updateChat', id: peerChat.id, chat: peerChat });
+      return rt;
+    };
+
+    alice = await makeRt(ALICE, bobChat, aliceFiles, aliceArchive);
+    bob = await makeRt(BOB, aliceChat, bobFiles, bobArchive, (u) => {
+      if (u['@type'] === 'newMessage') {
+        const m = u.message as ApiMessage | undefined;
+        if (m?.content.text?.text) {
+          bobNewMessages.push({ id: m.id, text: m.content.text.text });
+        }
+      }
+    });
+
+    // Establish v2 session between Alice and Bob
+    await alice.v2.initFreshV2Chat(ALICE, BOB, false);
+    await bob.v2.initFreshV2Chat(BOB, ALICE, false);
+    const aSent: string[] = [];
+    alice.registerRawApiCaller((async (fn: string, ...args: unknown[]) => {
+      if (fn === 'sendMessage') {
+        const p = args[0] as { text?: string };
+        if (p?.text) aSent.push(p.text);
+        return { id: aSent.length + 10 };
+      }
+      return undefined;
+    }) as never);
+    const aAnn = await alice.v2.sendAnnounceV2(ALICE, BOB, true);
+    const bAnn = await bob.v2.sendAnnounceV2(BOB, ALICE, true);
+    await alice.v2.onControlV2(ALICE, BOB, BOB, bAnn!, now(), false);
+    await bob.v2.onControlV2(BOB, ALICE, ALICE, aAnn!, now(), false);
+    for (const w of aSent.filter((t) => t !== aAnn)) {
+      await bob.v2.onControlV2(BOB, ALICE, ALICE, w, now(), false);
+    }
+    expect(bob.v2.hasSendableV2EpochSync(BOB, ALICE)).toBe(true);
+    // Drain any initial control items from the mailbox before starting message batch test
+    await bob.relay.pollDialogForKeys(BOB, ALICE);
+    bobNewMessages.length = 0;
+  });
+
+  afterEach(async () => {
+    alice.relay.stop();
+    bob.relay.stop();
+    await alice.v2.shutdownAll();
+    await bob.v2.shutdownAll();
+  });
+
+  it('marks mailbox items handled only after processing and retries after a mid-batch error without duplicating shown messages', async () => {
+    // Alice sends 3 messages offline via the backup channel into Bob's mailbox
+    alice.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateBroken' });
+    for (const body of ['Первое из ящика', 'Второе из ящика', 'Третье из ящика']) {
+      const res = await alice.beforeCallApi('sendMessage', [{ chat: bobChat, text: body }] as never);
+      expect(res.handled).toBe(true);
+    }
+
+    // Fail Bob's disk commit ONLY on the 2nd message in the 3-item batch
+    let recvCommitsSeen = 0;
+    const origCommit = bobArchive.commitV2Atomic.bind(bobArchive);
+    vi.spyOn(bobArchive, 'commitV2Atomic').mockImplementation(async (uid, plan) => {
+      if (plan.stage === 'recv_commit' || plan.stage === 'recv_archive_fallback') {
+        recvCommitsSeen++;
+        if (recvCommitsSeen === 2) {
+          throw new Error('simulated mid-batch disk failure on item 2');
+        }
+      }
+      return origCommit(uid, plan);
+    });
+
+    // Poll 1: item 1 succeeds and is shown; item 2 fails mid-batch
+    await bob.relay.pollDialogForKeys(BOB, ALICE);
+    expect(bobNewMessages.map((m) => m.text)).toEqual(['Первое из ящика']);
+
+    // Even if cursor was not saved and the server replays items 1..3 from the start,
+    // item 1 must NOT be shown twice, while items 2 and 3 are read and shown once.
+    (bob.relay as unknown as { cursors: Map<string, number> }).cursors.clear();
+    await bob.relay.pollDialogForKeys(BOB, ALICE);
+    expect(bobNewMessages.map((m) => m.text)).toEqual([
+      'Первое из ящика',
+      'Второе из ящика',
+      'Третье из ящика',
+    ]);
+  });
+});
