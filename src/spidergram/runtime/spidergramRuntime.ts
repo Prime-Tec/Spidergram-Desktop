@@ -6412,7 +6412,7 @@ export class SpidergramDesktopRuntime {
         this.dialogToWebChat.set(`${this.currentUserId}:${dialogId}`, chat.id);
         if (dialogId > 0n) {
           this.circle.meetUser(dialogId);
-        } else if (chat.isCreator || chat.adminRights) {
+        } else if (chat.isOwner || chat.adminRights) {
           this.knownAdminDialogs.add(dialogId);
         } else {
           this.knownAdminDialogs.delete(dialogId);
@@ -8694,7 +8694,7 @@ export class SpidergramDesktopRuntime {
     if (userId === ownerUid) {
       const webChatId = this.resolveWebChatId(ownerUid, dialogId);
       const chat = this.knownPeers.get(webChatId) as ApiChat | undefined;
-      return Boolean(chat && (chat.isCreator || chat.adminRights));
+      return Boolean(chat && (chat.isOwner || chat.adminRights));
     }
     return false;
   }
