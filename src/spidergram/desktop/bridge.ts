@@ -105,11 +105,23 @@ export interface RelayHttpResult {
   dateUnix?: number;
 }
 
+const FETCH_RELAY_TIMEOUT_MS = 30_000;
+
+async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_RELAY_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function relayHttpPost(url: string, bodyJson: string): Promise<RelayHttpResult> {
   if (isTauriRuntime()) {
     return tauriInvoke<RelayHttpResult>('spider_relay_post', { url, bodyJson });
   }
-  const resp = await fetch(url, {
+  const resp = await fetchWithTimeout(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: bodyJson,
@@ -124,7 +136,7 @@ export async function relayHttpPutBytes(url: string, data: Uint8Array): Promise<
   if (isTauriRuntime()) {
     return tauriInvoke<number>('spider_relay_put_bytes', { url, dataB64: toBase64(data) });
   }
-  const resp = await fetch(url, {
+  const resp = await fetchWithTimeout(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/octet-stream' },
     body: new Blob([data.slice().buffer]),
@@ -137,7 +149,7 @@ export async function relayHttpGetBytes(url: string): Promise<Uint8Array> {
     const b64 = await tauriInvoke<string>('spider_relay_get_bytes', { url });
     return fromBase64(b64);
   }
-  const resp = await fetch(url, { method: 'POST' });
+  const resp = await fetchWithTimeout(url, { method: 'POST' });
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}`);
   }

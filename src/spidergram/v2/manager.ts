@@ -72,6 +72,10 @@ const CATCHUP_CONTINUATION_DELAY_MS = 1200;
 const CATCHUP_MAX_HOLD_SECONDS = 7 * 86400;
 const MAX_CATCHUP_TOTAL_PAGES_PER_DIALOG = 2000;
 const MAX_CATCHUP_TRANSIENT_RETRIES = 6;
+const CATCHUP_REQUEST_TIMEOUT_MS = 20_000;
+const CATCHUP_RETRY_BASE_MS = 15_000;
+const CATCHUP_RETRY_MAX_MS = 5 * 60_000;
+const UNKNOWN_EPOCH_RETRY_MAX = 4;
 const SEARCH_EPOCH_MAX_PAGES = 10;
 const SEARCH_EPOCH_WINDOW_BACK_SEC = 7 * 86400;
 const SYNC_FRESHNESS_MAX_SEC = 1800;
@@ -293,6 +297,10 @@ class AccountRuntime {
   readonly lastAutoEpochRefreshFailMs = new Map<string, number>();
   /** Tracks per-dialog syncGeneration for which Phase 1 top sweep has already completed. */
   readonly catchupTopSweptGen = new Map<string, number>();
+  catchupRetryTimer?: ReturnType<typeof setTimeout>;
+  catchupRetryAttempt = 0;
+  readonly unknownEpochRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly unknownEpochRetryAttempts = new Map<string, number>();
 
   syncGeneration = 1;
   syncEpochStartedAtSec = 0;
@@ -356,6 +364,9 @@ export class SpiderV2Manager {
   private readonly initPromises = new Map<bigint, Promise<AccountRuntime>>();
   private readonly lockProvider: AccountLockProvider;
   private crashHook?: V2StoreCrashHook;
+  private catchupRequestTimeoutMs = CATCHUP_REQUEST_TIMEOUT_MS;
+  private catchupRetryBaseMs = CATCHUP_RETRY_BASE_MS;
+  private catchupMaxTransientRetries = MAX_CATCHUP_TRANSIENT_RETRIES;
 
   // Server-anchored monotonic clock
   private anchoredServerTimeSec = 0;
@@ -517,6 +528,16 @@ export class SpiderV2Manager {
     for (const rt of this.runtimes.values()) {
       rt.store.setCrashHook(hook);
     }
+  }
+
+  setCatchupTimingsForTest(opts: {
+    requestTimeoutMs?: number;
+    retryDelayMs?: number;
+    transientRetries?: number;
+  }): void {
+    if (opts.requestTimeoutMs !== undefined) this.catchupRequestTimeoutMs = Math.max(10, opts.requestTimeoutMs);
+    if (opts.retryDelayMs !== undefined) this.catchupRetryBaseMs = Math.max(10, opts.retryDelayMs);
+    if (opts.transientRetries !== undefined) this.catchupMaxTransientRetries = Math.max(0, opts.transientRetries);
   }
 
   storeFor(ownerUid: bigint): SpiderV2Store | undefined {
@@ -1255,6 +1276,11 @@ export class SpiderV2Manager {
     rt.telegramSyncedMonoSec = 0;
     rt.telegramCatchupRunning = false;
     rt.telegramCatchupPromise = undefined;
+    if (rt.catchupRetryTimer !== undefined) {
+      clearTimeout(rt.catchupRetryTimer);
+      rt.catchupRetryTimer = undefined;
+    }
+    rt.catchupRetryAttempt = 0;
     rt.relaySynced = false;
     rt.relaySyncedGen = 0;
     rt.relaySyncedAtSec = 0;
@@ -1412,13 +1438,17 @@ export class SpiderV2Manager {
         // Resolve peer before paging: PERMANENT skips & clears cursor, TRANSIENT retries and preserves cursor/pre-keys.
         if (this.transport.ensureDialogPeerResolved) {
           let peerStatus: V2PeerResolveResult = 'TRANSIENT';
-          for (let peerTry = 0; peerTry <= MAX_CATCHUP_TRANSIENT_RETRIES; peerTry++) {
+          for (let peerTry = 0; peerTry <= this.catchupMaxTransientRetries; peerTry++) {
             if (!rt.isActiveLeader() || rt.syncGeneration !== gen) return;
-            peerStatus = await this.transport.ensureDialogPeerResolved(rt.ownerUid, dialogId);
+            peerStatus = await withTimeout(
+              this.transport.ensureDialogPeerResolved(rt.ownerUid, dialogId).catch(() => 'TRANSIENT' as const),
+              this.catchupRequestTimeoutMs,
+              () => 'TRANSIENT' as const,
+            );
             if (peerStatus !== 'TRANSIENT') break;
             if (this.transport.isTelegramConnected && !this.transport.isTelegramConnected()) break;
-            if (peerTry < MAX_CATCHUP_TRANSIENT_RETRIES) {
-              await sleepMs(transientRetryDelayMs(undefined, peerTry + 1));
+            if (peerTry < this.catchupMaxTransientRetries) {
+              await sleepMs(Math.min(transientRetryDelayMs(undefined, peerTry + 1), this.catchupRetryBaseMs));
             }
           }
           if (peerStatus === 'PERMANENT') {
@@ -1453,10 +1483,18 @@ export class SpiderV2Manager {
         while (!dialogDone) {
           if (!rt.isActiveLeader() || rt.syncGeneration !== gen) return;
           const reqOffsetId = phase === 'TOP' ? topOffsetId : downOffsetId;
-          const res = await this.transport.fetchDialogHistoryPage(rt.ownerUid, dialogId, {
-            offsetId: reqOffsetId,
-            limit: CATCHUP_PAGE_SIZE,
-          });
+          const res = await withTimeout(
+            this.transport.fetchDialogHistoryPage(rt.ownerUid, dialogId, {
+              offsetId: reqOffsetId,
+              limit: CATCHUP_PAGE_SIZE,
+            }).catch((err: unknown): V2HistoryPageResult => ({
+              ok: false,
+              errorCode: 0,
+              errorText: err instanceof Error ? err.message : String(err),
+            })),
+            this.catchupRequestTimeoutMs,
+            (): V2HistoryPageResult => ({ ok: false, errorCode: 0, errorText: 'TIMEOUT' }),
+          );
           if (!res.ok) {
             if (classifyCatchupError(res.errorCode, res.errorText) === 'PERMANENT') {
               await rt.store.deleteMeta(cursorKey);
@@ -1464,10 +1502,10 @@ export class SpiderV2Manager {
               dialogDone = true;
               break;
             }
-            if (retries < MAX_CATCHUP_TRANSIENT_RETRIES
+            if (retries < this.catchupMaxTransientRetries
               && (!this.transport.isTelegramConnected || this.transport.isTelegramConnected())) {
               retries++;
-              const delayMs = transientRetryDelayMs(res.errorText, retries);
+              const delayMs = Math.min(transientRetryDelayMs(res.errorText, retries), this.catchupRetryBaseMs);
               await sleepMs(delayMs);
               continue;
             }
@@ -1603,7 +1641,14 @@ export class SpiderV2Manager {
         if (transientAborted) break;
       }
 
-      if (transientAborted || !rt.isActiveLeader() || rt.syncGeneration !== gen) {
+      if (!rt.isActiveLeader() || rt.syncGeneration !== gen) {
+        return;
+      }
+
+      if (transientAborted) {
+        rt.telegramCatchupRunning = false;
+        await this.runSafePartialMaintenanceIfDue(rt);
+        this.scheduleCatchupRetry(rt, sinceUnix, gen);
         return;
       }
 
@@ -1618,6 +1663,11 @@ export class SpiderV2Manager {
         return;
       }
 
+      rt.catchupRetryAttempt = 0;
+      if (rt.catchupRetryTimer !== undefined) {
+        clearTimeout(rt.catchupRetryTimer);
+        rt.catchupRetryTimer = undefined;
+      }
       const now = this.serverNowSeconds();
       const mono = monotonicSec();
       if (rt.syncGeneration === gen) {
@@ -1634,6 +1684,25 @@ export class SpiderV2Manager {
       }
       resolveCatchup();
     }
+  }
+
+  private scheduleCatchupRetry(rt: AccountRuntime, sinceUnix: number, gen: number): void {
+    if (!rt.isActiveLeader() || rt.syncGeneration !== gen) return;
+    if (this.transport.isTelegramConnected && !this.transport.isTelegramConnected()) return;
+    if (rt.catchupRetryTimer !== undefined) {
+      clearTimeout(rt.catchupRetryTimer);
+      rt.catchupRetryTimer = undefined;
+    }
+    const shift = Math.min(rt.catchupRetryAttempt, 5);
+    const delayMs = Math.min(CATCHUP_RETRY_MAX_MS, this.catchupRetryBaseMs * (2 ** shift));
+    rt.catchupRetryAttempt++;
+    rt.catchupRetryTimer = setTimeout(() => {
+      rt.catchupRetryTimer = undefined;
+      if (rt.isActiveLeader() && rt.syncGeneration === gen
+        && (!this.transport.isTelegramConnected || this.transport.isTelegramConnected())) {
+        void this.runTelegramControlCatchup(rt, sinceUnix, gen);
+      }
+    }, delayMs);
   }
 
   private async processHistoryPageControls(rt: AccountRuntime, dialogId: bigint, msgs: readonly V2HistoryMessage[]): Promise<void> {
@@ -2786,24 +2855,51 @@ export class SpiderV2Manager {
     if (!rt.isActiveLeader()) return;
     const wCid = wireChatId(rt.ownerUid, dialogId);
     const hasEp = () => rt.engine.chat(wCid).epochs.has(epHex);
+    const searchKey = `${dialogId}:${epHex}`;
+    let hadTimeoutOrTransient = false;
 
-    // 1. Poll relay mailboxes for this dialog
-    await this.transport.pollDialogRelayForKeys(rt.ownerUid, dialogId).catch(() => undefined);
+    // 1. Poll relay mailboxes for this dialog with a bounded timeout so a stuck relay never stalls Telegram search
+    const relayOutcome = await withTimeout(
+      this.transport.pollDialogRelayForKeys(rt.ownerUid, dialogId).then(() => 'OK' as const, () => 'ERR' as const),
+      this.catchupRequestTimeoutMs,
+      () => 'TIMEOUT' as const,
+    );
+    if (relayOutcome !== 'OK') hadTimeoutOrTransient = true;
     if (hasEp() || rt.forgotten) return;
 
-    // 2. Paginate Telegram history anchored near msgDate
+    // 2. Paginate Telegram history anchored near msgDate (bounded per-request timeout)
     if (this.transport.fetchDialogHistoryPage) {
       const peerRes: V2PeerResolveResult = this.transport.ensureDialogPeerResolved
-        ? await this.transport.ensureDialogPeerResolved(rt.ownerUid, dialogId)
+        ? await withTimeout(
+          this.transport.ensureDialogPeerResolved(rt.ownerUid, dialogId).catch(() => 'TRANSIENT' as const),
+          this.catchupRequestTimeoutMs,
+          () => 'TRANSIENT' as const,
+        )
         : 'OK';
-      if (peerRes === 'OK') {
+      if (peerRes === 'TRANSIENT') {
+        hadTimeoutOrTransient = true;
+      } else if (peerRes === 'OK') {
         let offsetId = 0;
         for (let page = 0; page < SEARCH_EPOCH_MAX_PAGES; page++) {
           if (hasEp() || !rt.isActiveLeader()) return;
-          const res = await this.transport.fetchDialogHistoryPage(rt.ownerUid, dialogId, page === 0 && msgDate > 0
-            ? { offsetDate: msgDate + 300, addOffset: -10, limit: CATCHUP_PAGE_SIZE }
-            : { offsetId, limit: CATCHUP_PAGE_SIZE });
-          if (!res.ok || !res.messages || res.messages.length === 0) break;
+          const res = await withTimeout(
+            this.transport.fetchDialogHistoryPage(rt.ownerUid, dialogId, page === 0 && msgDate > 0
+              ? { offsetDate: msgDate + 300, addOffset: -10, limit: CATCHUP_PAGE_SIZE }
+              : { offsetId, limit: CATCHUP_PAGE_SIZE }).catch((err: unknown): V2HistoryPageResult => ({
+              ok: false,
+              errorCode: 0,
+              errorText: err instanceof Error ? err.message : String(err),
+            })),
+            this.catchupRequestTimeoutMs,
+            (): V2HistoryPageResult => ({ ok: false, errorCode: 0, errorText: 'TIMEOUT' }),
+          );
+          if (!res.ok) {
+            if (classifyCatchupError(res.errorCode, res.errorText) === 'TRANSIENT') {
+              hadTimeoutOrTransient = true;
+            }
+            break;
+          }
+          if (!res.messages || res.messages.length === 0) break;
           await this.processHistoryPageControls(rt, dialogId, res.messages);
           if (hasEp()) return;
 
@@ -2824,7 +2920,23 @@ export class SpiderV2Manager {
 
     if (hasEp() || !rt.isActiveLeader()) return;
 
-    // 3. Rate-limited NEED_EPOCH announce (never for ancient >30d history)
+    // 3. Schedule bounded retry when relay or Telegram timed out / failed transiently
+    if (hadTimeoutOrTransient) {
+      const attempt = rt.unknownEpochRetryAttempts.get(searchKey) ?? 0;
+      if (attempt < UNKNOWN_EPOCH_RETRY_MAX && !rt.unknownEpochRetryTimers.has(searchKey)) {
+        rt.unknownEpochRetryAttempts.set(searchKey, attempt + 1);
+        const delayMs = Math.min(CATCHUP_RETRY_MAX_MS, this.catchupRetryBaseMs * (2 ** Math.min(attempt, 4)));
+        const timer = setTimeout(() => {
+          rt.unknownEpochRetryTimers.delete(searchKey);
+          if (rt.isActiveLeader() && !hasEp()) {
+            void this.searchEpochKeyBeforeAsking(rt, dialogId, epHex, msgDate);
+          }
+        }, delayMs);
+        rt.unknownEpochRetryTimers.set(searchKey, timer);
+      }
+    }
+
+    // 4. Rate-limited NEED_EPOCH announce (never for ancient >30d history)
     const now = this.serverNowSeconds();
     if (msgDate > 0 && now - msgDate > 30 * 86400) return;
     const dKey = dialogId.toString();
@@ -2837,6 +2949,13 @@ export class SpiderV2Manager {
   private async onEpochInstalled(rt: AccountRuntime, dialogId: bigint, epochId: Uint8Array): Promise<void> {
     if (!rt.isActiveLeader()) return;
     const epHex = toHex(epochId);
+    const retryKey = `${dialogId}:${epHex}`;
+    const pendingTimer = rt.unknownEpochRetryTimers.get(retryKey);
+    if (pendingTimer !== undefined) {
+      clearTimeout(pendingTimer);
+      rt.unknownEpochRetryTimers.delete(retryKey);
+    }
+    rt.unknownEpochRetryAttempts.delete(retryKey);
     const pending = await rt.store.takePendingWiresForEpoch(dialogId, epHex);
     if (pending.length === 0) return;
 
@@ -3108,6 +3227,13 @@ export class SpiderV2Manager {
     rt.forgotten = true;
     for (const timer of rt.scheduledEpochRefresh.values()) clearTimeout(timer);
     rt.scheduledEpochRefresh.clear();
+    if (rt.catchupRetryTimer !== undefined) {
+      clearTimeout(rt.catchupRetryTimer);
+      rt.catchupRetryTimer = undefined;
+    }
+    for (const timer of rt.unknownEpochRetryTimers.values()) clearTimeout(timer);
+    rt.unknownEpochRetryTimers.clear();
+    rt.unknownEpochRetryAttempts.clear();
     rt.syncGeneration++;
     rt.telegramSynced = false;
     rt.relaySynced = false;
@@ -3137,6 +3263,13 @@ export class SpiderV2Manager {
     for (const rt of Array.from(this.runtimes.values())) {
       for (const timer of rt.scheduledEpochRefresh.values()) clearTimeout(timer);
       rt.scheduledEpochRefresh.clear();
+      if (rt.catchupRetryTimer !== undefined) {
+        clearTimeout(rt.catchupRetryTimer);
+        rt.catchupRetryTimer = undefined;
+      }
+      for (const timer of rt.unknownEpochRetryTimers.values()) clearTimeout(timer);
+      rt.unknownEpochRetryTimers.clear();
+      rt.unknownEpochRetryAttempts.clear();
       await rt.drainQueue();
       await rt.lock.release();
     }
@@ -3166,6 +3299,16 @@ function monotonicSec(): number {
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutP = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(onTimeout()), ms);
+  });
+  return Promise.race([promise, timeoutP]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
 }
 
 function isCatchupHoldDeadlineExceeded(nowSec: number, startedAtSec: number, totalPages: number): boolean {

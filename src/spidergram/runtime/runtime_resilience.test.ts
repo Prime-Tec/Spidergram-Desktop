@@ -1155,3 +1155,199 @@ describe('Single v2 device announcement in mailbox', () => {
     expect(countAnnounceV2InMailbox(win3)).toBe(1);
   });
 });
+
+describe('Key catch-up timeouts and automatic retries', () => {
+  const ALICE = 956_001n;
+  const BOB = 956_002n;
+  const aliceChat = makeDmChat(ALICE);
+  const bobChat = makeDmChat(BOB);
+
+  let mailbox: Mailbox;
+  let aliceArchive: FaultyArchiveBackend;
+  let bobArchive: FaultyArchiveBackend;
+  let alice: SpidergramDesktopRuntime;
+  let bob: SpidergramDesktopRuntime;
+  let aliceSent: string[];
+  let bobUpdates: Array<Record<string, unknown>>;
+
+  beforeEach(async () => {
+    vi.stubGlobal('self', globalThis);
+    mailbox = new Mailbox();
+    aliceArchive = new FaultyArchiveBackend();
+    bobArchive = new FaultyArchiveBackend();
+    aliceSent = [];
+    bobUpdates = [];
+
+    const makeRt = async (
+      uid: bigint,
+      peerChat: ApiChat,
+      archive: FaultyArchiveBackend,
+      onSend?: (text: string) => void,
+      onUpdate?: (u: Record<string, unknown>) => void,
+    ) => {
+      const rt = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+        store: makeFaultyStore(new Map(), { failSaves: false }),
+        archiveBackend: archive,
+        relayHttpClient: mailbox.http,
+      });
+      rt.registerUpdateEmitter((u) => onUpdate?.(u as unknown as Record<string, unknown>));
+      rt.registerRawApiCaller((async (fn: string, ...args: unknown[]) => {
+        if (fn === 'sendMessage') {
+          const p = args[0] as { text?: string };
+          if (p?.text) onSend?.(p.text);
+          return { id: 400 };
+        }
+        return undefined;
+      }) as never);
+      rt.setCurrentUser(uid.toString());
+      rt.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateReady' });
+      await rt.ensureLoaded();
+      await rt.v2.ensureAccountLoaded(uid);
+      rt.v2.noteServerTime(now());
+      rt.onWorkerUpdate({ '@type': 'updateChat', id: peerChat.id, chat: peerChat });
+      return rt;
+    };
+
+    alice = await makeRt(ALICE, bobChat, aliceArchive, (t) => aliceSent.push(t));
+    bob = await makeRt(BOB, aliceChat, bobArchive, undefined, (u) => bobUpdates.push(u));
+
+    await alice.v2.initFreshV2Chat(ALICE, BOB, false);
+    await bob.v2.initFreshV2Chat(BOB, ALICE, false);
+    const aAnn = await alice.v2.sendAnnounceV2(ALICE, BOB, true);
+    const bAnn = await bob.v2.sendAnnounceV2(BOB, ALICE, true);
+    await alice.v2.onControlV2(ALICE, BOB, BOB, bAnn!, now(), false);
+    await bob.v2.onControlV2(BOB, ALICE, ALICE, aAnn!, now(), false);
+    for (const w of aliceSent.filter((t) => t !== aAnn)) {
+      await bob.v2.onControlV2(BOB, ALICE, ALICE, w, now(), false);
+    }
+    expect(bob.v2.hasSendableV2EpochSync(BOB, ALICE)).toBe(true);
+  });
+
+  afterEach(async () => {
+    alice.relay.stop();
+    bob.relay.stop();
+    await alice.v2.shutdownAll();
+    await bob.v2.shutdownAll();
+  });
+
+  it('bounds wait when Telegram hangs during catch-up, does not block sends, and retries automatically', async () => {
+    const v2Any = bob.v2 as unknown as {
+      setCatchupTimingsForTest?: (t: { requestTimeoutMs?: number; retryDelayMs?: number; transientRetries?: number }) => void;
+    };
+    v2Any.setCatchupTimingsForTest?.({ requestTimeoutMs: 80, retryDelayMs: 60, transientRetries: 1 });
+
+    // Alice rotates epoch while Bob is offline
+    aliceSent.length = 0;
+    expect(await alice.v2.rotateEpoch(ALICE, BOB, true)).toBe(true);
+    const newEpochHex = alice.v2.relayBoxesForDialogSync(ALICE, BOB)[0].epochHex;
+    const keyWire = aliceSent[0];
+    expect(keyWire).toBeTruthy();
+
+    // First 2 fetchMessages calls hang forever; 3rd call (retry) returns Alice's KEYS_V2
+    let fetchCalls = 0;
+    bob.registerRawApiCaller((async (fn: string) => {
+      if (fn === 'fetchMessages') {
+        fetchCalls++;
+        if (fetchCalls <= 2) {
+          return new Promise(() => undefined); // never resolves
+        }
+        return {
+          messages: [{
+            id: 901,
+            chatId: aliceChat.id,
+            senderId: ALICE.toString(),
+            isOutgoing: false,
+            date: now(),
+            content: { text: { text: keyWire } },
+          }],
+        };
+      }
+      return { id: 902 };
+    }) as never);
+
+    // Simulate >1h offline gap so onTelegramSynced runs Telegram control catch-up
+    bob.v2.setTestClockOffsetSeconds(7200);
+    bob.v2.onTelegramDisconnected(BOB);
+    const catchupPromise = bob.v2.onTelegramSynced(BOB);
+
+    // While catch-up is waiting on hung Telegram, regular encrypted send MUST NOT be blocked
+    const quickSend = await Promise.race([
+      bob.beforeCallApi('sendMessage', [{ chat: aliceChat, text: 'Не заблокировано догонкой' }] as never),
+      new Promise<string>((r) => setTimeout(() => r('BLOCKED'), 300)),
+    ]);
+    expect(quickSend).not.toBe('BLOCKED');
+
+    // First catch-up pass must finish promptly via timeout (not hang forever)
+    const firstDone = await Promise.race([
+      catchupPromise.then(() => 'DONE'),
+      new Promise<string>((r) => setTimeout(() => r('HUNG'), 800)),
+    ]);
+    expect(firstDone).toBe('DONE');
+
+    // Automatic retry must pick up Alice's KEYS_V2 once Telegram starts answering
+    await vi.waitFor(() => {
+      expect(bob.v2.relayBoxesForDialogSync(BOB, ALICE).some((b) => b.epochHex === newEpochHex)).toBe(true);
+    }, { timeout: 1500 });
+  });
+
+  it('bounds wait when the relay server hangs during missing-key search and still recovers via Telegram and retries', async () => {
+    const v2Any = bob.v2 as unknown as {
+      setCatchupTimingsForTest?: (t: { requestTimeoutMs?: number; retryDelayMs?: number; transientRetries?: number }) => void;
+    };
+    v2Any.setCatchupTimingsForTest?.({ requestTimeoutMs: 80, retryDelayMs: 60, transientRetries: 1 });
+    const relayAny = bob.relay as unknown as { setRequestTimeoutForTest?: (ms: number) => void };
+    relayAny.setRequestTimeoutForTest?.(80);
+
+    // Alice rotates to a new epoch and encrypts a message under it
+    aliceSent.length = 0;
+    expect(await alice.v2.rotateEpoch(ALICE, BOB, true)).toBe(true);
+    const keyWire = aliceSent[0];
+    const sendPre = await alice.beforeCallApi('sendMessage', [{ chat: bobChat, text: 'Раскрылось после таймаута реле' }] as never);
+    expect(sendPre.handled).toBe(false);
+    const msgWire = ((sendPre as { handled: false; args: [{ text: string }] }).args[0]).text;
+
+    // Make relay HTTP hang forever; Telegram hangs on 1st search, then answers on retry
+    mailbox.onAsk = () => new Promise(() => undefined);
+    let tgSearchCalls = 0;
+    bob.registerRawApiCaller((async (fn: string) => {
+      if (fn === 'fetchMessages') {
+        tgSearchCalls++;
+        if (tgSearchCalls === 1) {
+          return new Promise(() => undefined); // hung Telegram on first attempt
+        }
+        return {
+          messages: [{
+            id: 920,
+            chatId: aliceChat.id,
+            senderId: ALICE.toString(),
+            isOutgoing: false,
+            date: now(),
+            content: { text: { text: keyWire } },
+          }],
+        };
+      }
+      return { id: 921 };
+    }) as never);
+
+    // Message arrives with unknown epoch -> triggers searchEpochKeyBeforeAsking
+    bobUpdates.length = 0;
+    await bob.decryptApiMessageAsync({
+      id: 925,
+      chatId: aliceChat.id,
+      senderId: ALICE.toString(),
+      isOutgoing: false,
+      date: now(),
+      content: { text: { text: msgWire } },
+    });
+
+    // Despite hung relay + hung first Telegram search, retry must recover key and open message
+    await vi.waitFor(() => {
+      const opened = bobUpdates.find((u) => (
+        u['@type'] === 'updateMessage'
+        && u.id === 925
+        && (u.message as ApiMessage | undefined)?.content?.text?.text === 'Раскрылось после таймаута реле'
+      ));
+      expect(opened).toBeDefined();
+    }, { timeout: 1500 });
+  });
+});

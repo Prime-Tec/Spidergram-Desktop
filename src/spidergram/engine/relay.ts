@@ -51,6 +51,7 @@ export const RELAY_MAX_BOXES = 24;
 export const RELAY_KEYS_PER_CHAT = 2;
 export const RELAY_CHUNK_MAX = 2 * 1024 * 1024;
 export const RELAY_MAX_FAILURES = 3;
+export const RELAY_REQUEST_TIMEOUT_MS = 20_000;
 
 const RELAY_STATE_SLOT = 'spider_relay_v1';
 const RELAY_V2_OUTBOX_SLOT = 'spider_relay_v2_outbox_v1';
@@ -192,6 +193,7 @@ export class SpiderRelayEngine {
   private telegramConnected = true;
   private windowFocused = true;
   private sweepNow = true;
+  private requestTimeoutMs = RELAY_REQUEST_TIMEOUT_MS;
 
   constructor(
     backend: SecureStoreBackend,
@@ -217,6 +219,20 @@ export class SpiderRelayEngine {
 
   setWriteGuard(guard?: (ownerUid: bigint) => boolean): void {
     this.writeGuard = guard;
+  }
+
+  setRequestTimeoutForTest(ms: number): void {
+    this.requestTimeoutMs = Math.max(10, ms);
+  }
+
+  private postWithTimeout(bodyJson: string): Promise<{ status: number; body: string; dateUnix?: number }> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutP = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('relay request timeout')), this.requestTimeoutMs);
+    });
+    return Promise.race([this.http.post(this.url, bodyJson), timeoutP]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
   }
 
   private canPollAccount(ownerUid: bigint): boolean {
@@ -925,7 +941,7 @@ export class SpiderRelayEngine {
       k: toBase64(k.relayKey),
       after: this.cursors.get(`${k.ownerUid}:${k.boxHex}`) ?? 0,
     }));
-    const res = await this.http.post(this.url, JSON.stringify({ op: 'poll', boxes: reqBoxes }));
+    const res = await this.postWithTimeout(JSON.stringify({ op: 'poll', boxes: reqBoxes }));
     if (res.dateUnix) this.v2Bridge?.onServerTime(res.dateUnix);
     if (res.status !== 200) {
       throw new Error(`relay poll HTTP ${res.status}`);
