@@ -55,6 +55,7 @@ import {
   type V2RecvResult,
   type V2RotateResult,
   type V2SendResult,
+  V2_NOT_SAVED,
 } from './engine';
 import { AccountCoreLock, defaultAccountLockProvider, type AccountLockProvider } from './lock';
 import { SpiderV2Store, type V2ArchiveWriteContext, type V2StoreCrashHook } from './store';
@@ -1909,6 +1910,7 @@ export class SpiderV2Manager {
     let pruneV1 = false;
     let preKeyExpired = false;
     let needAdminRefresh = false;
+    let notSaved = false;
     let sendableEpochSeq = 0;
     let installedEpochId: Uint8Array | undefined;
     let shown: string | undefined;
@@ -1936,6 +1938,10 @@ export class SpiderV2Manager {
           return;
         }
         const res = rt.engine.onAnnounceV2(wCid, wire, dm);
+        if (res.reason === V2_NOT_SAVED) {
+          notSaved = true;
+          return;
+        }
         await this.flushOrReload(rt);
         if (!res.accepted) {
           if (res.reason === 'ed25519_pin_mismatch') {
@@ -1976,6 +1982,10 @@ export class SpiderV2Manager {
         const isAdminOrSelf = dm || v.userId === ownerUid
           || Boolean(this.transport.isGroupAdmin?.(ownerUid, dialogId, v.userId));
         const res = rt.engine.onVouchV2(wCid, wire, isAdminOrSelf);
+        if (res.reason === V2_NOT_SAVED) {
+          notSaved = true;
+          return;
+        }
         await this.flushOrReload(rt);
         if (!res.accepted) {
           if (!dm && !isAdminOrSelf && !adminsKnown && res.reason === 'untrusted_voucher') {
@@ -2000,6 +2010,10 @@ export class SpiderV2Manager {
           : `⛔ Spidergram: отклонено устройство: ${v.targetUserId.toString()}.`;
       } else if (type === TYPE_MEMBERS_V2) {
         const res = rt.engine.onMembersV2(wCid, wire);
+        if (res.reason === V2_NOT_SAVED) {
+          notSaved = true;
+          return;
+        }
         await this.flushOrReload(rt);
         if (!res.accepted) {
           shown = '⚠️ Spidergram: служебное сообщение не прошло проверку подписи и проигнорировано';
@@ -2010,6 +2024,10 @@ export class SpiderV2Manager {
         shown = '🔑 Spidergram: обновлён список устройств чата';
       } else if (type === TYPE_KEYS_V2) {
         const res = rt.engine.onKeysV2(wCid, wire, allowTofu);
+        if (res.reason === V2_NOT_SAVED) {
+          notSaved = true;
+          return;
+        }
         await this.flushOrReload(rt);
         if (res.accepted) {
           epochInstalled = true;
@@ -2050,6 +2068,12 @@ export class SpiderV2Manager {
       }
     });
 
+    if (notSaved) {
+      if (fromRelay) {
+        throw new Error('key packet could not be saved');
+      }
+      return '🔑 Spidergram: ключ чата обновлён';
+    }
     if (pruneV1) {
       await this.keyStore.pruneAllForV2Chat(ownerUid, dialogId);
     }

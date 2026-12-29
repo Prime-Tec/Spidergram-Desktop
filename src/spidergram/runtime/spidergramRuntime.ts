@@ -775,7 +775,7 @@ export class SpidergramDesktopRuntime {
         return undefined;
       },
       onControlV2: async (ownerUid, dialogId, senderId, wire, date, sourceRelayKey) => {
-        await this.v2.onControlV2(ownerUid, dialogId, senderId, wire, date, false, sourceRelayKey);
+        await this.v2.onControlV2(ownerUid, dialogId, senderId, wire, date, true, sourceRelayKey);
       },
       onServerTime: (serverSec) => this.v2.noteServerTime(serverSec),
       onPollFinished: (ownerUid, cleanComplete) => this.v2.onRelayPollFinished(ownerUid, cleanComplete),
@@ -6804,7 +6804,7 @@ export class SpidergramDesktopRuntime {
             controlLabel: label,
           });
           if (this.v2.isLeader(ownerUid)) {
-            await this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false);
+            await this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false).catch(() => undefined);
           } else {
             await this.passToLeader(ownerUid, { ...msg, content: { text: { text: rawText } } });
           }
@@ -6959,7 +6959,7 @@ export class SpidergramDesktopRuntime {
           isControl: true,
           controlLabel: label,
         });
-        await this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false);
+        await this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false).catch(() => undefined);
         return true;
       }
       return this.decryptApiMessageInPlace(msg, relayInfo);

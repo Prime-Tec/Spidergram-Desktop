@@ -117,6 +117,7 @@ export const V2_UPGRADE_GRACE_SECONDS = 7n * 86400n;
 export const SILENT_DEVICE_PATIENCE_SECONDS = 10n * 86400n;
 export const MAX_ROTATIONS_PER_DAY = 8;
 export const MAX_CLOCK_SKEW_SECONDS = 600n;
+export const V2_NOT_SAVED = 'not_saved';
 
 export const KEY_KIND_SKIPPED = 1;
 export const KEY_KIND_PENDING_ARCHIVE = 2;
@@ -1018,9 +1019,11 @@ export class SpiderV2Engine {
       const needsEpochFlag = (ann.flags & ANNOUNCE_FLAG_NEED_EPOCH) !== 0;
       const needRot = existing.trusted && (needsEpochFlag || !this.isInActiveEpoch(st, ann.userId, ann.deviceId, now));
       if (upgraded || needRot) {
-        this.commitOrClearChat(chatId, 'announce_update', 'NORMAL', [
+        if (!this.commitOrClearChat(chatId, 'announce_update', 'NORMAL', [
           { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
-        ]);
+        ])) {
+          return { accepted: false, reason: V2_NOT_SAVED, needRotation: false, preKeyExpired: false };
+        }
       }
       return { accepted: true, reason: 'updated', needRotation: needRot, preKeyExpired: false };
     }
@@ -1042,9 +1045,11 @@ export class SpiderV2Engine {
       firstSeenAt: now,
     };
     st.knownDevices.set(k, fresh);
-    this.commitOrClearChat(chatId, 'announce_new', 'NORMAL', [
+    if (!this.commitOrClearChat(chatId, 'announce_new', 'NORMAL', [
       { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
-    ]);
+    ])) {
+      return { accepted: false, reason: V2_NOT_SAVED, needRotation: false, preKeyExpired: false };
+    }
     return { accepted: true, reason: 'new_device', needRotation: fresh.trusted, preKeyExpired: false };
   }
 
@@ -1076,17 +1081,21 @@ export class SpiderV2Engine {
       target.trusted = true;
       target.rejected = false;
       target.rejectedAt = 0n;
-      this.commitOrClearChat(chatId, 'vouch_approve', 'NORMAL', [
+      if (!this.commitOrClearChat(chatId, 'vouch_approve', 'NORMAL', [
         { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
-      ]);
+      ])) {
+        return { accepted: false, reason: V2_NOT_SAVED, needRotation: false, preKeyExpired: false };
+      }
       return { accepted: true, reason: 'approved', needRotation: true, preKeyExpired: false };
     }
     target.trusted = false;
     target.rejected = true;
     target.rejectedAt = this.clock();
-    this.commitOrClearChat(chatId, 'vouch_reject', 'NORMAL', [
+    if (!this.commitOrClearChat(chatId, 'vouch_reject', 'NORMAL', [
       { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
-    ]);
+    ])) {
+      return { accepted: false, reason: V2_NOT_SAVED, needRotation: false, preKeyExpired: false };
+    }
     return { accepted: true, reason: 'rejected', needRotation: true, preKeyExpired: false };
   }
 
@@ -1140,9 +1149,11 @@ export class SpiderV2Engine {
       }
     }
     st.pendingMembers.set(toHex(pkt.membersHash), pkt.members);
-    this.commitOrClearChat(chatId, 'members_buffer', 'NORMAL', [
+    if (!this.commitOrClearChat(chatId, 'members_buffer', 'NORMAL', [
       { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
-    ]);
+    ])) {
+      return { accepted: false, reason: V2_NOT_SAVED, needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
+    }
     return { accepted: true, reason: 'buffered', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
   }
 
@@ -1455,9 +1466,11 @@ export class SpiderV2Engine {
     }
     installEpochLocked(st, ep, now);
     st.pendingMembers.delete(toHex(pkt.membersHash));
-    this.commitOrClearChat(chatId, 'epoch_install', 'NORMAL', [
+    if (!this.commitOrClearChat(chatId, 'epoch_install', 'NORMAL', [
       { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
-    ]);
+    ])) {
+      return { accepted: false, reason: V2_NOT_SAVED, needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
+    }
     return { accepted: true, reason: 'installed', needRotation: hasUnconfirmed, preKeyExpired: false, epochId: pkt.epochId };
   }
 

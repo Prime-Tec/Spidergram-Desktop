@@ -881,20 +881,27 @@ export class SpiderRelayEngine {
       const cKey = `${key.ownerUid}:${key.boxHex}`;
       let cursor = this.cursors.get(cKey) ?? 0;
 
-      if (typeof boxResp.upto === 'number' && boxResp.upto > cursor) {
-        cursor = boxResp.upto;
-        cursorsChanged = true;
-      }
-
       if (boxResp.items && boxResp.items.length > 0) {
         this.lastActivitySec = Math.floor(Date.now() / 1000);
+        let boxFailed = false;
         for (const entry of boxResp.items) {
+          const ok = await this.handleRawItem(key, entry.s, fromBase64(entry.d));
+          if (!ok) {
+            boxFailed = true;
+            break;
+          }
           if (entry.s > cursor) {
             cursor = entry.s;
             cursorsChanged = true;
           }
-          await this.handleRawItem(key, entry.s, fromBase64(entry.d));
         }
+        if (!boxFailed && typeof boxResp.upto === 'number' && boxResp.upto > cursor) {
+          cursor = boxResp.upto;
+          cursorsChanged = true;
+        }
+      } else if (typeof boxResp.upto === 'number' && boxResp.upto > cursor) {
+        cursor = boxResp.upto;
+        cursorsChanged = true;
       }
 
       if (typeof boxResp.last === 'number' && boxResp.last > cursor && (!boxResp.items || boxResp.items.length === 0)) {
@@ -926,9 +933,9 @@ export class SpiderRelayEngine {
     return anyMore;
   }
 
-  private async handleRawItem(key: RelayBoxTarget, seq: number, raw: Uint8Array): Promise<void> {
+  private async handleRawItem(key: RelayBoxTarget, seq: number, raw: Uint8Array): Promise<boolean> {
     const hKey = `${key.ownerUid}:${key.boxHex}:${seq}`;
-    if (this.handled.has(hKey)) return;
+    if (this.handled.has(hKey)) return true;
     this.handled.add(hKey);
     if (this.handled.size > 4000) {
       const first = this.handled.values().next().value;
@@ -936,16 +943,16 @@ export class SpiderRelayEngine {
     }
 
     const v2 = isHiddenRelayItem(raw) ? unhideRelayItem(raw, key.relayKey, key.itemKey) : raw;
-    if (!v2) return;
+    if (!v2) return true;
     const item = parseRelayItem(v2);
-    if (!item) return;
+    if (!item) return true;
 
     // Verify Ed25519 signature against pinned device key (checking both v2 store and v1 autoEngine)
     const senderDk = `${item.userId}:${item.deviceId}`;
     const pinnedEd = this.v2Bridge?.getPinnedEd25519(key.ownerUid, key.dialogId, item.userId, item.deviceId)
       ?? this.autoEngine.getPinnedDevice(senderDk)?.ed25519;
     if (!pinnedEd || !verifyRelayItem(v2, key.relayKey, pinnedEd)) {
-      return;
+      return true;
     }
 
     if (item.type === RELAY_TYPE_HELLO) {
@@ -953,25 +960,30 @@ export class SpiderRelayEngine {
         await this.capsStore.note(item.userId, item.deviceId, item.envelope[0], key.ownerUid);
         this.v2Bridge?.onPeerCaps?.(key.ownerUid, key.dialogId, item.userId, item.deviceId, item.envelope[0]);
       }
-      return;
+      return true;
     }
 
     if (item.type === RELAY_TYPE_CONTROL) {
       const wire = wrapBytes(item.envelope);
-      if (
-        item.envelope.length >= 2
-        && item.envelope[0] === SPIDER_CONTROL
-        && (item.envelope[1] === TYPE_ANNOUNCE_V2
-          || item.envelope[1] === TYPE_KEYS_V2
-          || item.envelope[1] === TYPE_VOUCH_V2
-          || item.envelope[1] === TYPE_MEMBERS_V2)
-        && this.v2Bridge
-      ) {
-        await this.v2Bridge.onControlV2(key.ownerUid, key.dialogId, item.userId, wire, Number(item.date), key.relayKey);
-      } else {
-        await this.autoEngine.onControlMessage(key.ownerUid, key.dialogId, item.userId, wire, item.date);
+      try {
+        if (
+          item.envelope.length >= 2
+          && item.envelope[0] === SPIDER_CONTROL
+          && (item.envelope[1] === TYPE_ANNOUNCE_V2
+            || item.envelope[1] === TYPE_KEYS_V2
+            || item.envelope[1] === TYPE_VOUCH_V2
+            || item.envelope[1] === TYPE_MEMBERS_V2)
+          && this.v2Bridge
+        ) {
+          await this.v2Bridge.onControlV2(key.ownerUid, key.dialogId, item.userId, wire, Number(item.date), key.relayKey);
+        } else {
+          await this.autoEngine.onControlMessage(key.ownerUid, key.dialogId, item.userId, wire, item.date);
+        }
+      } catch {
+        this.handled.delete(hKey);
+        return false;
       }
-      return;
+      return true;
     }
 
     if (item.type === RELAY_TYPE_MESSAGE) {
@@ -989,13 +1001,13 @@ export class SpiderRelayEngine {
         item,
         relayOnly: (item.flags & RELAY_FLAG_RELAY_ONLY) !== 0,
       });
-      return;
+      return true;
     }
 
     if (item.type === RELAY_TYPE_EDIT && item.replyWire) {
       const newWire = wrapBytes(item.envelope);
       this.callbacks.onRelayEdit?.(key.ownerUid, key.dialogId, toHex(item.replyWire), newWire, item);
-      return;
+      return true;
     }
 
     if (item.type === RELAY_TYPE_DELETE) {
@@ -1005,7 +1017,7 @@ export class SpiderRelayEngine {
           key.ownerUid, key.dialogId, ids, item.userId, (item.flags & RELAY_FLAG_CONTENT) !== 0,
         );
       }
-      return;
+      return true;
     }
 
     if (item.type === RELAY_TYPE_READ) {
@@ -1015,7 +1027,7 @@ export class SpiderRelayEngine {
           key.ownerUid, key.dialogId, ids, item.userId, (item.flags & RELAY_FLAG_CONTENT) !== 0,
         );
       }
-      return;
+      return true;
     }
 
     if (item.type === RELAY_TYPE_REACTION && item.replyWire) {
@@ -1023,12 +1035,13 @@ export class SpiderRelayEngine {
       if (reacts) {
         this.callbacks.onRelayReaction?.(key.ownerUid, key.dialogId, toHex(item.replyWire), item.userId, reacts);
       }
-      return;
+      return true;
     }
 
     if (item.type === RELAY_TYPE_BOARD) {
       this.callbacks.onRelayBoard?.(key.ownerUid, key.dialogId, item.userId, Number(item.date), item.envelope);
     }
+    return true;
   }
 }
 
