@@ -26,6 +26,7 @@ import type {
   ApiSticker,
   ApiUpdate,
   ApiUser,
+  ApiUserFullInfo,
   ApiVideo,
 } from '../../api/types';
 import { ApiMediaFormat, ApiMessageEntityTypes, MAIN_THREAD_ID } from '../../api/types';
@@ -128,6 +129,7 @@ import {
   packBody,
   packMediaDescriptor,
   type SpiderExtras,
+  type SpiderForward,
   type SpiderLaterTag,
   type SpiderMediaDescriptor,
   type SpiderPart,
@@ -257,6 +259,7 @@ import {
   webChatIdToSpiderDialogId,
 } from '../engine';
 import {
+  ANONYMOUS_FORWARD_NAME,
   apiEntitiesToTl,
   applyQuoteToReplyInfo,
   buildApiPollFromSpider,
@@ -332,6 +335,14 @@ function messageKey(msg: Pick<ApiMessage, 'chatId' | 'id' | 'isScheduled'>): str
 function isChatMessageNumber(msg: Pick<ApiMessage, 'id' | 'isScheduled'>): boolean {
   return Number.isInteger(msg.id) && msg.id > 0 && !msg.isScheduled;
 }
+
+export interface SpiderPeerLookup {
+  getUser: (id: string) => ApiUser | undefined;
+  getUserFullInfo: (id: string) => ApiUserFullInfo | undefined;
+  getChat: (id: string) => ApiChat | undefined;
+}
+
+const FORWARD_FULL_USER_TIMEOUT_MS = 2_000;
 
 export interface SpiderMessageMeta {
   encrypted: boolean;
@@ -546,6 +557,12 @@ export class SpidergramDesktopRuntime {
   private readonly mediaDescriptorByMsgKey = new Map<string, SpiderMediaDescriptor>();
   /** Map webChatId -> cached ApiPeer (accessHash etc.) for sending control messages & relay lookups */
   private readonly knownPeers = new Map<string, ApiPeer>();
+  /** Map userId -> cached ApiUser for forward author name & accessHash lookups */
+  private readonly knownUsers = new Map<string, ApiUser>();
+  /** Map userId -> complete UserFull forward-link privacy status */
+  private readonly knownUserFullInfo = new Map<string, { privateForwardName?: string }>();
+  /** Optional fallback lookup into Web A global store (populated from IndexedDB cache on cold start) */
+  private peerLookup: SpiderPeerLookup | undefined;
   /** Map webChatId -> isChannel */
   private readonly dialogToWebChat = new Map<string, string>();
   /** Map "ownerUid:wireId" -> Telegram message id (for deduplication with relay) */
@@ -854,6 +871,10 @@ export class SpidergramDesktopRuntime {
 
   registerUpdateEmitter(emitter: UpdateEmitter): void {
     this.emitUpdate = emitter;
+  }
+
+  registerPeerLookup(lookup: SpiderPeerLookup | undefined): void {
+    this.peerLookup = lookup;
   }
 
   subscribeUi(listener: UiListener): () => void {
@@ -1596,6 +1617,8 @@ export class SpidergramDesktopRuntime {
     this.relayWireToUiId.clear();
     this.shownRelayWires.clear();
     this.inFlightRelayWires.clear();
+    this.knownUsers.clear();
+    this.knownUserFullInfo.clear();
     this.notifyUi();
     if (errors.length > 0) throw errors[0];
   }
@@ -3195,6 +3218,7 @@ export class SpidergramDesktopRuntime {
         scheduledAt?: number;
         noAuthors?: boolean;
         noCaptions?: boolean;
+        privateForwardName?: string;
       }];
       if (params?.fromChat && this.isChatNoCopyProtected(params.fromChat.id)) {
         // Honor SpiderNoCopy: forbid forwarding from protected private chats
@@ -4028,6 +4052,269 @@ export class SpidergramDesktopRuntime {
     };
   }
 
+  private getKnownUser(id: string): ApiUser | undefined {
+    return this.knownUsers.get(id) ?? this.peerLookup?.getUser(id);
+  }
+
+  private getKnownChatByWebId(webId: string): ApiChat | undefined {
+    const peer = this.knownPeers.get(webId);
+    if (peer && 'title' in peer) return peer;
+    return this.peerLookup?.getChat(webId);
+  }
+
+  private resolveUserDisplayName(uidStr: string, fromChat: ApiChat): string {
+    const user = this.getKnownUser(uidStr);
+    if (user) {
+      if (user.type === 'userTypeDeleted') return 'Удалённый аккаунт';
+      const full = `${user.firstName || ''} ${user.lastName || ''}`.trim();
+      if (full) return full;
+      if (user.phoneNumber) {
+        return user.phoneNumber.startsWith('+') ? user.phoneNumber : `+${user.phoneNumber}`;
+      }
+      if (user.usernames?.[0]?.username) return user.usernames[0].username;
+    }
+    if (uidStr === this.currentUserId.toString() && this.currentUserDisplayName) {
+      return this.currentUserDisplayName;
+    }
+    const chat = (fromChat.id === uidStr ? fromChat : undefined) ?? this.getKnownChatByWebId(uidStr);
+    if (chat?.title) return chat.title;
+    return '';
+  }
+
+  private resolveChatDisplayTitle(dialogId: bigint, fromChat: ApiChat): string {
+    if (safeToSpiderDialogId(fromChat.id) === dialogId && fromChat.title) {
+      return fromChat.title;
+    }
+    const candidates = new Set<string>();
+    const mapped = this.dialogToWebChat.get(`${this.currentUserId}:${dialogId}`);
+    if (mapped) candidates.add(mapped);
+    candidates.add(dialogId.toString());
+    candidates.add(spiderDialogIdToWebChatId(dialogId, true));
+    for (const cid of candidates) {
+      const chat = this.getKnownChatByWebId(cid);
+      if (chat?.title) return chat.title;
+    }
+    return '';
+  }
+
+  private getKnownUserForwardPrivacy(
+    uidStr: string,
+  ): { status: 'known_private'; privateForwardName: string } | { status: 'known_open' } | { status: 'unknown' } {
+    const cached = this.knownUserFullInfo.get(uidStr);
+    if (cached) {
+      if (cached.privateForwardName) {
+        return { status: 'known_private', privateForwardName: cached.privateForwardName };
+      }
+      return { status: 'known_open' };
+    }
+    const fromGlobal = this.peerLookup?.getUserFullInfo(uidStr);
+    if (fromGlobal) {
+      if (fromGlobal.privateForwardName) {
+        return { status: 'known_private', privateForwardName: fromGlobal.privateForwardName };
+      }
+      // `common_chats_count` is a required non-optional TL field of `userFull`, so its presence
+      // proves a full `UserFull` response was loaded rather than a partial local patch.
+      if (typeof fromGlobal.commonChatsCount === 'number') {
+        return { status: 'known_open' };
+      }
+    }
+    return { status: 'unknown' };
+  }
+
+  private async tryFetchUserFullPrivacy(uidStr: string, fromChat: ApiChat): Promise<void> {
+    if (!this.rawCallApi || !this.telegramConnected) return;
+    const knownUser = this.getKnownUser(uidStr);
+    const knownChat = (fromChat.id === uidStr ? fromChat : undefined) ?? this.getKnownChatByWebId(uidStr);
+    const accessHash = knownUser?.accessHash ?? knownChat?.accessHash;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const req = this.rawCallApi('fetchFullUser', {
+        id: uidStr,
+        accessHash,
+      }) as Promise<{ user?: ApiUser; fullInfo?: ApiUserFullInfo } | undefined>;
+      const res = await Promise.race([
+        req.catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), FORWARD_FULL_USER_TIMEOUT_MS);
+        }),
+      ]);
+      if (res?.user) this.processUserObject(res.user);
+      if (res?.fullInfo) {
+        this.processUserFullInfo(res.user?.id ?? uidStr, res.fullInfo, true);
+      }
+    } catch {
+      // Ignore network errors: unknown privacy falls back to omitting user ID
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  private resolveForwardPeer(
+    ownerUid: bigint,
+    dialogId: bigint,
+    isChannelPost: boolean,
+  ): { webId: string; known: boolean } {
+    if (dialogId > 0n) {
+      const webId = dialogId.toString();
+      const known = Boolean(this.getKnownUser(webId) || this.getKnownChatByWebId(webId));
+      return { webId, known };
+    }
+    const basicId = dialogId.toString();
+    if (this.getKnownChatByWebId(basicId)) {
+      return { webId: basicId, known: true };
+    }
+    const chanId = spiderDialogIdToWebChatId(dialogId, true);
+    if (this.getKnownChatByWebId(chanId)) {
+      return { webId: chanId, known: true };
+    }
+    const mapped = this.dialogToWebChat.get(`${ownerUid}:${dialogId}`);
+    if (mapped && this.getKnownChatByWebId(mapped)) {
+      return { webId: mapped, known: true };
+    }
+    return { webId: isChannelPost ? chanId : (mapped ?? chanId), known: false };
+  }
+
+  private async buildOutgoingForwardHeader(params: {
+    msg: ApiMessage;
+    fromChat: ApiChat;
+    fromDialogId: bigint;
+    toDialogId: bigint;
+    toWireChat: bigint;
+    noAuthors: boolean;
+    privateForwardNameParam?: string;
+    attemptedFullFetch: Set<string>;
+  }): Promise<SpiderForward> {
+    const {
+      msg, fromChat, fromDialogId, toDialogId, toWireChat, noAuthors, privateForwardNameParam, attemptedFullFetch,
+    } = params;
+    const isToSaved = toDialogId === this.currentUserId && fromDialogId !== this.currentUserId;
+    const savedPeer = isToSaved ? fromDialogId : 0n;
+    const savedId = isToSaved && Number.isInteger(msg.id) && msg.id > 0 ? msg.id : 0;
+
+    if (noAuthors) {
+      return {
+        fromId: 0n,
+        fromName: '',
+        date: 0,
+        channelPost: 0,
+        postAuthor: '',
+        target: toWireChat,
+        savedPeer,
+        savedId,
+      };
+    }
+
+    let fromId = 0n;
+    let fromName = '';
+    let date = 0;
+    let channelPost = 0;
+    let postAuthor = '';
+
+    const old = msg.forwardInfo;
+    if (old) {
+      const oldWebId = old.fromId || (old.isChannelPost ? old.fromChatId : undefined);
+      fromId = oldWebId ? safeToSpiderDialogId(oldWebId) : 0n;
+      fromName = old.hiddenUserName || '';
+      date = old.date || msg.date || Math.floor(Date.now() / 1000);
+      channelPost = old.channelPostId && old.channelPostId > 0
+        ? old.channelPostId
+        : (old.isChannelPost && old.fromMessageId && old.fromMessageId > 0 ? old.fromMessageId : 0);
+      postAuthor = old.postAuthorTitle || '';
+    } else {
+      if (msg.senderId) {
+        fromId = safeToSpiderDialogId(msg.senderId);
+      } else if (fromChat.type === 'chatTypeChannel') {
+        fromId = fromDialogId;
+      } else if (msg.isOutgoing) {
+        fromId = this.currentUserId;
+      } else {
+        fromId = fromDialogId;
+      }
+      date = msg.date || Math.floor(Date.now() / 1000);
+      if (fromChat.type === 'chatTypeChannel' && Number.isInteger(msg.id) && msg.id > 0) {
+        channelPost = msg.id;
+      }
+    }
+
+    if (fromId > 0n) {
+      const uidStr = fromId.toString();
+      let resolvedName = this.resolveUserDisplayName(uidStr, fromChat) || fromName;
+      if (fromId === fromDialogId && privateForwardNameParam) {
+        fromId = 0n;
+        fromName = privateForwardNameParam;
+      } else {
+        let privacy = this.getKnownUserForwardPrivacy(uidStr);
+        if (privacy.status === 'unknown' && fromId !== this.currentUserId && !attemptedFullFetch.has(uidStr)) {
+          attemptedFullFetch.add(uidStr);
+          await this.tryFetchUserFullPrivacy(uidStr, fromChat);
+          privacy = this.getKnownUserForwardPrivacy(uidStr);
+          resolvedName = this.resolveUserDisplayName(uidStr, fromChat) || fromName;
+        }
+        if (privacy.status === 'known_private') {
+          fromId = 0n;
+          fromName = privacy.privateForwardName;
+        } else if (privacy.status === 'known_open' || fromId === this.currentUserId) {
+          fromName = resolvedName;
+        } else {
+          // Unknown forward-link privacy for another user: omit their user ID so restricted links never leak.
+          fromId = 0n;
+          fromName = resolvedName || ANONYMOUS_FORWARD_NAME;
+        }
+      }
+    } else if (fromId < 0n) {
+      const chatTitle = this.resolveChatDisplayTitle(fromId, fromChat);
+      if (chatTitle) fromName = chatTitle;
+    }
+
+    if (fromId !== 0n && !fromName && date === 0) {
+      date = msg.date || Math.floor(Date.now() / 1000);
+    }
+
+    return {
+      fromId,
+      fromName,
+      date,
+      channelPost,
+      postAuthor,
+      target: toWireChat,
+      savedPeer,
+      savedId,
+    };
+  }
+
+  private emitOutgoingRelayForwardMessage(params: {
+    chat: ApiChat;
+    wire: string;
+    nowSec: number;
+    threadId: bigint;
+    objectId?: Uint8Array;
+    objectSize?: number;
+  }): void {
+    const { chat, wire, nowSec, threadId, objectId, objectSize } = params;
+    const wid = wireIdHex(wire);
+    const uiId = this.allocateChronologicalRelayId(this.currentUserId, chat.id, wid, nowSec);
+    const synthMsg: ApiMessage = {
+      id: uiId,
+      chatId: chat.id,
+      date: nowSec,
+      isOutgoing: true,
+      senderId: this.currentUserId.toString(),
+      content: { text: { text: wire } },
+      replyInfo: this.buildRestoredReplyInfo(threadId, 0),
+    };
+    this.decryptApiMessageInPlace(synthMsg, { relayOnly: true, objectId, objectSize });
+    this.shownRelayWires.add(`${this.currentUserId}:${wid}`);
+    void this.archive.markRelayPlaced(this.currentUserId, wid).catch((err) => {
+      this.reportArchiveError(this.currentUserId, 'markRelayPlaced', err);
+    });
+    this.emitUpdate?.({
+      '@type': 'newMessage',
+      chatId: chat.id,
+      id: uiId,
+      message: synthMsg,
+    });
+  }
+
   private async interceptForwardMessages(params: {
     fromChat?: ApiChat;
     toChat?: ApiChat;
@@ -4037,8 +4324,11 @@ export class SpidergramDesktopRuntime {
     scheduledAt?: number;
     noAuthors?: boolean;
     noCaptions?: boolean;
+    privateForwardName?: string;
   }): Promise<void> {
-    const { fromChat, toChat, toThreadId, messages, isSilent, scheduledAt, noAuthors, noCaptions } = params;
+    const {
+      fromChat, toChat, toThreadId, messages, isSilent, scheduledAt, noAuthors, noCaptions, privateForwardName,
+    } = params;
     if (!fromChat || !toChat || !messages || messages.length === 0 || this.currentUserId === 0n) return;
     if (!this.rawCallApi) {
       throw new Error('Spidergram: невозможно выполнить защищённую пересылку без API');
@@ -4058,7 +4348,40 @@ export class SpidergramDesktopRuntime {
     const toWireChat = wireChatId(this.currentUserId, toDialogId);
 
     const sourceBlocksPlaintext = this.shouldBlockPlaintext(fromChat.id);
-    for (const msg of messages) {
+    const attemptedFullFetch = new Set<string>();
+    const hasForwardableMedia = (m: ApiMessage) => Boolean(
+      m.content.photo || m.content.document || m.content.video
+      || m.content.audio || m.content.voice || m.content.sticker,
+    );
+
+    const pendingAlbumSends = new Map<string, Array<Record<string, unknown>>>();
+    const flushAlbumGroup = async (groupKey: string) => {
+      const batch = pendingAlbumSends.get(groupKey);
+      if (!batch || batch.length === 0) return;
+      pendingAlbumSends.delete(groupKey);
+      await Promise.all(batch.map((sendArgs) => this.rawCallApi!('sendMessage', sendArgs as never)));
+    };
+
+    // Pre-assign a fresh album groupId to each contiguous run of 2+ media messages sharing msg.groupedId
+    const albumGroupByIndex = new Map<number, bigint>();
+    for (let i = 0; i < messages.length; i++) {
+      const origGid = messages[i].groupedId;
+      if (!origGid || !hasForwardableMedia(messages[i])) continue;
+      let j = i + 1;
+      while (j < messages.length && messages[j].groupedId === origGid && hasForwardableMedia(messages[j])) {
+        j++;
+      }
+      if (j - i > 1) {
+        const freshGroup = randomAlbumGroupId();
+        for (let k = i; k < j; k++) {
+          albumGroupByIndex.set(k, freshGroup);
+        }
+        i = j - 1;
+      }
+    }
+
+    for (let idx = 0; idx < messages.length; idx++) {
+      const msg = messages[idx];
       const msgDisk = await this.isMessageEncryptedOnDisk(this.currentUserId, fromChat.id, msg);
       const msgIsEncrypted = msgDisk.encrypted || sourceBlocksPlaintext;
       let sendTarget: { mode: 'v2'; dialogId: bigint } | { mode: 'v1'; dialogId: bigint; key: SpiderChatKey };
@@ -4102,31 +4425,30 @@ export class SpidergramDesktopRuntime {
         throw new Error('Spidergram: этот тип сообщения нельзя переслать в зашифрованном виде');
       }
 
-      const origSenderUid = msg.forwardInfo?.fromId
-        ? safeToSpiderDialogId(msg.forwardInfo.fromId)
-        : resolveSenderUid(msg, this.currentUserId, fromDialogId);
-      const origName = msg.forwardInfo?.hiddenUserName || '';
+      const albumGroupId = albumGroupByIndex.get(idx);
+      const forwardHeader = await this.buildOutgoingForwardHeader({
+        msg,
+        fromChat,
+        fromDialogId,
+        toDialogId,
+        toWireChat,
+        noAuthors: Boolean(noAuthors),
+        privateForwardNameParam: privateForwardName,
+        attemptedFullFetch,
+      });
       const extras: SpiderExtras = {
-        forward: {
-          fromId: noAuthors ? 0n : origSenderUid,
-          fromName: noAuthors ? '' : origName,
-          date: msg.forwardInfo?.date || msg.date || Math.floor(Date.now() / 1000),
-          target: toWireChat,
-          channelPost: msg.forwardInfo?.fromMessageId || 0,
-          postAuthor: msg.forwardInfo?.postAuthorTitle || '',
-          savedPeer: toDialogId === this.currentUserId ? fromDialogId : 0n,
-          savedId: toDialogId === this.currentUserId ? msg.id : 0,
-        },
+        forward: forwardHeader,
+        ...(albumGroupId ? { groupId: albumGroupId } : {}),
       };
 
-      const hasMedia = Boolean(
-        msg.content.photo || msg.content.document || msg.content.video
-        || msg.content.audio || msg.content.voice || msg.content.sticker,
-      );
+      const hasMedia = hasForwardableMedia(msg);
       let plainText = (hasMedia && noCaptions) ? '' : (msg.content.text?.text || '');
       let tlEntities = (hasMedia && noCaptions) ? [] : apiEntitiesToTl(msg.content.text?.entities);
       const nowSec = this.v2.serverNowSeconds();
       const fwdCacheKey = `fwd:${fromDialogId}:${toDialogId}:${msg.id}:${nowSec}`;
+      const goesRelayOnly = !isScheduled && context === CONTEXT_MESSAGE && !this.telegramConnected;
+      const signerDid = this.v2.deviceStateSync(this.currentUserId)?.deviceId
+        ?? this.auto.getIdentity(this.currentUserId)?.bundle.deviceId;
 
       // Fail-closed if an encrypted message has media we haven't decrypted into a re-encryptable blob
       if (hasMedia) {
@@ -4155,19 +4477,76 @@ export class SpidergramDesktopRuntime {
             plainBytes = archivedMedia.data;
           }
         }
-        if (!plainBytes && msg.content.sticker && !msgIsEncrypted) {
-          plainBytes = await this.fetchRawMediaBytes(`sticker${msg.content.sticker.id}`).catch(() => undefined);
+        if (!plainBytes && !msgIsEncrypted) {
+          if (msg.content.sticker) {
+            plainBytes = await this.fetchRawMediaBytes(`sticker${msg.content.sticker.id}`).catch(() => undefined);
+          } else if (msg.content.photo) {
+            plainBytes = (await this.fetchRawMediaBytes(`photo${msg.content.photo.id}`).catch(() => undefined))
+              ?? (await this.fetchRawMediaBytes(`photo${msg.content.photo.id}?size=y`).catch(() => undefined));
+          } else if (msg.content.document) {
+            plainBytes = await this.fetchRawMediaBytes(`document${msg.content.document.id}`).catch(() => undefined);
+          } else if (msg.content.video) {
+            plainBytes = await this.fetchRawMediaBytes(`document${msg.content.video.id}`).catch(() => undefined);
+          } else if (msg.content.audio) {
+            plainBytes = await this.fetchRawMediaBytes(`document${msg.content.audio.id}`).catch(() => undefined);
+          } else if (msg.content.voice) {
+            plainBytes = await this.fetchRawMediaBytes(`document${msg.content.voice.id}`).catch(() => undefined);
+          }
         }
         if (!plainBytes || plainBytes.length === 0) {
           throw new Error('Spidergram: сначала откройте зашифрованный файл, чтобы переслать его безопасно');
         }
 
-        let mime = origDesc?.mime || knownMeta?.mime || 'application/octet-stream';
-        let w = origDesc?.w || msg.content.photo?.sizes?.[0]?.width || 0;
-        let h = origDesc?.h || msg.content.photo?.sizes?.[0]?.height || 0;
+        const photoSize = msg.content.photo?.sizes?.[msg.content.photo.sizes.length - 1];
+        let mime = origDesc?.mime || knownMeta?.mime
+          || (msg.content.photo ? 'image/jpeg'
+            : msg.content.document?.mimeType
+              || msg.content.video?.mimeType
+              || msg.content.audio?.mimeType
+              || (msg.content.voice ? 'audio/ogg' : undefined)
+              || 'application/octet-stream');
+        let w = origDesc?.w || photoSize?.width || msg.content.video?.width || msg.content.document?.mediaSize?.width || 0;
+        let h = origDesc?.h || photoSize?.height || msg.content.video?.height || msg.content.document?.mediaSize?.height || 0;
         let attributes: TlDocumentAttribute[] = origDesc?.attributes?.length
           ? [...origDesc.attributes]
-          : (knownMeta?.fileName ? [{ type: 'filename', fileName: knownMeta.fileName }] : []);
+          : [];
+        if (attributes.length === 0 && !msg.content.photo && !msg.content.sticker) {
+          const fn = knownMeta?.fileName
+            || msg.content.document?.fileName
+            || msg.content.video?.fileName
+            || msg.content.audio?.fileName
+            || (msg.content.voice ? 'voice.ogg' : undefined);
+          if (fn) attributes.push({ type: 'filename', fileName: fn });
+          if (msg.content.video) {
+            if (msg.content.video.isGif) attributes.push({ type: 'animated' });
+            attributes.push({
+              type: 'video',
+              duration: msg.content.video.duration || 0,
+              w,
+              h,
+              roundMessage: Boolean(msg.content.video.isRound),
+              supportsStreaming: false,
+              nosound: Boolean(msg.content.video.noSound),
+            });
+          } else if (msg.content.audio) {
+            attributes.push({
+              type: 'audio',
+              voice: false,
+              duration: msg.content.audio.duration || 0,
+              title: msg.content.audio.title,
+              performer: msg.content.audio.performer,
+            });
+          } else if (msg.content.voice) {
+            attributes.push({
+              type: 'audio',
+              voice: true,
+              duration: msg.content.voice.duration || 0,
+              waveform: msg.content.voice.waveform ? new Uint8Array(msg.content.voice.waveform) : undefined,
+            });
+          } else if (msg.content.document?.mediaSize) {
+            attributes.push({ type: 'imageSize', w, h });
+          }
+        }
         const preview = origDesc?.preview;
 
         if (msg.content.sticker) {
@@ -4289,7 +4668,20 @@ export class SpidergramDesktopRuntime {
         });
         const sealed = await this.sealOutgoingPayload(
           this.currentUserId, sendTarget, context, descBytes, true,
-          { isScheduled, cacheKey: `${fwdCacheKey}:m`, arcCtx: { dialogId: toDialogId, topicId: threadId, date: nowSec, out: true, forwarded: context === CONTEXT_FORWARD, channelState: isWebChannelChatId(toChat.id) ? 1 : 0 } },
+          {
+            isScheduled,
+            cacheKey: `${fwdCacheKey}:m`,
+            arcCtx: {
+              dialogId: toDialogId,
+              topicId: threadId,
+              date: nowSec,
+              groupedId: albumGroupId ?? 0n,
+              out: true,
+              relayOnly: goesRelayOnly,
+              forwarded: context === CONTEXT_FORWARD,
+              channelState: isWebChannelChatId(toChat.id) ? 1 : 0,
+            },
+          },
         );
         const wire = sealed.wire;
         if (!isScheduled && this.currentUserId !== 0n) {
@@ -4301,6 +4693,32 @@ export class SpidergramDesktopRuntime {
             this.reportArchiveError(this.currentUserId, 'putMediaFile', err);
           });
         }
+
+        if (goesRelayOnly) {
+          const rawEnv = unwrapBytes(wire);
+          const relayTarget = sealed.relayTarget ?? this.relay.activeSendTarget(this.currentUserId, sendTarget.dialogId);
+          if (!signerDid || !rawEnv || !relayTarget) {
+            throw new Error('Spidergram: нет подключения к Telegram и запасного канала для пересылки');
+          }
+          const objectId = await this.relay.uploadAttachment(cipherBytes);
+          await this.relay.sendItem(relayTarget, {
+            type: RELAY_TYPE_MESSAGE,
+            flags: RELAY_FLAG_RELAY_ONLY | RELAY_FLAG_OBJECT,
+            userId: this.currentUserId,
+            deviceId: signerDid,
+            date: BigInt(nowSec),
+            topicId: threadId,
+            replyTo: 0,
+            objectId,
+            objectSize: BigInt(cipherBytes.length),
+            envelope: rawEnv,
+          });
+          this.emitOutgoingRelayForwardMessage({
+            chat: toChat, wire, nowSec, threadId, objectId, objectSize: cipherBytes.length,
+          });
+          continue;
+        }
+
         const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
           ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
           : undefined;
@@ -4313,7 +4731,8 @@ export class SpidergramDesktopRuntime {
           shouldSendAsFile: true,
           uniqueId: `fwd_${Date.now()}_${msg.id}`,
         };
-        await this.rawCallApi('sendMessage', {
+        const albumGroupStr = albumGroupId ? albumGroupId.toString() : undefined;
+        const sendArgs: Record<string, unknown> = {
           chat: toChat,
           text: wire,
           entities: wireEntities,
@@ -4322,8 +4741,22 @@ export class SpidergramDesktopRuntime {
           scheduledAt,
           noWebPage: true,
           shouldKeepDraft: true,
+          ...(albumGroupStr ? { groupedId: albumGroupStr, shouldGroupMessages: true } : {}),
           replyInfo: threadId > 0n ? { type: 'message', replyToMsgId: Number(threadId), replyToTopId: Number(threadId) } : undefined,
-        });
+        };
+        if (albumGroupStr) {
+          let batch = pendingAlbumSends.get(albumGroupStr);
+          if (!batch) {
+            batch = [];
+            pendingAlbumSends.set(albumGroupStr, batch);
+          }
+          batch.push(sendArgs);
+          if (albumGroupByIndex.get(idx + 1) !== albumGroupId) {
+            await flushAlbumGroup(albumGroupStr);
+          }
+        } else {
+          await this.rawCallApi('sendMessage', sendArgs as never);
+        }
         continue;
       }
 
@@ -4365,9 +4798,40 @@ export class SpidergramDesktopRuntime {
         });
         const sealedContact = await this.sealOutgoingPayload(
           this.currentUserId, sendTarget, context, descBytes, true,
-          { isScheduled, cacheKey: `${fwdCacheKey}:c`, arcCtx: { dialogId: toDialogId, topicId: threadId, date: nowSec, out: true, forwarded: context === CONTEXT_FORWARD, channelState: isWebChannelChatId(toChat.id) ? 1 : 0 } },
+          {
+            isScheduled,
+            cacheKey: `${fwdCacheKey}:c`,
+            arcCtx: {
+              dialogId: toDialogId,
+              topicId: threadId,
+              date: nowSec,
+              out: true,
+              relayOnly: goesRelayOnly,
+              forwarded: context === CONTEXT_FORWARD,
+              channelState: isWebChannelChatId(toChat.id) ? 1 : 0,
+            },
+          },
         );
         const wire = sealedContact.wire;
+        const rawEnv = unwrapBytes(wire);
+        if (goesRelayOnly) {
+          const relayTarget = sealedContact.relayTarget ?? this.relay.activeSendTarget(this.currentUserId, sendTarget.dialogId);
+          if (!signerDid || !rawEnv || !relayTarget) {
+            throw new Error('Spidergram: нет подключения к Telegram и запасного канала для пересылки');
+          }
+          await this.relay.sendItem(relayTarget, {
+            type: RELAY_TYPE_MESSAGE,
+            flags: RELAY_FLAG_RELAY_ONLY,
+            userId: this.currentUserId,
+            deviceId: signerDid,
+            date: BigInt(nowSec),
+            topicId: threadId,
+            replyTo: 0,
+            envelope: rawEnv,
+          });
+          this.emitOutgoingRelayForwardMessage({ chat: toChat, wire, nowSec, threadId });
+          continue;
+        }
         const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
           ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
           : undefined;
@@ -4381,6 +4845,18 @@ export class SpidergramDesktopRuntime {
           shouldKeepDraft: true,
           replyInfo: threadId > 0n ? { type: 'message', replyToMsgId: Number(threadId), replyToTopId: Number(threadId) } : undefined,
         });
+        if (!isScheduled && context === CONTEXT_MESSAGE && sealedContact.relayTarget && signerDid && rawEnv) {
+          void this.relay.sendItem(sealedContact.relayTarget, {
+            type: RELAY_TYPE_MESSAGE,
+            flags: 0,
+            userId: this.currentUserId,
+            deviceId: signerDid,
+            date: BigInt(nowSec),
+            topicId: threadId,
+            replyTo: 0,
+            envelope: rawEnv,
+          }).catch(() => undefined);
+        }
         continue;
       }
 
@@ -4403,9 +4879,42 @@ export class SpidergramDesktopRuntime {
       const body = packBody(plainText, tlEntities, undefined, extras);
       const sealed = await this.sealOutgoingPayload(
         this.currentUserId, sendTarget, context, body, false,
-        { isScheduled, cacheKey: fwdCacheKey, arcCtx: { dialogId: toDialogId, topicId: threadId, date: nowSec, out: true, forwarded: context === CONTEXT_FORWARD, channelState: isWebChannelChatId(toChat.id) ? 1 : 0 } },
+        {
+          isScheduled,
+          cacheKey: fwdCacheKey,
+          arcCtx: {
+            dialogId: toDialogId,
+            topicId: threadId,
+            date: nowSec,
+            out: true,
+            relayOnly: goesRelayOnly,
+            forwarded: context === CONTEXT_FORWARD,
+            channelState: isWebChannelChatId(toChat.id) ? 1 : 0,
+          },
+        },
       );
       const wire = sealed.wire;
+      const rawEnv = unwrapBytes(wire);
+
+      if (goesRelayOnly) {
+        const relayTarget = sealed.relayTarget ?? this.relay.activeSendTarget(this.currentUserId, sendTarget.dialogId);
+        if (!signerDid || !rawEnv || !relayTarget) {
+          throw new Error('Spidergram: нет подключения к Telegram и запасного канала для пересылки');
+        }
+        await this.relay.sendItem(relayTarget, {
+          type: RELAY_TYPE_MESSAGE,
+          flags: RELAY_FLAG_RELAY_ONLY,
+          userId: this.currentUserId,
+          deviceId: signerDid,
+          date: BigInt(nowSec),
+          topicId: threadId,
+          replyTo: 0,
+          envelope: rawEnv,
+        });
+        this.emitOutgoingRelayForwardMessage({ chat: toChat, wire, nowSec, threadId });
+        continue;
+      }
+
       const wireEntities: ApiMessageEntity[] | undefined = wire.length >= QUOTE_MIN_CHARS
         ? [{ type: ApiMessageEntityTypes.Blockquote, offset: 0, length: wire.length, canCollapse: true }]
         : undefined;
@@ -4421,23 +4930,21 @@ export class SpidergramDesktopRuntime {
         replyInfo: threadId > 0n ? { type: 'message', replyToMsgId: Number(threadId), replyToTopId: Number(threadId) } : undefined,
       });
 
-      if (!isScheduled && context === CONTEXT_MESSAGE && sealed.relayTarget) {
-        const signerDid = this.v2.deviceStateSync(this.currentUserId)?.deviceId
-          ?? this.auto.getIdentity(this.currentUserId)?.bundle.deviceId;
-        const rawEnv = unwrapBytes(wire);
-        if (signerDid && rawEnv) {
-          void this.relay.sendItem(sealed.relayTarget, {
-            type: RELAY_TYPE_MESSAGE,
-            flags: 0,
-            userId: this.currentUserId,
-            deviceId: signerDid,
-            date: BigInt(nowSec),
-            topicId: threadId,
-            replyTo: 0,
-            envelope: rawEnv,
-          }).catch(() => undefined);
-        }
+      if (!isScheduled && context === CONTEXT_MESSAGE && sealed.relayTarget && signerDid && rawEnv) {
+        void this.relay.sendItem(sealed.relayTarget, {
+          type: RELAY_TYPE_MESSAGE,
+          flags: 0,
+          userId: this.currentUserId,
+          deviceId: signerDid,
+          date: BigInt(nowSec),
+          topicId: threadId,
+          replyTo: 0,
+          envelope: rawEnv,
+        }).catch(() => undefined);
       }
+    }
+    for (const groupKey of Array.from(pendingAlbumSends.keys())) {
+      await flushAlbumGroup(groupKey);
     }
   }
 
@@ -6216,13 +6723,24 @@ export class SpidergramDesktopRuntime {
         this.processChatObject(c as ApiChat);
       }
     }
+    if (obj.chat && typeof obj.chat === 'object') {
+      this.processChatObject(obj.chat as ApiChat);
+    }
     if (Array.isArray(obj.users)) {
       for (const u of obj.users) {
         this.processUserObject(u as ApiUser);
       }
     }
-    if (fnName === 'fetchFullUser' && obj.user && (obj.fullInfo as { profilePhoto?: ApiPhoto } | undefined)?.profilePhoto) {
-      this.avatars.noteUserFullPhoto((obj.user as ApiUser).id, (obj.fullInfo as { profilePhoto?: ApiPhoto }).profilePhoto);
+    if (obj.user && typeof obj.user === 'object') {
+      this.processUserObject(obj.user as ApiUser);
+    }
+    if (fnName === 'fetchFullUser' && obj.fullInfo && typeof obj.fullInfo === 'object') {
+      const targetUserId = (obj.user as ApiUser | undefined)?.id ?? (args[0] as { id?: string } | undefined)?.id;
+      const fullInfo = obj.fullInfo as ApiUserFullInfo;
+      this.processUserFullInfo(targetUserId, fullInfo, true);
+      if (targetUserId && fullInfo.profilePhoto) {
+        this.avatars.noteUserFullPhoto(targetUserId, fullInfo.profilePhoto);
+      }
     }
 
     const batchMsgs: ApiMessage[] = [];
@@ -6329,11 +6847,27 @@ export class SpidergramDesktopRuntime {
       case 'updateCurrentUser':
         this.isCurrentUserPremium = Boolean(update.currentUser?.isPremium);
         if (update.currentUser) {
+          this.processUserObject(update.currentUser);
           const fn = update.currentUser.firstName || '';
           const ln = update.currentUser.lastName || '';
           this.currentUserDisplayName = `${fn} ${ln}`.trim() || update.currentUser.usernames?.[0]?.username || '';
+          if (update.currentUserFullInfo) {
+            this.processUserFullInfo(update.currentUser.id, update.currentUserFullInfo, true);
+          }
         }
         this.setCurrentUser(update.currentUser?.id);
+        break;
+      case 'updateEntities':
+        if (update.chats) {
+          for (const c of Object.values(update.chats)) {
+            this.processChatObject(c);
+          }
+        }
+        if (update.users) {
+          for (const u of Object.values(update.users)) {
+            this.processUserObject(u);
+          }
+        }
         break;
       case 'updateServerTimeOffset':
         if (typeof update.serverTimeOffset === 'number' && Number.isFinite(update.serverTimeOffset)) {
@@ -6424,12 +6958,22 @@ export class SpidergramDesktopRuntime {
         break;
       case 'updateUser':
         if (update.user) {
-          this.processUserObject(update.user as ApiUser);
+          this.processUserObject(update.user as ApiUser, update.id);
+        }
+        if (update.id && update.fullInfo) {
+          this.processUserFullInfo(update.id, update.fullInfo, true);
         }
         break;
       case 'updateUserFullInfo':
-        if (update.id && update.fullInfo?.profilePhoto) {
-          this.avatars.noteUserFullPhoto(update.id, update.fullInfo.profilePhoto);
+        if (update.id && update.fullInfo) {
+          this.processUserFullInfo(
+            update.id,
+            update.fullInfo,
+            typeof update.fullInfo.commonChatsCount === 'number',
+          );
+          if (update.fullInfo.profilePhoto) {
+            this.avatars.noteUserFullPhoto(update.id, update.fullInfo.profilePhoto);
+          }
         }
         break;
       case 'newMessage':
@@ -6551,7 +7095,7 @@ export class SpidergramDesktopRuntime {
         break;
       case 'updateChat':
         if (update.chat) {
-          this.processChatObject(update.chat as ApiChat);
+          this.processChatObject(update.chat as ApiChat, update.id);
         }
         break;
       case 'updateChatLastMessage':
@@ -6599,24 +7143,27 @@ export class SpidergramDesktopRuntime {
     }
   }
 
-  private processChatObject(chat: ApiChat | undefined): void {
-    if (!chat?.id) return;
-    this.knownPeers.set(chat.id, chat);
+  private processChatObject(chat: Partial<ApiChat> | undefined, idOverride?: string): void {
+    const id = chat?.id || idOverride;
+    if (!chat || !id) return;
+    const prev = this.knownPeers.get(id);
+    const merged = (prev && 'title' in prev ? { ...prev, ...chat, id } : { ...chat, id }) as ApiChat;
+    this.knownPeers.set(id, merged);
     if (this.currentUserId !== 0n) {
-      const dialogId = safeToSpiderDialogId(chat.id);
+      const dialogId = safeToSpiderDialogId(id);
       if (dialogId !== 0n) {
-        this.dialogToWebChat.set(`${this.currentUserId}:${dialogId}`, chat.id);
+        this.dialogToWebChat.set(`${this.currentUserId}:${dialogId}`, id);
         if (dialogId > 0n) {
           this.circle.meetUser(dialogId);
-        } else if (chat.isOwner || chat.adminRights) {
+        } else if (merged.isOwner || merged.adminRights) {
           this.knownAdminDialogs.add(dialogId);
-        } else {
+        } else if ('isOwner' in chat || 'adminRights' in chat) {
           this.knownAdminDialogs.delete(dialogId);
           const cached = this.groupAdminsCache.get(`${this.currentUserId}:${dialogId}`);
           if (cached) cached.admins.delete(this.currentUserId);
         }
-        if (dialogId < 0n && chat.migratedTo?.chatId) {
-          const toDialogId = safeToSpiderDialogId(chat.migratedTo.chatId);
+        if (dialogId < 0n && merged.migratedTo?.chatId) {
+          const toDialogId = safeToSpiderDialogId(merged.migratedTo.chatId);
           if (toDialogId < 0n && toDialogId !== dialogId) {
             void this.v2.migrateGroupToSupergroup(this.currentUserId, dialogId, toDialogId);
           }
@@ -6624,19 +7171,24 @@ export class SpidergramDesktopRuntime {
       }
       if (dialogId > 0n && this.noCopy.isProtected(this.currentUserId, dialogId)) {
         chat.isProtected = true;
+        merged.isProtected = true;
       }
     }
   }
 
-  private processUserObject(user: Partial<ApiUser> | undefined): void {
-    if (!user?.id) return;
-    if (user.isPremium) {
-      this.premiumUsers.add(user.id);
+  private processUserObject(user: Partial<ApiUser> | undefined, idOverride?: string): void {
+    const id = user?.id || idOverride;
+    if (!user || !id) return;
+    const prev = this.knownUsers.get(id);
+    const merged = (prev ? { ...prev, ...user, id } : { ...user, id }) as ApiUser;
+    this.knownUsers.set(id, merged);
+    if (merged.isPremium) {
+      this.premiumUsers.add(id);
       return;
     }
     let uid = 0n;
     try {
-      uid = BigInt(user.id);
+      uid = BigInt(id);
     } catch {
       return;
     }
@@ -6645,6 +7197,24 @@ export class SpidergramDesktopRuntime {
     const look = this.circle.getLook(uid);
     if (look && this.circle.isEnabled()) {
       this.applyLookFields(user, look);
+    }
+  }
+
+  private processUserFullInfo(
+    id: string | undefined,
+    fullInfo: Partial<ApiUserFullInfo> | undefined,
+    isComplete: boolean,
+  ): void {
+    if (!id || !fullInfo) return;
+    if (isComplete) {
+      this.knownUserFullInfo.set(id, { privateForwardName: fullInfo.privateForwardName });
+      return;
+    }
+    if ('privateForwardName' in fullInfo) {
+      const prev = this.knownUserFullInfo.get(id);
+      if (fullInfo.privateForwardName || prev) {
+        this.knownUserFullInfo.set(id, { privateForwardName: fullInfo.privateForwardName });
+      }
     }
   }
 
@@ -7418,6 +7988,7 @@ export class SpidergramDesktopRuntime {
       forwardInfo: msg.forwardInfo,
       effectId: msg.effectId,
       isProtected: msg.isProtected,
+      ...(msg.groupedId ? { groupedId: msg.groupedId, isInAlbum: msg.isInAlbum } : {}),
     };
     this.emitUpdate?.(msg.isScheduled
       ? { '@type': 'updateScheduledMessage', chatId, id, message }
@@ -7529,6 +8100,10 @@ export class SpidergramDesktopRuntime {
           msg.forwardInfo = liveCopy.forwardInfo;
           msg.effectId = liveCopy.effectId;
           msg.isProtected = liveCopy.isProtected;
+          if (liveCopy.groupedId) {
+            msg.groupedId = liveCopy.groupedId;
+            msg.isInAlbum = liveCopy.isInAlbum;
+          }
           this.showOpened(liveCopy);
         }
       });
@@ -7744,8 +8319,14 @@ export class SpidergramDesktopRuntime {
       msg.replyInfo = applyQuoteToReplyInfo(msg.replyInfo, extras.quote);
     }
     if (extras.forward && (extras.forward.target === 0n || extras.forward.target === wChat)) {
-      const fwd = buildForwardInfoFromSpider(extras.forward);
+      const fwd = buildForwardInfoFromSpider(extras.forward, {
+        resolvePeer: (peerDialogId, isChannelPost) => this.resolveForwardPeer(ownerUid, peerDialogId, isChannelPost),
+      });
       if (fwd) msg.forwardInfo = fwd;
+    }
+    if (extras.groupId && extras.groupId !== 0n && !msg.groupedId) {
+      msg.groupedId = extras.groupId.toString();
+      msg.isInAlbum = Boolean(msg.content.photo || msg.content.video);
     }
     if (extras.effect && extras.effect !== 0n) {
       msg.effectId = extras.effect.toString();
@@ -9078,6 +9659,16 @@ function isApiMessage(val: unknown): val is ApiMessage {
   return Boolean(
     val && typeof val === 'object' && 'id' in val && 'chatId' in val && 'content' in val,
   );
+}
+
+function randomAlbumGroupId(): bigint {
+  for (;;) {
+    const b = randomBytes(8);
+    let n = 0n;
+    for (let i = 0; i < 8; i++) n = (n << 8n) | BigInt(b[i]);
+    n &= 0x7fffffffffffffffn;
+    if (n !== 0n) return n;
+  }
 }
 
 function resolveSenderUid(msg: ApiMessage, ownerUid: bigint, dialogId: bigint): bigint {

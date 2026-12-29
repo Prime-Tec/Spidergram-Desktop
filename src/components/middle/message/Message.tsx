@@ -683,7 +683,7 @@ const Message = ({
   );
   const canFocus = !isNewsFeedPost && Boolean(isPinnedList
     || (forwardInfo
-      && (forwardInfo.isChannelPost || isChatWithSelf || isRepliesChat || isAnonymousForwards)
+      && ((forwardInfo.isChannelPost && forwardInfo.fromChatId) || isChatWithSelf || isRepliesChat || isAnonymousForwards)
       && forwardInfo.fromMessageId
     ));
 
@@ -1885,6 +1885,8 @@ const Message = ({
       senderTitle = getPeerFullTitle(lang, senderPeer);
     } else if (forwardInfo?.hiddenUserName) {
       senderTitle = forwardInfo.hiddenUserName;
+    } else if (asForwarded && forwardInfo) {
+      senderTitle = lang('AnonymousForward');
     } else if (storyData && originSender) {
       senderTitle = getPeerFullTitle(lang, originSender);
     }

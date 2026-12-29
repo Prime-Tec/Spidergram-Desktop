@@ -139,12 +139,12 @@ export function selectSavedDialogIdFromMessage<T extends GlobalState>(
     return forwardInfo.savedFromPeerId;
   }
 
-  if (forwardInfo?.fromId) {
-    return forwardInfo.fromId;
-  }
-
   if (forwardInfo?.hiddenUserName) {
     return ANONYMOUS_USER_ID;
+  }
+
+  if (forwardInfo?.fromId) {
+    return forwardInfo.fromId;
   }
 
   return senderId;

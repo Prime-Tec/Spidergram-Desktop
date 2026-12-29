@@ -78,6 +78,7 @@ import {
 } from '../core/formats';
 import type { TlDocumentAttribute, TlMessageEntity } from '../core/tl';
 import type { BoardPollView, BoardTasksView } from '../engine/board';
+import { spiderDialogIdToWebChatId } from '../engine/peerId';
 
 // ---- Entities conversion ----
 
@@ -680,17 +681,66 @@ export function buildMediaContentFromDescriptor(opts: {
 
 // ---- Forwards & Quotes ----
 
-export function buildForwardInfoFromSpider(fwd: SpiderForward): ApiMessageForwardInfo | undefined {
+export const ANONYMOUS_FORWARD_NAME = 'Автор скрыт';
+
+export interface ForwardPeerResolver {
+  resolvePeer: (dialogId: bigint, isChannelPost: boolean) => { webId: string; known: boolean };
+}
+
+export function buildForwardInfoFromSpider(
+  fwd: SpiderForward,
+  resolver?: ForwardPeerResolver,
+): ApiMessageForwardInfo | undefined {
   if (fwd.fromId === 0n && !fwd.fromName) return undefined;
+  const isChannelPost = fwd.channelPost > 0;
+  const savedFromPeerId = fwd.savedPeer !== 0n
+    ? (resolver ? resolver.resolvePeer(fwd.savedPeer, false).webId : fwd.savedPeer.toString())
+    : undefined;
+  const fromMessageId = fwd.savedId || (isChannelPost ? fwd.channelPost : undefined);
+
+  if (fwd.fromId === 0n) {
+    return {
+      date: fwd.date,
+      isChannelPost,
+      channelPostId: isChannelPost ? fwd.channelPost : undefined,
+      hiddenUserName: fwd.fromName,
+      fromMessageId,
+      postAuthorTitle: fwd.postAuthor || undefined,
+      savedFromPeerId,
+    };
+  }
+
+  const resolved = resolver
+    ? resolver.resolvePeer(fwd.fromId, isChannelPost)
+    : {
+      webId: fwd.fromId < 0n && isChannelPost
+        ? spiderDialogIdToWebChatId(fwd.fromId, true)
+        : fwd.fromId.toString(),
+      known: false,
+    };
+
+  if (resolved.known) {
+    return {
+      date: fwd.date,
+      isChannelPost,
+      channelPostId: isChannelPost ? fwd.channelPost : undefined,
+      fromId: resolved.webId,
+      fromChatId: resolved.webId,
+      fromMessageId,
+      postAuthorTitle: fwd.postAuthor || undefined,
+      savedFromPeerId,
+    };
+  }
+
   return {
     date: fwd.date,
-    isChannelPost: fwd.channelPost > 0,
-    channelPostId: fwd.channelPost > 0 ? fwd.channelPost : undefined,
-    fromId: fwd.fromId !== 0n ? fwd.fromId.toString() : undefined,
-    hiddenUserName: fwd.fromId === 0n ? fwd.fromName : undefined,
-    fromMessageId: fwd.savedId || (fwd.channelPost > 0 ? fwd.channelPost : undefined),
+    isChannelPost,
+    channelPostId: isChannelPost ? fwd.channelPost : undefined,
+    fromId: resolved.webId,
+    hiddenUserName: fwd.fromName || ANONYMOUS_FORWARD_NAME,
+    fromMessageId,
     postAuthorTitle: fwd.postAuthor || undefined,
-    savedFromPeerId: fwd.savedPeer !== 0n ? fwd.savedPeer.toString() : undefined,
+    savedFromPeerId,
   };
 }
 

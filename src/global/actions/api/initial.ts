@@ -97,6 +97,12 @@ addActionHandler('initApi', async (global, actions): Promise<void> => {
       .map(({ userId }) => userId)
       .filter(Boolean);
 
+    spidergramRuntime.registerPeerLookup({
+      getUser: (id) => getGlobal().users.byId[id],
+      getUserFullInfo: (id) => getGlobal().users.fullInfoById[id],
+      getChat: (id) => getGlobal().chats.byId[id],
+    });
+
     void initApi(actions.apiUpdate, {
       userAgent: navigator.userAgent,
       platform: PLATFORM_ENV,
