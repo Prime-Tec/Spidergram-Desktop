@@ -805,6 +805,14 @@ export class SpiderV2Manager {
       rt.hasCodeNotice = rt.store.getMeta('code_notice') === '1';
     }
 
+    // If the active pre-key secret was corrupt or missing on disk, rotate immediately to a fresh pre-key (B16)
+    const curPkId = rt.engine.deviceState().currentPreKeyId;
+    const curPkRaw = rt.store.loadPreKey(curPkId);
+    if (!curPkRaw || !decodePreKeySecret(curPkRaw)) {
+      rt.engine.maybeRotatePreKey(true);
+      await this.flushOrReload(rt);
+    }
+
     // Sweep any unreferenced DPAPI pre-key files left behind by a prior crash or locked unlink
     await rt.store.sweepOrphanPreKeys(new Set(rt.engine.deviceState().preKeys.keys()));
 
@@ -939,6 +947,16 @@ export class SpiderV2Manager {
     if (!rt || rt.forgotten || !rt.initialized) return undefined;
     try {
       return rt.engine.deviceState();
+    } catch {
+      return undefined;
+    }
+  }
+
+  buildAnnounceSync(ownerUid: bigint, dialogId: bigint, needEpoch = false): string | undefined {
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized) return undefined;
+    try {
+      return rt.engine.buildAnnounce(wireChatId(ownerUid, dialogId), needEpoch);
     } catch {
       return undefined;
     }

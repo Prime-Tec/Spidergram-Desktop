@@ -131,7 +131,8 @@ export interface ArchiveBackend {
   setMeta(ownerUid: bigint, key: string, value: string): Promise<void>;
   loadV2Snapshot(ownerUid: bigint): Promise<V2AccountSnapshot>;
   commitV2Atomic(ownerUid: bigint, plan: V2AtomicCommitPlan): Promise<void>;
-  wipeAccount(ownerUid: bigint): Promise<void>;
+  wipeAccount(ownerUid: bigint): Promise<boolean>;
+  closeAccountHandle?(ownerUid: bigint): Promise<void>;
 }
 
 // ---- IndexedDB backend (ACID transactional storage inside WebView2 / Chromium) ----------------
@@ -160,6 +161,11 @@ const V2_ALL_STORES = [
 
 export class IndexedDbArchiveBackend implements ArchiveBackend {
   private readonly dbs = new Map<string, Promise<IDBDatabase>>();
+  private blockedTimeoutMs = 1500;
+
+  setBlockedTimeoutForTest(ms: number): void {
+    this.blockedTimeoutMs = Math.max(10, ms);
+  }
 
   private openDb(ownerUid: bigint): Promise<IDBDatabase> {
     const key = ownerUid.toString();
@@ -207,11 +213,38 @@ export class IndexedDbArchiveBackend implements ArchiveBackend {
           db.createObjectStore(STORE_V2_META, { keyPath: 'k' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error ?? new Error('indexedDB open failed'));
+      req.onsuccess = () => {
+        const db = req.result;
+        // Release DB handle immediately when a sibling window triggers deleteDatabase/upgrade
+        db.onversionchange = () => {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.dbs.get(key) === promise) this.dbs.delete(key);
+        };
+        db.onclose = () => {
+          if (this.dbs.get(key) === promise) this.dbs.delete(key);
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        if (this.dbs.get(key) === promise) this.dbs.delete(key);
+        reject(req.error ?? new Error('indexedDB open failed'));
+      };
     });
     this.dbs.set(key, promise);
     return promise;
+  }
+
+  async closeAccountHandle(ownerUid: bigint): Promise<void> {
+    const key = ownerUid.toString();
+    const pending = this.dbs.get(key);
+    this.dbs.delete(key);
+    if (!pending) return;
+    try {
+      const db = await pending;
+      db.close();
+    } catch {
+      // Ignore close errors
+    }
   }
 
   async putRow(ownerUid: bigint, row: StoredArchiveRow, replaceSameDialogMsg: boolean, replacesWireHex?: string): Promise<void> {
@@ -652,23 +685,30 @@ export class IndexedDbArchiveBackend implements ArchiveBackend {
     });
   }
 
-  async wipeAccount(ownerUid: bigint): Promise<void> {
+  async wipeAccount(ownerUid: bigint): Promise<boolean> {
     const key = ownerUid.toString();
-    const pending = this.dbs.get(key);
-    this.dbs.delete(key);
-    if (pending) {
-      try {
-        const db = await pending;
-        db.close();
-      } catch {
-        // Ignore close errors
-      }
-    }
-    await new Promise<void>((resolve) => {
+    await this.closeAccountHandle(ownerUid);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let blockedTimer: ReturnType<typeof setTimeout> | undefined;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (blockedTimer !== undefined) {
+          clearTimeout(blockedTimer);
+          blockedTimer = undefined;
+        }
+        resolve(ok);
+      };
       const req = indexedDB.deleteDatabase(`${IDB_PREFIX}${key}`);
-      req.onsuccess = () => resolve();
-      req.onerror = () => resolve();
-      req.onblocked = () => resolve();
+      req.onsuccess = () => done(true);
+      req.onerror = () => done(false);
+      // Blocked deletion is NOT success: wait briefly for sibling onversionchange, otherwise report false
+      req.onblocked = () => {
+        if (blockedTimer === undefined) {
+          blockedTimer = setTimeout(() => done(false), this.blockedTimeoutMs);
+        }
+      };
     });
   }
 }
@@ -963,7 +1003,7 @@ export class MemoryWalArchiveBackend implements ArchiveBackend {
     this.hook(`v2_after:${plan.stage}`);
   }
 
-  async wipeAccount(ownerUid: bigint): Promise<void> {
+  async wipeAccount(ownerUid: bigint): Promise<boolean> {
     const k = ownerUid.toString();
     this.durableRows.delete(k);
     this.backfill.delete(k);
@@ -975,12 +1015,14 @@ export class MemoryWalArchiveBackend implements ArchiveBackend {
     this.v2SentCache.delete(k);
     this.v2PendingWires.delete(k);
     this.v2Meta.delete(k);
+    return true;
   }
 }
 
 // ---- SpiderArchiveStore -----------------------------------------------------------------------
 
 const KEY_PREFIX = 'archive_key_';
+const WIPE_PENDING_PREFIX = 'archive_wipe_pending_';
 const DEFAULT_FORGET_DRAIN_TIMEOUT_MS = 500;
 
 async function waitForWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
@@ -1219,9 +1261,41 @@ export class SpiderArchiveStore {
     return !this.hasKeyError(ownerUid) && !this.hasWriteError(ownerUid);
   }
 
+  /** Closes local DB handle immediately (e.g. when a sibling window initiates account logout). */
+  async closeLocalHandle(ownerUid: bigint): Promise<void> {
+    if (ownerUid === 0n) return;
+    await this.backend.closeAccountHandle?.(ownerUid).catch(() => undefined);
+  }
+
+  /** Completes any interrupted/blocked logout wipe BEFORE opening the database or creating keys. */
+  private async ensurePendingWipeCompleted(ownerUid: bigint, expectedGen?: number): Promise<void> {
+    const uidStr = ownerUid.toString();
+    const pending = await this.secureStore.load(`${WIPE_PENDING_PREFIX}${uidStr}`).catch(() => undefined);
+    if (pending !== '1') return;
+    if (this.isLoggedOut(uidStr, expectedGen)) return;
+    const wiped = await this.backend.wipeAccount(ownerUid).catch(() => false);
+    if (!wiped) {
+      const msg = 'Не удалось завершить очистку предыдущей сессии локального архива.';
+      this.keyErrors.set(uidStr, msg);
+      throw new Error(msg);
+    }
+    const prevKey = this.keyCache.get(uidStr);
+    if (prevKey) {
+      prevKey.fill(0);
+      this.keyCache.delete(uidStr);
+    }
+    this.memCache.delete(uidStr);
+    this.completedDialogs.delete(uidStr);
+    this.loadedAccounts.delete(uidStr);
+    await this.secureStore.remove(`${KEY_PREFIX}${uidStr}`).catch(() => undefined);
+    await this.secureStore.remove(`${WIPE_PENDING_PREFIX}${uidStr}`).catch(() => undefined);
+  }
+
   private async readKey(ownerUid: bigint, expectedGen?: number): Promise<Uint8Array | undefined> {
     const uidStr = ownerUid.toString();
     const gen = expectedGen ?? this.genOf(uidStr);
+    if (this.isLoggedOut(uidStr, gen)) return undefined;
+    await this.ensurePendingWipeCompleted(ownerUid, gen);
     if (this.isLoggedOut(uidStr, gen)) return undefined;
     let errorText = 'Не удалось получить доступ к ключу локального архива.';
     try {
@@ -1878,15 +1952,31 @@ export class SpiderArchiveStore {
     const drained = prev ? await waitForWithTimeout(prev, this.forgetDrainTimeoutMs) : true;
 
     clearMemory();
-    await this.backend.wipeAccount(ownerUid);
-    await this.secureStore.remove(`${KEY_PREFIX}${uidStr}`);
+    let wipeDone = false;
+    const markPending = this.secureStore.save(`${WIPE_PENDING_PREFIX}${uidStr}`, '1').then(() => {
+      if (wipeDone && this.genOf(uidStr) === wipeGen && this.forgottenAccounts.has(uidStr)) {
+        void this.secureStore.remove(`${WIPE_PENDING_PREFIX}${uidStr}`).catch(() => undefined);
+      }
+    }).catch(() => undefined);
+    await waitForWithTimeout(markPending, this.forgetDrainTimeoutMs);
+    const wiped = await this.backend.wipeAccount(ownerUid).catch(() => false);
+    if (wiped) {
+      wipeDone = true;
+      // Delete archive key ONLY AFTER database deletion has actually succeeded
+      await this.secureStore.remove(`${KEY_PREFIX}${uidStr}`).catch(() => undefined);
+      await this.secureStore.remove(`${WIPE_PENDING_PREFIX}${uidStr}`).catch(() => undefined);
+    }
 
     if (!drained && prev) {
       void prev.finally(() => {
         if (this.genOf(uidStr) === wipeGen && this.forgottenAccounts.has(uidStr)) {
           clearMemory();
-          void this.backend.wipeAccount(ownerUid).catch(() => undefined);
-          void this.secureStore.remove(`${KEY_PREFIX}${uidStr}`).catch(() => undefined);
+          void this.backend.wipeAccount(ownerUid).then((ok) => {
+            if (ok && this.genOf(uidStr) === wipeGen && this.forgottenAccounts.has(uidStr)) {
+              void this.secureStore.remove(`${KEY_PREFIX}${uidStr}`).catch(() => undefined);
+              void this.secureStore.remove(`${WIPE_PENDING_PREFIX}${uidStr}`).catch(() => undefined);
+            }
+          }).catch(() => undefined);
         }
       });
     }

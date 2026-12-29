@@ -10,6 +10,7 @@
 import { unzipSync } from 'fflate';
 
 import { toBase64, utf8Decode } from '../core/bytes';
+import { quarantineCorruptSlot } from '../core/accountSlots';
 import type { SecureStoreBackend } from '../core/keys';
 
 const THEMES_SLOT = 'spider_themes_v1';
@@ -209,14 +210,24 @@ export class SpiderThemesManager {
 
   async load(): Promise<void> {
     if (this.loaded) return;
-    const raw = await this.backend.load(THEMES_SLOT);
+    let raw: string | undefined;
+    try {
+      raw = await this.backend.load(THEMES_SLOT);
+    } catch {
+      raw = undefined;
+    }
     if (raw) {
       try {
         const parsed = JSON.parse(raw) as Partial<StoredThemesState>;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('corrupt themes');
+        }
         this.themes = Array.isArray(parsed.themes) ? parsed.themes : [];
         this.activeThemeId = parsed.activeThemeId;
       } catch {
-        // Ignore corrupted theme store
+        this.themes = [];
+        this.activeThemeId = undefined;
+        await quarantineCorruptSlot(this.backend, THEMES_SLOT, raw);
       }
     }
     this.loaded = true;

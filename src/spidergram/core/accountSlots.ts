@@ -37,6 +37,23 @@ export function deletePrefixedKeys(target: Map<string, unknown> | Set<string>, p
   }
 }
 
+/** Moves an unreadable secondary slot aside (`<slot>.corrupt_<ts>`) and clears the broken slot. */
+export async function quarantineCorruptSlot(
+  backend: SecureStoreBackend,
+  slot: string,
+  raw?: string,
+): Promise<void> {
+  try {
+    const content = raw !== undefined ? raw : await backend.load(slot).catch(() => undefined);
+    if (content !== undefined) {
+      await backend.save(`${slot}.corrupt_${Date.now()}`, content).catch(() => undefined);
+    }
+    await backend.remove(slot).catch(() => undefined);
+  } catch {
+    // Never let quarantine itself block startup
+  }
+}
+
 function withSharedSlotLock<T>(slot: string, task: () => Promise<T>): Promise<T> {
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
   if (!locks) return task();
@@ -73,6 +90,7 @@ export abstract class AccountSlotStore<T> {
   protected constructor(
     protected readonly backend: SecureStoreBackend,
     private readonly slot: string,
+    private readonly quarantineOnCorrupt = false,
   ) {}
 
   setForgetDrainTimeoutForTest(ms: number): void {
@@ -163,6 +181,11 @@ export abstract class AccountSlotStore<T> {
     return !this.unsavedAccounts.has(ownerUid);
   }
 
+  /** True when the account's slot has been successfully read from disk without a corruption/load error. */
+  isReadable(ownerUid: bigint): boolean {
+    return this.readableAccounts.get(ownerUid) === true;
+  }
+
   /** Waits for the queued changes and rereads the disk if one of them failed. */
   whenSaved(ownerUid: bigint): Promise<void> {
     return this.enqueueOp(async () => {
@@ -231,7 +254,16 @@ export abstract class AccountSlotStore<T> {
 
   private async readShared(): Promise<JsonObject | undefined> {
     const raw = await this.backend.load(this.slot);
-    return raw === undefined ? undefined : parseJsonObject(raw, this.slot);
+    if (raw === undefined) return undefined;
+    try {
+      return parseJsonObject(raw, this.slot);
+    } catch (err) {
+      if (this.quarantineOnCorrupt) {
+        await quarantineCorruptSlot(this.backend, this.slot, raw);
+        return undefined;
+      }
+      throw err;
+    }
   }
 
   private async readAccount(ownerUid: bigint): Promise<T | undefined> {
@@ -245,10 +277,28 @@ export abstract class AccountSlotStore<T> {
     }
     const slot = this.accountSlot(ownerUid);
     const raw = await this.backend.load(slot);
-    if (raw !== undefined) return this.parseAccount(ownerUid, parseJsonObject(raw, slot));
+    if (raw !== undefined) {
+      try {
+        return this.parseAccount(ownerUid, parseJsonObject(raw, slot));
+      } catch (err) {
+        if (this.quarantineOnCorrupt) {
+          if (this.canWrite(ownerUid)) {
+            await quarantineCorruptSlot(this.backend, slot, raw);
+          }
+          return undefined;
+        }
+        throw err;
+      }
+    }
     if (sharedError) throw sharedError;
     const data = shared && this.pickShared(shared, ownerUid);
-    return data && this.parseAccount(ownerUid, data);
+    if (!data) return undefined;
+    try {
+      return this.parseAccount(ownerUid, data);
+    } catch (err) {
+      if (this.quarantineOnCorrupt) return undefined;
+      throw err;
+    }
   }
 
   protected async persistAccountLocked(ownerUid: bigint): Promise<void> {

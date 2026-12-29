@@ -4,8 +4,9 @@
  *
  * When enabled, suppresses outgoing read receipts, online presence, typing/recording indicators,
  * and story view notifications, while supporting per-chat exceptions and auto-read on reply.
- * State is persisted via Windows DPAPI SecureStoreBackend.
+ * Per-account state is persisted via AccountSlotStore (`spider_ghost_v1_<uid>`).
  */
+import { AccountSlotStore, parseUid } from '../core/accountSlots';
 import type { SecureStoreBackend } from '../core/keys';
 
 export const GHOST_READ = 1;
@@ -26,6 +27,14 @@ export interface GhostConfig {
   heldReads: Record<string, number>;
 }
 
+interface AccountGhostState {
+  enabled: boolean;
+  parts: number;
+  tellOnAnswer: boolean;
+  openChats: Set<string>;
+  heldReads: Map<string, number>;
+}
+
 export interface GhostUiState {
   enabled: boolean;
   parts: number;
@@ -34,62 +43,153 @@ export interface GhostUiState {
   heldReadCount: number;
 }
 
-export class SpiderGhostEngine {
-  private readonly backend: SecureStoreBackend;
-  private enabled = false;
-  private parts = GHOST_ALL;
-  private tellOnAnswer = true;
-  private readonly openChats = new Set<string>();
-  private readonly heldReads = new Map<string, number>();
-  private loaded = false;
+function defaultAccountGhost(): AccountGhostState {
+  return {
+    enabled: false,
+    parts: GHOST_ALL,
+    tellOnAnswer: true,
+    openChats: new Set(),
+    heldReads: new Map(),
+  };
+}
+
+export class SpiderGhostEngine extends AccountSlotStore<AccountGhostState> {
+  private readonly accounts = new Map<bigint, AccountGhostState>();
+  private activeAccountUid = 0n;
 
   constructor(backend: SecureStoreBackend) {
-    this.backend = backend;
+    super(backend, GHOST_SLOT, true);
   }
 
-  async load(): Promise<void> {
-    if (this.loaded) return;
-    const raw = await this.backend.load(GHOST_SLOT);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as Partial<GhostConfig>;
-        this.enabled = Boolean(parsed.enabled);
-        this.parts = typeof parsed.parts === 'number' ? (parsed.parts & GHOST_ALL) : GHOST_ALL;
-        this.tellOnAnswer = parsed.tellOnAnswer !== false;
-        this.openChats.clear();
-        for (const k of parsed.openChats || []) this.openChats.add(k);
-        this.heldReads.clear();
-        for (const [k, v] of Object.entries(parsed.heldReads || {})) {
-          if (typeof v === 'number' && v > 0) this.heldReads.set(k, v);
-        }
-      } catch {
-        // Ignore corrupted ghost config
+  setActiveAccount(ownerUid: bigint): void {
+    this.activeAccountUid = ownerUid;
+  }
+
+  private resolveUid(ownerUid?: bigint): bigint {
+    return ownerUid !== undefined && ownerUid !== 0n ? ownerUid : this.activeAccountUid;
+  }
+
+  private stateOf(ownerUid?: bigint): AccountGhostState {
+    const uid = this.resolveUid(ownerUid);
+    let st = this.accounts.get(uid);
+    if (!st) {
+      st = defaultAccountGhost();
+      this.accounts.set(uid, st);
+    }
+    return st;
+  }
+
+  protected parseAccount(_ownerUid: bigint, data: Record<string, unknown>): AccountGhostState {
+    const parsed = data as Partial<GhostConfig>;
+    const st = defaultAccountGhost();
+    st.enabled = Boolean(parsed.enabled);
+    st.parts = typeof parsed.parts === 'number' ? (parsed.parts & GHOST_ALL) : GHOST_ALL;
+    st.tellOnAnswer = parsed.tellOnAnswer !== false;
+    if (Array.isArray(parsed.openChats)) {
+      for (const k of parsed.openChats) {
+        if (typeof k === 'string') st.openChats.add(k);
       }
     }
-    this.loaded = true;
+    if (parsed.heldReads && typeof parsed.heldReads === 'object') {
+      for (const [k, v] of Object.entries(parsed.heldReads)) {
+        if (typeof v === 'number' && v > 0) st.heldReads.set(k, v);
+      }
+    }
+    return st;
   }
 
-  private async persist(): Promise<void> {
-    const data: GhostConfig = {
-      enabled: this.enabled,
-      parts: this.parts,
-      tellOnAnswer: this.tellOnAnswer,
-      openChats: Array.from(this.openChats),
-      heldReads: Object.fromEntries(this.heldReads.entries()),
+  protected applyAccount(ownerUid: bigint, account: AccountGhostState | undefined): void {
+    if (account) {
+      this.accounts.set(ownerUid, account);
+    } else {
+      this.accounts.delete(ownerUid);
+    }
+  }
+
+  protected serializeAccount(ownerUid: bigint): GhostConfig {
+    const st = this.stateOf(ownerUid);
+    return {
+      enabled: st.enabled,
+      parts: st.parts,
+      tellOnAnswer: st.tellOnAnswer,
+      openChats: Array.from(st.openChats),
+      heldReads: Object.fromEntries(st.heldReads.entries()),
     };
-    await this.backend.save(GHOST_SLOT, JSON.stringify(data));
   }
 
-  isEnabled(): boolean {
-    return this.enabled;
+  protected sharedAccountUids(shared: Record<string, unknown>): bigint[] {
+    const uids = new Set<bigint>();
+    const parsed = shared as Partial<GhostConfig>;
+    for (const k of parsed.openChats ?? []) {
+      const uid = parseUid(String(k).split(':')[0]);
+      if (uid) uids.add(uid);
+    }
+    for (const k of Object.keys(parsed.heldReads ?? {})) {
+      const uid = parseUid(k.split(':')[0]);
+      if (uid) uids.add(uid);
+    }
+    return Array.from(uids);
   }
 
-  getParts(): number {
-    return this.parts;
+  protected pickShared(shared: Record<string, unknown>, ownerUid: bigint): Record<string, unknown> | undefined {
+    const parsed = shared as Partial<GhostConfig>;
+    const prefix = `${ownerUid}:`;
+    const openChats = Array.isArray(parsed.openChats)
+      ? parsed.openChats.filter((k) => typeof k === 'string' && k.startsWith(prefix))
+      : [];
+    const heldReads: Record<string, number> = {};
+    if (parsed.heldReads && typeof parsed.heldReads === 'object') {
+      for (const [k, v] of Object.entries(parsed.heldReads)) {
+        if (k.startsWith(prefix) && typeof v === 'number' && v > 0) heldReads[k] = v;
+      }
+    }
+    if (!parsed.enabled && openChats.length === 0 && Object.keys(heldReads).length === 0
+      && parsed.parts === undefined && parsed.tellOnAnswer === undefined) {
+      return undefined;
+    }
+    return {
+      enabled: Boolean(parsed.enabled),
+      parts: typeof parsed.parts === 'number' ? (parsed.parts & GHOST_ALL) : GHOST_ALL,
+      tellOnAnswer: parsed.tellOnAnswer !== false,
+      openChats,
+      heldReads,
+    };
   }
 
-  getTellOnAnswer(): boolean {
-    return this.tellOnAnswer;
+  protected omitShared(shared: Record<string, unknown>, ownerUid: bigint): Record<string, unknown> | undefined {
+    const parsed = shared as Partial<GhostConfig>;
+    const prefix = `${ownerUid}:`;
+    const openChats = Array.isArray(parsed.openChats)
+      ? parsed.openChats.filter((k) => typeof k === 'string' && !k.startsWith(prefix))
+      : [];
+    const heldReads: Record<string, number> = {};
+    if (parsed.heldReads && typeof parsed.heldReads === 'object') {
+      for (const [k, v] of Object.entries(parsed.heldReads)) {
+        if (!k.startsWith(prefix) && typeof v === 'number' && v > 0) heldReads[k] = v;
+      }
+    }
+    if (openChats.length === 0 && Object.keys(heldReads).length === 0) {
+      return undefined;
+    }
+    return {
+      enabled: Boolean(parsed.enabled),
+      parts: typeof parsed.parts === 'number' ? (parsed.parts & GHOST_ALL) : GHOST_ALL,
+      tellOnAnswer: parsed.tellOnAnswer !== false,
+      openChats,
+      heldReads,
+    };
+  }
+
+  isEnabled(ownerUid?: bigint): boolean {
+    return this.stateOf(ownerUid).enabled;
+  }
+
+  getParts(ownerUid?: bigint): number {
+    return this.stateOf(ownerUid).parts;
+  }
+
+  getTellOnAnswer(ownerUid?: bigint): boolean {
+    return this.stateOf(ownerUid).tellOnAnswer;
   }
 
   private chatKey(ownerUid: bigint, dialogId: bigint): string {
@@ -102,12 +202,13 @@ export class SpiderGhostEngine {
 
   isChatOpen(ownerUid: bigint, dialogId: bigint): boolean {
     if (ownerUid === 0n || dialogId === 0n) return false;
-    return this.openChats.has(this.chatKey(ownerUid, dialogId));
+    return this.stateOf(ownerUid).openChats.has(this.chatKey(ownerUid, dialogId));
   }
 
   /** Returns true if a specific Ghost Mode flag applies globally (e.g. GHOST_ONLINE, GHOST_STORIES). */
-  shouldHideGlobal(flag: number): boolean {
-    return this.enabled && (this.parts & flag) !== 0;
+  shouldHideGlobal(flag: number, ownerUid?: bigint): boolean {
+    const st = this.stateOf(ownerUid);
+    return st.enabled && (st.parts & flag) !== 0;
   }
 
   /**
@@ -120,8 +221,9 @@ export class SpiderGhostEngine {
     flag: number,
     opts?: { isChannel?: boolean; isBot?: boolean; isSelf?: boolean },
   ): boolean {
-    if (!this.enabled || (this.parts & flag) === 0) return false;
-    if (ownerUid !== 0n && dialogId !== 0n && this.openChats.has(this.chatKey(ownerUid, dialogId))) {
+    const st = this.stateOf(ownerUid);
+    if (!st.enabled || (st.parts & flag) === 0) return false;
+    if (ownerUid !== 0n && dialogId !== 0n && st.openChats.has(this.chatKey(ownerUid, dialogId))) {
       return false;
     }
     if (flag === GHOST_READ && (opts?.isChannel || opts?.isBot || opts?.isSelf)) {
@@ -130,80 +232,102 @@ export class SpiderGhostEngine {
     return true;
   }
 
-  async setEnabled(next: boolean): Promise<void> {
-    await this.load();
-    this.enabled = next;
-    await this.persist();
-  }
-
-  async toggle(): Promise<boolean> {
-    await this.setEnabled(!this.enabled);
-    return this.enabled;
-  }
-
-  async setPart(flag: number, on: boolean): Promise<void> {
-    await this.load();
-    if (on) {
-      this.parts = (this.parts | flag) & GHOST_ALL;
-    } else {
-      this.parts = (this.parts & ~flag) & GHOST_ALL;
+  async setEnabled(next: boolean, ownerUid?: bigint): Promise<void> {
+    const uid = this.resolveUid(ownerUid);
+    if (uid === 0n) {
+      this.stateOf(0n).enabled = next;
+      return;
     }
-    await this.persist();
+    await this.enqueueWrite(uid, undefined, async () => {
+      this.stateOf(uid).enabled = next;
+      await this.persistAccountLocked(uid);
+    });
   }
 
-  async setTellOnAnswer(next: boolean): Promise<void> {
-    await this.load();
-    this.tellOnAnswer = next;
-    await this.persist();
+  async toggle(ownerUid?: bigint): Promise<boolean> {
+    const uid = this.resolveUid(ownerUid);
+    const next = !this.isEnabled(uid);
+    await this.setEnabled(next, uid);
+    return this.isEnabled(uid);
+  }
+
+  async setPart(flag: number, on: boolean, ownerUid?: bigint): Promise<void> {
+    const uid = this.resolveUid(ownerUid);
+    if (uid === 0n) {
+      const st = this.stateOf(0n);
+      st.parts = on ? ((st.parts | flag) & GHOST_ALL) : ((st.parts & ~flag) & GHOST_ALL);
+      return;
+    }
+    await this.enqueueWrite(uid, undefined, async () => {
+      const st = this.stateOf(uid);
+      st.parts = on ? ((st.parts | flag) & GHOST_ALL) : ((st.parts & ~flag) & GHOST_ALL);
+      await this.persistAccountLocked(uid);
+    });
+  }
+
+  async setTellOnAnswer(next: boolean, ownerUid?: bigint): Promise<void> {
+    const uid = this.resolveUid(ownerUid);
+    if (uid === 0n) {
+      this.stateOf(0n).tellOnAnswer = next;
+      return;
+    }
+    await this.enqueueWrite(uid, undefined, async () => {
+      this.stateOf(uid).tellOnAnswer = next;
+      await this.persistAccountLocked(uid);
+    });
   }
 
   async setChatOpen(ownerUid: bigint, dialogId: bigint, open: boolean): Promise<void> {
     if (ownerUid === 0n || dialogId === 0n) return;
-    await this.load();
-    const k = this.chatKey(ownerUid, dialogId);
-    if (open) {
-      this.openChats.add(k);
-    } else {
-      this.openChats.delete(k);
-    }
-    await this.persist();
+    await this.enqueueWrite(ownerUid, undefined, async () => {
+      const st = this.stateOf(ownerUid);
+      const k = this.chatKey(ownerUid, dialogId);
+      if (open) st.openChats.add(k);
+      else st.openChats.delete(k);
+      await this.persistAccountLocked(ownerUid);
+    });
   }
 
   /** Records a locally read maxId that was withheld from Telegram. */
   async holdRead(ownerUid: bigint, dialogId: bigint, maxId: number, threadId = 0n): Promise<void> {
     if (ownerUid === 0n || dialogId === 0n || maxId <= 0) return;
-    await this.load();
-    const k = this.markKey(ownerUid, dialogId, threadId);
-    const prev = this.heldReads.get(k) ?? 0;
-    if (maxId > prev) {
-      this.heldReads.set(k, maxId);
-      await this.persist();
-    }
+    await this.enqueueWrite(ownerUid, undefined, async () => {
+      const st = this.stateOf(ownerUid);
+      const k = this.markKey(ownerUid, dialogId, threadId);
+      const prev = st.heldReads.get(k) ?? 0;
+      if (maxId > prev) {
+        st.heldReads.set(k, maxId);
+        await this.persistAccountLocked(ownerUid);
+      }
+    });
   }
 
   /** Consumes and returns the withheld maxId when the user replies or explicitly reveals read status. */
   async consumeHeldRead(ownerUid: bigint, dialogId: bigint, threadId = 0n): Promise<number | undefined> {
     if (ownerUid === 0n || dialogId === 0n) return undefined;
-    await this.load();
-    const k = this.markKey(ownerUid, dialogId, threadId);
-    const val = this.heldReads.get(k);
-    if (val === undefined) return undefined;
-    this.heldReads.delete(k);
-    await this.persist();
-    return val;
+    return this.enqueueWrite(ownerUid, undefined, async () => {
+      const st = this.stateOf(ownerUid);
+      const k = this.markKey(ownerUid, dialogId, threadId);
+      const val = st.heldReads.get(k);
+      if (val === undefined) return undefined;
+      st.heldReads.delete(k);
+      await this.persistAccountLocked(ownerUid);
+      return val;
+    });
   }
 
   getHeldRead(ownerUid: bigint, dialogId: bigint, threadId = 0n): number | undefined {
-    return this.heldReads.get(this.markKey(ownerUid, dialogId, threadId));
+    return this.stateOf(ownerUid).heldReads.get(this.markKey(ownerUid, dialogId, threadId));
   }
 
   getUiState(ownerUid: bigint, openDialogId: bigint): GhostUiState {
+    const st = this.stateOf(ownerUid);
     return {
-      enabled: this.enabled,
-      parts: this.parts,
-      tellOnAnswer: this.tellOnAnswer,
+      enabled: st.enabled,
+      parts: st.parts,
+      tellOnAnswer: st.tellOnAnswer,
       isCurrentChatOpen: this.isChatOpen(ownerUid, openDialogId),
-      heldReadCount: this.heldReads.size,
+      heldReadCount: st.heldReads.size,
     };
   }
 }

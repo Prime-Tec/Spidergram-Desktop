@@ -362,7 +362,7 @@ addActionHandler('loadNearestCountry', async (global): Promise<void> => {
 });
 
 addActionHandler('signOutAllAccounts', async (): Promise<void> => {
-  await spidergramRuntime.forgetAccount().catch(() => undefined);
+  await spidergramRuntime.forgetAllAccounts().catch(() => undefined);
   try {
     await Promise.race([unregisterPushAccount(true), pause(API_DESTROY_TIMEOUT_MS)]);
     await Promise.race([callApi('destroy'), pause(API_DESTROY_TIMEOUT_MS)]);

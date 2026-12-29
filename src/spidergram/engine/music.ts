@@ -4,6 +4,7 @@
  * operator-configured HTTPS resolver (never called automatically).
  * Compatible with Android SpiderMusic.java, SpiderMusicLink.java, SpiderOwnMusic.java (commit 808ec7f3).
  */
+import { AccountSlotStore, parseUid } from '../core/accountSlots';
 import { openPlaylistMarker, sealPlaylistMarker } from '../core/archiveCodec';
 import { fromBase64UrlNoPad, toBase64UrlNoPad } from '../core/bytes';
 import type { SecureStoreBackend } from '../core/keys';
@@ -185,46 +186,51 @@ interface AccountMusicData {
   repeatMode: 'none' | 'all' | 'one';
 }
 
-export class SpiderMusicManager {
-  private readonly backend: SecureStoreBackend;
-  private readonly byAccount = new Map<string, AccountMusicData>();
-  private loaded = false;
+export class SpiderMusicManager extends AccountSlotStore<AccountMusicData> {
+  private readonly byAccount = new Map<bigint, AccountMusicData>();
 
   constructor(backend: SecureStoreBackend) {
-    this.backend = backend;
+    super(backend, MUSIC_SLOT, true);
   }
 
-  async load(): Promise<void> {
-    if (this.loaded) return;
-    const raw = await this.backend.load(MUSIC_SLOT);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as Record<string, Partial<AccountMusicData>>;
-        for (const [k, v] of Object.entries(parsed)) {
-          this.byAccount.set(k, {
-            playlists: Array.isArray(v.playlists) ? v.playlists : [],
-            ownOrigin: typeof v.ownOrigin === 'string' ? v.ownOrigin : '',
-            shuffle: Boolean(v.shuffle),
-            repeatMode: v.repeatMode === 'all' || v.repeatMode === 'one' ? v.repeatMode : 'none',
-          });
-        }
-      } catch {
-        // Ignore corrupted music state
-      }
-    }
-    this.loaded = true;
+  protected parseAccount(_ownerUid: bigint, data: Record<string, unknown>): AccountMusicData {
+    const v = data as Partial<AccountMusicData>;
+    return {
+      playlists: Array.isArray(v.playlists) ? v.playlists : [],
+      ownOrigin: typeof v.ownOrigin === 'string' ? v.ownOrigin : '',
+      shuffle: Boolean(v.shuffle),
+      repeatMode: v.repeatMode === 'all' || v.repeatMode === 'one' ? v.repeatMode : 'none',
+    };
   }
 
-  private async persist(): Promise<void> {
-    await this.backend.save(MUSIC_SLOT, JSON.stringify(Object.fromEntries(this.byAccount.entries())));
+  protected applyAccount(ownerUid: bigint, account: AccountMusicData | undefined): void {
+    if (account) this.byAccount.set(ownerUid, account);
+    else this.byAccount.delete(ownerUid);
+  }
+
+  protected serializeAccount(ownerUid: bigint): AccountMusicData {
+    return this.box(ownerUid);
+  }
+
+  protected sharedAccountUids(shared: Record<string, unknown>): bigint[] {
+    return Object.keys(shared).map(parseUid).filter((u): u is bigint => u !== undefined);
+  }
+
+  protected pickShared(shared: Record<string, unknown>, ownerUid: bigint): Record<string, unknown> | undefined {
+    const entry = shared[ownerUid.toString()];
+    return (entry && typeof entry === 'object' && !Array.isArray(entry)) ? entry as Record<string, unknown> : undefined;
+  }
+
+  protected omitShared(shared: Record<string, unknown>, ownerUid: bigint): Record<string, unknown> | undefined {
+    const { [ownerUid.toString()]: _, ...rest } = shared;
+    return Object.keys(rest).length > 0 ? rest : undefined;
   }
 
   private box(ownerUid: bigint): AccountMusicData {
-    const k = ownerUid.toString();
-    let b = this.byAccount.get(k);
+    let b = this.byAccount.get(ownerUid);
     if (!b) {
       b = { playlists: [], ownOrigin: '', shuffle: false, repeatMode: 'none' };
-      this.byAccount.set(k, b);
+      this.byAccount.set(ownerUid, b);
     }
     return b;
   }
@@ -234,48 +240,57 @@ export class SpiderMusicManager {
   }
 
   async createPlaylist(ownerUid: bigint, name: string): Promise<SpiderMusicPlaylist> {
-    await this.load();
-    const pl: SpiderMusicPlaylist = {
+    const fallback: SpiderMusicPlaylist = {
       id: `pl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       name: name.trim() || 'Плейлист',
       tracks: [],
     };
-    this.box(ownerUid).playlists.push(pl);
-    await this.persist();
-    return pl;
+    return this.enqueueWrite(ownerUid, fallback, async () => {
+      const pl: SpiderMusicPlaylist = {
+        id: `pl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        name: name.trim() || 'Плейлист',
+        tracks: [],
+      };
+      this.box(ownerUid).playlists.push(pl);
+      await this.persistAccountLocked(ownerUid);
+      return pl;
+    });
   }
 
   async deletePlaylist(ownerUid: bigint, playlistId: string): Promise<boolean> {
-    await this.load();
-    const b = this.box(ownerUid);
-    const before = b.playlists.length;
-    b.playlists = b.playlists.filter((p) => p.id !== playlistId);
-    if (b.playlists.length === before) return false;
-    await this.persist();
-    return true;
+    return this.enqueueWrite(ownerUid, false, async () => {
+      const b = this.box(ownerUid);
+      const before = b.playlists.length;
+      b.playlists = b.playlists.filter((p) => p.id !== playlistId);
+      if (b.playlists.length === before) return false;
+      await this.persistAccountLocked(ownerUid);
+      return true;
+    });
   }
 
   async addTrack(ownerUid: bigint, playlistId: string, track: SpiderMusicTrack): Promise<boolean> {
-    await this.load();
-    const pl = this.box(ownerUid).playlists.find((p) => p.id === playlistId);
-    if (!pl) return false;
-    const exists = pl.tracks.some((t) => (
-      t.webChatId === track.webChatId
-      && (track.relayWire ? t.relayWire === track.relayWire : t.messageId === track.messageId)
-    ));
-    if (exists) return false;
-    pl.tracks.push(track);
-    await this.persist();
-    return true;
+    return this.enqueueWrite(ownerUid, false, async () => {
+      const pl = this.box(ownerUid).playlists.find((p) => p.id === playlistId);
+      if (!pl) return false;
+      const exists = pl.tracks.some((t) => (
+        t.webChatId === track.webChatId
+        && (track.relayWire ? t.relayWire === track.relayWire : t.messageId === track.messageId)
+      ));
+      if (exists) return false;
+      pl.tracks.push(track);
+      await this.persistAccountLocked(ownerUid);
+      return true;
+    });
   }
 
   async removeTrack(ownerUid: bigint, playlistId: string, index: number): Promise<boolean> {
-    await this.load();
-    const pl = this.box(ownerUid).playlists.find((p) => p.id === playlistId);
-    if (!pl || index < 0 || index >= pl.tracks.length) return false;
-    pl.tracks.splice(index, 1);
-    await this.persist();
-    return true;
+    return this.enqueueWrite(ownerUid, false, async () => {
+      const pl = this.box(ownerUid).playlists.find((p) => p.id === playlistId);
+      if (!pl || index < 0 || index >= pl.tracks.length) return false;
+      pl.tracks.splice(index, 1);
+      await this.persistAccountLocked(ownerUid);
+      return true;
+    });
   }
 
   getOwnOrigin(ownerUid: bigint): string {
@@ -285,10 +300,11 @@ export class SpiderMusicManager {
   async setOwnOrigin(ownerUid: bigint, origin: string): Promise<boolean> {
     const clean = validateOwnMusicOrigin(origin);
     if (clean === undefined) return false;
-    await this.load();
-    this.box(ownerUid).ownOrigin = clean;
-    await this.persist();
-    return true;
+    return this.enqueueWrite(ownerUid, false, async () => {
+      this.box(ownerUid).ownOrigin = clean;
+      await this.persistAccountLocked(ownerUid);
+      return true;
+    });
   }
 
   findTrackByLinkKey(ownerUid: bigint, linkKey: string): SpiderMusicTrack | undefined {

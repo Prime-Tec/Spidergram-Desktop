@@ -5,6 +5,7 @@
  * Uses the existing Yandex Cloud relay endpoint (never polls more frequently than Android: 60s idle / 20s active).
  * Keys for the circle (Ed25519 signing + X25519 opening) are separate from chat encryption keys and stored via DPAPI.
  */
+import { parseUid, quarantineCorruptSlot } from '../core/accountSlots';
 import {
   asciiBytes, be64, BeReader, BeWriter, concatBytes, fromBase64, readBe32, readBe64, toBase64, toBase64UrlNoPad,
   toHex, utf8Encode,
@@ -617,9 +618,44 @@ export class SpiderCircleEngine {
   private onUpdateCb?: () => void;
   private transport: CircleTransport = {};
 
+  private writeGuard?: (ownerUid: bigint) => boolean;
+  private readonly forgottenAccounts = new Set<bigint>();
+  private readonly accountGen = new Map<bigint, number>();
+
   constructor(backend: SecureStoreBackend, onUpdate?: () => void) {
     this.backend = backend;
     this.onUpdateCb = onUpdate;
+  }
+
+  setWriteGuard(guard?: (ownerUid: bigint) => boolean): void {
+    this.writeGuard = guard;
+  }
+
+  setActiveAccount(ownerUid: bigint): void {
+    this.activeOwnerUid = ownerUid;
+  }
+
+  private genOf(uid: bigint): number {
+    return this.accountGen.get(uid) ?? 0;
+  }
+
+  private canWrite(uid: bigint): boolean {
+    if (uid === 0n || this.forgottenAccounts.has(uid)) return false;
+    return !this.writeGuard || this.writeGuard(uid);
+  }
+
+  allowAccount(uid: bigint): void {
+    if (uid === 0n) return;
+    this.forgottenAccounts.delete(uid);
+    this.accountGen.set(uid, this.genOf(uid) + 1);
+  }
+
+  private circleSlot(uid: bigint): string {
+    return `${CIRCLE_SLOT}_${uid}`;
+  }
+
+  private lookSlot(uid: bigint): string {
+    return `${LOOK_SLOT}_${uid}`;
   }
 
   setTransport(transport: CircleTransport): void {
@@ -631,12 +667,65 @@ export class SpiderCircleEngine {
     return fn(SPIDER_RELAY_URL, JSON.stringify(body));
   }
 
-  async load(): Promise<void> {
+  private async loadAccountSlot(uid: bigint): Promise<void> {
+    if (uid === 0n || this.forgottenAccounts.has(uid)) return;
+    const uidStr = uid.toString();
+    const cSlot = this.circleSlot(uid);
+    const raw = await this.backend.load(cSlot).catch(() => undefined);
+    if (raw !== undefined) {
+      try {
+        const parsed = JSON.parse(raw) as Partial<PersistedCircleState>;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('corrupt circle');
+        this.enabled = parsed.enabled !== false;
+        if (typeof parsed.cursor === 'number') this.cursor = parsed.cursor;
+        if (typeof parsed.mapVersion === 'number') this.mapVersion = parsed.mapVersion;
+        if (parsed.mapB64) this.mapBytes = fromBase64(parsed.mapB64);
+        const v = parsed.identities?.[uidStr];
+        if (v) {
+          this.identities.set(uidStr, {
+            uid,
+            device: BigInt(v.device),
+            signing: fromBase64(v.signing),
+            signingPublic: fromBase64(v.signingPublic),
+            opening: fromBase64(v.opening),
+            openingPublic: fromBase64(v.openingPublic),
+            joinedAt: v.joinedAt || 0,
+          });
+        }
+      } catch {
+        if (this.canWrite(uid)) await quarantineCorruptSlot(this.backend, cSlot, raw);
+      }
+    }
+
+    const lSlot = this.lookSlot(uid);
+    const lookRaw = await this.backend.load(lSlot).catch(() => undefined);
+    if (lookRaw !== undefined) {
+      try {
+        const parsed = JSON.parse(lookRaw) as Record<string, string>;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('corrupt look');
+        const b64 = parsed[uidStr];
+        if (b64) {
+          const look = parseSpiderLook(fromBase64(b64));
+          if (look) this.ownLooks.set(uidStr, look);
+        }
+      } catch {
+        if (this.canWrite(uid)) await quarantineCorruptSlot(this.backend, lSlot, lookRaw);
+      }
+    }
+  }
+
+  async load(opts?: { ownerUid?: bigint }): Promise<void> {
+    if (opts?.ownerUid) {
+      await this.loadAccountSlot(opts.ownerUid);
+      this.loaded = true;
+      return;
+    }
     if (this.loaded) return;
-    const raw = await this.backend.load(CIRCLE_SLOT);
+    const raw = await this.backend.load(CIRCLE_SLOT).catch(() => undefined);
     if (raw) {
       try {
         const parsed = JSON.parse(raw) as Partial<PersistedCircleState>;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('corrupt circle');
         this.enabled = parsed.enabled !== false;
         this.cursor = typeof parsed.cursor === 'number' ? parsed.cursor : 0;
         this.mapVersion = typeof parsed.mapVersion === 'number' ? parsed.mapVersion : 0;
@@ -653,27 +742,132 @@ export class SpiderCircleEngine {
           });
         }
       } catch {
-        // Ignore corrupted circle state
+        await quarantineCorruptSlot(this.backend, CIRCLE_SLOT, raw);
       }
     }
-    const lookRaw = await this.backend.load(LOOK_SLOT);
+    const lookRaw = await this.backend.load(LOOK_SLOT).catch(() => undefined);
     if (lookRaw) {
       try {
         const parsed = JSON.parse(lookRaw) as Record<string, string>;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('corrupt look');
         for (const [uidStr, b64] of Object.entries(parsed)) {
           const look = parseSpiderLook(fromBase64(b64));
           if (look) this.ownLooks.set(uidStr, look);
         }
       } catch {
-        // Ignore corrupted looks
+        await quarantineCorruptSlot(this.backend, LOOK_SLOT, lookRaw);
       }
+    }
+
+    const uids = new Set<bigint>();
+    if (this.activeOwnerUid > 0n) uids.add(this.activeOwnerUid);
+    const cp = `${CIRCLE_SLOT}_`;
+    for (const s of await this.backend.listPrefix?.(cp) ?? []) {
+      const uid = parseUid(s.slice(cp.length));
+      if (uid) uids.add(uid);
+    }
+    const lp = `${LOOK_SLOT}_`;
+    for (const s of await this.backend.listPrefix?.(lp) ?? []) {
+      const uid = parseUid(s.slice(lp.length));
+      if (uid) uids.add(uid);
+    }
+    for (const uid of uids) {
+      await this.loadAccountSlot(uid);
     }
     this.loaded = true;
   }
 
-  private async persist(): Promise<void> {
+  async reload(opts?: { ownerUid?: bigint }): Promise<void> {
+    if (opts?.ownerUid) {
+      await this.loadAccountSlot(opts.ownerUid);
+      return;
+    }
+    this.loaded = false;
+    await this.load();
+  }
+
+  async migrateAccount(uid: bigint): Promise<void> {
+    if (!this.canWrite(uid)) return;
+    await this.loadAccountSlot(uid);
+    const hasLegacyCircle = (await this.backend.load(CIRCLE_SLOT).catch(() => undefined)) !== undefined;
+    const hasLegacyLook = (await this.backend.load(LOOK_SLOT).catch(() => undefined)) !== undefined;
+    if (!hasLegacyCircle && !hasLegacyLook) return;
+    await this.persist(uid);
+    await this.persistLooks(uid);
+    await this.clearLegacyShared(uid);
+  }
+
+  private async clearLegacyShared(uid: bigint): Promise<void> {
+    const uidStr = uid.toString();
+    const raw = await this.backend.load(CIRCLE_SLOT).catch(() => undefined);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as Partial<PersistedCircleState>;
+        const ids = { ...(parsed.identities || {}) };
+        delete ids[uidStr];
+        if (Object.keys(ids).length > 0) {
+          await this.backend.save(CIRCLE_SLOT, JSON.stringify({ ...parsed, identities: ids })).catch(() => undefined);
+        } else {
+          await this.backend.remove(CIRCLE_SLOT).catch(() => undefined);
+        }
+      } catch {
+        await quarantineCorruptSlot(this.backend, CIRCLE_SLOT, raw);
+      }
+    }
+    const lookRaw = await this.backend.load(LOOK_SLOT).catch(() => undefined);
+    if (lookRaw) {
+      try {
+        const parsed = JSON.parse(lookRaw) as Record<string, string>;
+        delete parsed[uidStr];
+        if (Object.keys(parsed).length > 0) {
+          await this.backend.save(LOOK_SLOT, JSON.stringify(parsed)).catch(() => undefined);
+        } else {
+          await this.backend.remove(LOOK_SLOT).catch(() => undefined);
+        }
+      } catch {
+        await quarantineCorruptSlot(this.backend, LOOK_SLOT, lookRaw);
+      }
+    }
+  }
+
+  async forgetAccount(uid: bigint): Promise<void> {
+    if (uid === 0n) return;
+    this.forgottenAccounts.add(uid);
+    this.accountGen.set(uid, this.genOf(uid) + 1);
+    const uidStr = uid.toString();
+    if (this.activeOwnerUid === uid) {
+      this.stopPolling();
+      this.activeOwnerUid = 0n;
+    }
+    const me = this.identities.get(uidStr);
+    if (me) {
+      me.signing.fill(0);
+      me.opening.fill(0);
+      this.identities.delete(uidStr);
+    }
+    this.ownLooks.delete(uidStr);
+    this.cards.clear();
+    this.peopleCounts.clear();
+    this.metUids.clear();
+    this.openedByTag.clear();
+    this.pendingLettersByTag.clear();
+    this.wallsByChat.clear();
+    this.cursor = 0;
+    this.mapVersion = 0;
+    this.mapBytes = new Uint8Array(0);
+    await this.backend.remove(this.circleSlot(uid)).catch(() => undefined);
+    await this.backend.remove(this.lookSlot(uid)).catch(() => undefined);
+    await this.clearLegacyShared(uid);
+  }
+
+  private async persist(uid?: bigint): Promise<void> {
+    const target = uid && uid > 0n ? uid : this.activeOwnerUid;
+    if (!target || !this.canWrite(target)) return;
+    const gen = this.genOf(target);
+    const k = target.toString();
+    const v = this.identities.get(k);
     const ids: PersistedCircleState['identities'] = {};
-    for (const [k, v] of this.identities.entries()) {
+    if (v) {
       ids[k] = {
         device: v.device.toString(),
         signing: toBase64(v.signing),
@@ -690,31 +884,46 @@ export class SpiderCircleEngine {
       mapB64: this.mapBytes.length > 0 ? toBase64(this.mapBytes) : undefined,
       identities: ids,
     };
-    await this.backend.save(CIRCLE_SLOT, JSON.stringify(state));
+    const slot = this.circleSlot(target);
+    await this.backend.save(slot, JSON.stringify(state));
+    if (this.genOf(target) !== gen || this.forgottenAccounts.has(target)) {
+      await this.backend.remove(slot).catch(() => undefined);
+    }
   }
 
-  private async persistLooks(): Promise<void> {
-    const out: Record<string, string> = {};
-    for (const [k, v] of this.ownLooks.entries()) {
-      out[k] = toBase64(packSpiderLook(v));
+  private async persistLooks(uid?: bigint): Promise<void> {
+    const target = uid && uid > 0n ? uid : this.activeOwnerUid;
+    if (!target || !this.canWrite(target)) return;
+    const gen = this.genOf(target);
+    const k = target.toString();
+    const v = this.ownLooks.get(k);
+    const slot = this.lookSlot(target);
+    if (!v) {
+      await this.backend.remove(slot).catch(() => undefined);
+      return;
     }
-    await this.backend.save(LOOK_SLOT, JSON.stringify(out));
+    await this.backend.save(slot, JSON.stringify({ [k]: toBase64(packSpiderLook(v)) }));
+    if (this.genOf(target) !== gen || this.forgottenAccounts.has(target)) {
+      await this.backend.remove(slot).catch(() => undefined);
+    }
   }
 
   isEnabled(): boolean {
     return this.enabled;
   }
 
-  async setEnabled(next: boolean): Promise<void> {
-    await this.load();
+  async setEnabled(next: boolean, uid?: bigint): Promise<void> {
+    const target = uid && uid > 0n ? uid : this.activeOwnerUid;
+    await this.load(target > 0n ? { ownerUid: target } : undefined);
+    if (target > 0n && !this.canWrite(target)) return;
     this.enabled = next;
-    await this.persist();
+    await this.persist(target);
     if (!next) this.stopPolling();
     this.onUpdateCb?.();
   }
 
   async ensureIdentity(uid: bigint): Promise<CircleIdentity> {
-    await this.load();
+    await this.load({ ownerUid: uid });
     const k = uid.toString();
     let me = this.identities.get(k);
     if (!me) {
@@ -730,8 +939,10 @@ export class SpiderCircleEngine {
         openingPublic: x.publicKey,
         joinedAt: 0,
       };
-      this.identities.set(k, me);
-      await this.persist();
+      if (this.canWrite(uid)) {
+        this.identities.set(k, me);
+        await this.persist(uid);
+      }
     }
     return me;
   }
@@ -831,7 +1042,7 @@ export class SpiderCircleEngine {
       const proveData = JSON.parse(proveResp.body) as { at?: number };
       me.joinedAt = typeof proveData.at === 'number' && proveData.at > 0 ? proveData.at : nowSec;
       this.joinFailures = 0;
-      await this.persist();
+      await this.persist(uid);
       this.meetUser(uid);
 
       // Publish own look immediately if already configured
@@ -851,9 +1062,10 @@ export class SpiderCircleEngine {
 
   /** Saves own SpiderLook (status / name color / profile color) and publishes to Yandex Cloud if joined. */
   async setOwnLook(uid: bigint, look: SpiderLookData): Promise<boolean> {
-    await this.load();
+    await this.load({ ownerUid: uid });
+    if (!this.canWrite(uid)) return false;
     this.ownLooks.set(uid.toString(), look);
-    await this.persistLooks();
+    await this.persistLooks(uid);
     this.transport.onPeerLookUpdated?.(uid, look);
     this.onUpdateCb?.();
 
@@ -879,7 +1091,7 @@ export class SpiderCircleEngine {
     });
     if (resp.status === 404) {
       me.joinedAt = 0;
-      await this.persist();
+      await this.persist(me.uid);
     }
     return resp.status === 200;
   }
@@ -896,7 +1108,7 @@ export class SpiderCircleEngine {
     });
     if (resp.status === 404) {
       me.joinedAt = 0;
-      await this.persist();
+      await this.persist(me.uid);
     }
     return resp.status === 200;
   }
@@ -1236,7 +1448,7 @@ export class SpiderCircleEngine {
         }
       }
 
-      if (dirty) await this.persist();
+      if (dirty) await this.persist(this.activeOwnerUid);
       await this.askAboutPeople();
       if (changedTags.size > 0) {
         this.transport.onNotesUpdated?.(Array.from(changedTags));

@@ -9,6 +9,7 @@ import type { SecureStoreBackend, SpiderChatKey, SpiderKeyStore } from '../core/
 import type { V2RelayBox } from '../v2/manager';
 import type { SpiderAutoEngine } from './auto';
 
+import { parseUid, quarantineCorruptSlot } from '../core/accountSlots';
 import { fromBase64, toBase64, toHex } from '../core/bytes';
 import { DESKTOP_CAPS_LEVEL, type SpiderCapsStore } from '../core/caps';
 import { SPIDER_CONTROL, unwrapBytes, wrapBytes } from '../core/codec';
@@ -279,6 +280,19 @@ export class SpiderRelayEngine {
     this.accountGen.set(ownerUid, this.genOf(ownerUid) + 1);
   }
 
+  private stateSlot(ownerUid: bigint): string {
+    return `${RELAY_STATE_SLOT}_${ownerUid}`;
+  }
+
+  private outboxSlot(ownerUid: bigint): string {
+    return `${RELAY_V2_OUTBOX_SLOT}_${ownerUid}`;
+  }
+
+  hasPendingV2ControlForTest(ownerUid: bigint, wire: string): boolean {
+    const uidStr = ownerUid.toString();
+    return this.v2ControlOutbox.some((i) => i.ownerUid === uidStr && i.wire === wire);
+  }
+
   /** Strips all in-memory and persisted relay state for one logged-out account without waiting on HTTP. */
   async forgetAccount(ownerUid: bigint): Promise<void> {
     if (ownerUid === 0n) return;
@@ -311,7 +325,15 @@ export class SpiderRelayEngine {
 
     stripMaps();
 
-    // Clean persisted slots immediately (remove completely when no other account entries remain).
+    await this.backend.remove(this.stateSlot(ownerUid)).catch(() => undefined);
+    await this.backend.remove(this.outboxSlot(ownerUid)).catch(() => undefined);
+    await this.clearLegacySharedForAccount(ownerUid);
+  }
+
+  private async clearLegacySharedForAccount(ownerUid: bigint): Promise<void> {
+    const uidPrefix = `${ownerUid}:`;
+    const annA = `a:${ownerUid}:`;
+    const annW = `w:${ownerUid}:`;
     const rawState = await this.backend.load(RELAY_STATE_SLOT).catch(() => undefined);
     if (rawState) {
       try {
@@ -340,7 +362,7 @@ export class SpiderRelayEngine {
           await this.backend.remove(RELAY_STATE_SLOT).catch(() => undefined);
         }
       } catch {
-        await this.backend.remove(RELAY_STATE_SLOT).catch(() => undefined);
+        await quarantineCorruptSlot(this.backend, RELAY_STATE_SLOT, rawState);
       }
     }
 
@@ -355,17 +377,30 @@ export class SpiderRelayEngine {
           await this.backend.remove(RELAY_V2_OUTBOX_SLOT).catch(() => undefined);
         }
       } catch {
-        await this.backend.remove(RELAY_V2_OUTBOX_SLOT).catch(() => undefined);
+        await quarantineCorruptSlot(this.backend, RELAY_V2_OUTBOX_SLOT, rawOutbox);
       }
     }
   }
 
-  async reload(): Promise<void> {
+  async migrateAccount(ownerUid: bigint): Promise<void> {
+    if (!this.isAccountActive(ownerUid)) return;
+    await this.load({ ownerUid });
+    if (!this.isAccountActive(ownerUid)) return;
+    const hasLegacyState = (await this.backend.load(RELAY_STATE_SLOT).catch(() => undefined)) !== undefined;
+    const hasLegacyOutbox = (await this.backend.load(RELAY_V2_OUTBOX_SLOT).catch(() => undefined)) !== undefined;
+    if (!hasLegacyState && !hasLegacyOutbox) return;
+    await this.persist(ownerUid);
+    await this.persistV2Outbox(ownerUid);
+    await this.clearLegacySharedForAccount(ownerUid);
+  }
+
+  async reload(opts?: { ownerUid?: bigint }): Promise<void> {
+    if (opts?.ownerUid) {
+      const uid = opts.ownerUid;
+      await this.loadAccountSlot(uid, true);
+      return;
+    }
     this.loaded = false;
-    this.cursors.clear();
-    this.helloSent.clear();
-    this.announceSent.clear();
-    this.v2ControlOutbox = [];
     await this.load();
   }
 
@@ -376,91 +411,245 @@ export class SpiderRelayEngine {
     }
   }
 
-  async load(): Promise<void> {
-    if (this.loaded) return;
-    const raw = await this.backend.load(RELAY_STATE_SLOT);
-    if (raw) {
-      try {
-        const s = JSON.parse(raw) as StoredRelayState;
-        if (s.cursors) {
-          for (const [k, v] of Object.entries(s.cursors)) this.cursors.set(k, v);
-        }
-        if (s.helloSent) {
-          for (const k of s.helloSent) this.helloSent.add(k);
-        }
-        if (s.announceSent) {
-          for (const k of s.announceSent) this.announceSent.add(k);
-        }
-        if (typeof s.nextLocalId === 'number' && s.nextLocalId < 0) {
-          this.nextLocalId = s.nextLocalId;
-        }
-        if (s.wireToLocal) {
-          for (const [k, v] of Object.entries(s.wireToLocal)) this.wireToLocal.set(k, v);
-        }
-      } catch {
-        // Ignore corrupted relay cursor state
+  private applyStoredRelayState(s: StoredRelayState, filterUid?: bigint): void {
+    const uidPrefix = filterUid ? `${filterUid}:` : undefined;
+    const annA = filterUid ? `a:${filterUid}:` : undefined;
+    const annW = filterUid ? `w:${filterUid}:` : undefined;
+    if (s.cursors && typeof s.cursors === 'object') {
+      for (const [k, v] of Object.entries(s.cursors)) {
+        if ((!uidPrefix || k.startsWith(uidPrefix)) && typeof v === 'number') this.cursors.set(k, v);
       }
     }
-    const rawOutbox = await this.backend.load(RELAY_V2_OUTBOX_SLOT);
-    if (rawOutbox) {
+    if (Array.isArray(s.helloSent)) {
+      for (const k of s.helloSent) {
+        if (typeof k === 'string' && (!uidPrefix || k.startsWith(uidPrefix))) this.helloSent.add(k);
+      }
+    }
+    if (Array.isArray(s.announceSent)) {
+      for (const k of s.announceSent) {
+        if (typeof k === 'string' && (!annA || k.startsWith(annA) || k.startsWith(annW!))) this.announceSent.add(k);
+      }
+    }
+    if (typeof s.nextLocalId === 'number' && s.nextLocalId < this.nextLocalId) {
+      this.nextLocalId = s.nextLocalId;
+    }
+    if (s.wireToLocal && typeof s.wireToLocal === 'object') {
+      for (const [k, v] of Object.entries(s.wireToLocal)) {
+        if ((!uidPrefix || k.startsWith(uidPrefix)) && typeof v === 'number') this.wireToLocal.set(k, v);
+      }
+    }
+  }
+
+  private async loadAccountSlot(ownerUid: bigint, replaceExisting = false): Promise<void> {
+    if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid)) return;
+    const slot = this.stateSlot(ownerUid);
+    const raw = await this.backend.load(slot).catch(() => undefined);
+    const legacyRaw = raw === undefined ? await this.backend.load(RELAY_STATE_SLOT).catch(() => undefined) : undefined;
+    const outSlot = this.outboxSlot(ownerUid);
+    const rawOutbox = await this.backend.load(outSlot).catch(() => undefined);
+    const legacyOut = rawOutbox === undefined ? await this.backend.load(RELAY_V2_OUTBOX_SLOT).catch(() => undefined) : undefined;
+
+    if (this.forgottenAccounts.has(ownerUid)) return;
+    if (replaceExisting) {
+      const uidPrefix = `${ownerUid}:`;
+      const annA = `a:${ownerUid}:`;
+      const annW = `w:${ownerUid}:`;
+      for (const k of Array.from(this.cursors.keys())) if (k.startsWith(uidPrefix)) this.cursors.delete(k);
+      for (const k of Array.from(this.helloSent)) if (k.startsWith(uidPrefix)) this.helloSent.delete(k);
+      for (const k of Array.from(this.wireToLocal.keys())) if (k.startsWith(uidPrefix)) this.wireToLocal.delete(k);
+      for (const k of Array.from(this.announceSent)) {
+        if (k.startsWith(annA) || k.startsWith(annW)) this.announceSent.delete(k);
+      }
+      this.v2ControlOutbox = this.v2ControlOutbox.filter((i) => i.ownerUid !== ownerUid.toString());
+    }
+
+    if (raw !== undefined) {
+      try {
+        const s = JSON.parse(raw) as StoredRelayState;
+        if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error('corrupt relay state');
+        this.applyStoredRelayState(s, ownerUid);
+      } catch {
+        if (this.isAccountActive(ownerUid)) {
+          await quarantineCorruptSlot(this.backend, slot, raw);
+        }
+      }
+    } else if (legacyRaw !== undefined) {
+      try {
+        const s = JSON.parse(legacyRaw) as StoredRelayState;
+        if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error('corrupt legacy relay state');
+        this.applyStoredRelayState(s, ownerUid);
+      } catch {
+        await quarantineCorruptSlot(this.backend, RELAY_STATE_SLOT, legacyRaw);
+      }
+    }
+
+    if (rawOutbox !== undefined) {
       try {
         const arr = JSON.parse(rawOutbox) as StoredV2ControlOutboxItem[];
-        if (Array.isArray(arr)) this.v2ControlOutbox = arr;
+        if (!Array.isArray(arr)) throw new Error('corrupt relay outbox');
+        const uidStr = ownerUid.toString();
+        for (const item of arr) {
+          if (item && item.ownerUid === uidStr && !this.v2ControlOutbox.some((x) => x.id === item.id)) {
+            this.v2ControlOutbox.push(item);
+          }
+        }
       } catch {
-        // Ignore corrupted outbox
+        if (this.isAccountActive(ownerUid)) {
+          await quarantineCorruptSlot(this.backend, outSlot, rawOutbox);
+        }
       }
+    } else if (legacyOut !== undefined) {
+      try {
+        const arr = JSON.parse(legacyOut) as StoredV2ControlOutboxItem[];
+        if (!Array.isArray(arr)) throw new Error('corrupt legacy relay outbox');
+        const uidStr = ownerUid.toString();
+        for (const item of arr) {
+          if (item && item.ownerUid === uidStr && !this.v2ControlOutbox.some((x) => x.id === item.id)) {
+            this.v2ControlOutbox.push(item);
+          }
+        }
+      } catch {
+        await quarantineCorruptSlot(this.backend, RELAY_V2_OUTBOX_SLOT, legacyOut);
+      }
+    }
+  }
+
+  async load(opts?: { ownerUid?: bigint }): Promise<void> {
+    if (opts?.ownerUid) {
+      await this.loadAccountSlot(opts.ownerUid);
+      this.loaded = true;
+      return;
+    }
+    if (this.loaded) return;
+    const uids = new Set<bigint>();
+    if (this.activeOwnerUid > 0n) uids.add(this.activeOwnerUid);
+    const statePrefix = `${RELAY_STATE_SLOT}_`;
+    for (const s of await this.backend.listPrefix?.(statePrefix) ?? []) {
+      const uid = parseUid(s.slice(statePrefix.length));
+      if (uid) uids.add(uid);
+    }
+    const outPrefix = `${RELAY_V2_OUTBOX_SLOT}_`;
+    for (const s of await this.backend.listPrefix?.(outPrefix) ?? []) {
+      const uid = parseUid(s.slice(outPrefix.length));
+      if (uid) uids.add(uid);
+    }
+
+    const legacyRaw = await this.backend.load(RELAY_STATE_SLOT).catch(() => undefined);
+    if (legacyRaw !== undefined) {
+      try {
+        const s = JSON.parse(legacyRaw) as StoredRelayState;
+        if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error('corrupt legacy relay state');
+        this.applyStoredRelayState(s);
+      } catch {
+        await quarantineCorruptSlot(this.backend, RELAY_STATE_SLOT, legacyRaw);
+      }
+    }
+    const legacyOut = await this.backend.load(RELAY_V2_OUTBOX_SLOT).catch(() => undefined);
+    if (legacyOut !== undefined) {
+      try {
+        const arr = JSON.parse(legacyOut) as StoredV2ControlOutboxItem[];
+        if (!Array.isArray(arr)) throw new Error('corrupt legacy relay outbox');
+        for (const item of arr) {
+          if (item && !this.v2ControlOutbox.some((x) => x.id === item.id)) {
+            this.v2ControlOutbox.push(item);
+          }
+        }
+      } catch {
+        await quarantineCorruptSlot(this.backend, RELAY_V2_OUTBOX_SLOT, legacyOut);
+      }
+    }
+
+    for (const uid of uids) {
+      await this.loadAccountSlot(uid);
     }
     this.loaded = true;
   }
 
-  private isForgottenEntryKey(key: string): boolean {
-    for (const uid of this.forgottenAccounts) {
-      const s = uid.toString();
-      if (key.startsWith(`${s}:`) || key.startsWith(`a:${s}:`) || key.startsWith(`w:${s}:`)) return true;
+  private collectActiveUids(specificUid?: bigint): bigint[] {
+    if (specificUid !== undefined && specificUid !== 0n) return [specificUid];
+    const uids = new Set<bigint>();
+    if (this.activeOwnerUid > 0n) uids.add(this.activeOwnerUid);
+    for (const k of this.cursors.keys()) {
+      const u = parseUid(k.split(':')[0]);
+      if (u) uids.add(u);
     }
-    return false;
+    for (const k of this.helloSent) {
+      const u = parseUid(k.split(':')[0]);
+      if (u) uids.add(u);
+    }
+    for (const k of this.announceSent) {
+      const u = parseUid(k.split(':')[1]);
+      if (u) uids.add(u);
+    }
+    for (const k of this.wireToLocal.keys()) {
+      const u = parseUid(k.split(':')[0]);
+      if (u) uids.add(u);
+    }
+    for (const i of this.v2ControlOutbox) {
+      const u = parseUid(i.ownerUid);
+      if (u) uids.add(u);
+    }
+    return Array.from(uids);
   }
 
-  private async persistV2Outbox(): Promise<void> {
-    const filtered = this.v2ControlOutbox.filter((i) => {
+  private async persistV2Outbox(ownerUid?: bigint): Promise<void> {
+    this.v2ControlOutbox = this.v2ControlOutbox.filter((i) => {
       try {
         return !this.forgottenAccounts.has(BigInt(i.ownerUid));
       } catch {
         return false;
       }
     });
-    this.v2ControlOutbox = filtered;
-    if (filtered.length === 0) {
-      await this.backend.remove(RELAY_V2_OUTBOX_SLOT);
-      return;
+    for (const uid of this.collectActiveUids(ownerUid)) {
+      if (!this.isAccountActive(uid)) continue;
+      const gen = this.genOf(uid);
+      const slot = this.outboxSlot(uid);
+      const mine = this.v2ControlOutbox.filter((i) => i.ownerUid === uid.toString());
+      if (mine.length === 0) {
+        await this.backend.remove(slot).catch(() => undefined);
+      } else {
+        await this.backend.save(slot, JSON.stringify(mine));
+        if (!this.isAccountActive(uid, gen)) {
+          await this.backend.remove(slot).catch(() => undefined);
+        }
+      }
     }
-    await this.backend.save(RELAY_V2_OUTBOX_SLOT, JSON.stringify(filtered));
   }
 
-  private async persist(): Promise<void> {
-    const cursors: Record<string, number> = {};
-    for (const [k, v] of this.cursors.entries()) {
-      if (!this.isForgottenEntryKey(k)) cursors[k] = v;
+  private async persist(ownerUid?: bigint): Promise<void> {
+    for (const uid of this.collectActiveUids(ownerUid)) {
+      if (!this.isAccountActive(uid)) continue;
+      const gen = this.genOf(uid);
+      const uidPrefix = `${uid}:`;
+      const annA = `a:${uid}:`;
+      const annW = `w:${uid}:`;
+      const cursors: Record<string, number> = {};
+      for (const [k, v] of this.cursors.entries()) {
+        if (k.startsWith(uidPrefix)) cursors[k] = v;
+      }
+      const helloSent = Array.from(this.helloSent).filter((k) => k.startsWith(uidPrefix)).slice(-500);
+      const announceSent = Array.from(this.announceSent).filter((k) => k.startsWith(annA) || k.startsWith(annW)).slice(-500);
+      const wireEntries = Array.from(this.wireToLocal.entries())
+        .filter(([k]) => k.startsWith(uidPrefix))
+        .slice(-4000);
+      const slot = this.stateSlot(uid);
+      if (Object.keys(cursors).length === 0 && helloSent.length === 0
+        && announceSent.length === 0 && wireEntries.length === 0) {
+        await this.backend.remove(slot).catch(() => undefined);
+        continue;
+      }
+      const out: StoredRelayState = {
+        cursors,
+        helloSent,
+        announceSent,
+        nextLocalId: this.nextLocalId,
+        wireToLocal: Object.fromEntries(wireEntries),
+      };
+      await this.backend.save(slot, JSON.stringify(out));
+      if (!this.isAccountActive(uid, gen)) {
+        await this.backend.remove(slot).catch(() => undefined);
+      }
     }
-    const helloSent = Array.from(this.helloSent).filter((k) => !this.isForgottenEntryKey(k)).slice(-500);
-    const announceSent = Array.from(this.announceSent).filter((k) => !this.isForgottenEntryKey(k)).slice(-500);
-    // Cap wireToLocal map at 4000 entries
-    const wireEntries = Array.from(this.wireToLocal.entries())
-      .filter(([k]) => !this.isForgottenEntryKey(k))
-      .slice(-4000);
-    if (Object.keys(cursors).length === 0 && helloSent.length === 0
-      && announceSent.length === 0 && wireEntries.length === 0) {
-      await this.backend.remove(RELAY_STATE_SLOT);
-      return;
-    }
-    const out: StoredRelayState = {
-      cursors,
-      helloSent,
-      announceSent,
-      nextLocalId: this.nextLocalId,
-      wireToLocal: Object.fromEntries(wireEntries),
-    };
-    await this.backend.save(RELAY_STATE_SLOT, JSON.stringify(out));
   }
 
   getStatus(): RelayStatus {
@@ -721,7 +910,7 @@ export class SpiderRelayEngine {
       }
     }
     if (added) {
-      await this.persistV2Outbox();
+      await this.persistV2Outbox(ownerUid);
     }
     // R8: Writing to local queue is NOT confirmation — confirm ONLY after relay HTTP 200 delivery!
     await this.flushV2ControlOutbox();
@@ -799,7 +988,7 @@ export class SpiderRelayEngine {
       }
     }
     if (stateChanged && this.isAccountActive(ownerUid, gen)) {
-      await this.persist().catch(() => undefined);
+      await this.persist(ownerUid).catch(() => undefined);
     }
   }
 
@@ -924,7 +1113,7 @@ export class SpiderRelayEngine {
       });
       if (!this.isAccountActive(key.ownerUid, gen)) return;
       this.helloSent.add(hk);
-      await this.persist();
+      await this.persist(key.ownerUid);
     } catch {
       // Retry next poll
     }

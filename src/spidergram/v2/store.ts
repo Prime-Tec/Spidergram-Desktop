@@ -33,6 +33,7 @@ import {
   sealStoreBlob,
   type SpiderArchiveRecord,
 } from '../core/archiveCodec';
+import { quarantineCorruptSlot } from '../core/accountSlots';
 import { be32, be64, concatBytes, fromBase64, fromHex, toBase64, toHex } from '../core/bytes';
 import type { SecureStoreBackend } from '../core/keys';
 import { wireIdHex } from '../core/relayCodec';
@@ -45,12 +46,14 @@ import {
   type V2AtomicCommitPlan,
 } from '../engine/archive';
 import { EPOCH_ID_BYTES, extractV2AuthDeviceId } from './codec';
-import type {
-  V2ArchiveEntry,
-  V2Durability,
-  V2EpochKeyRow,
-  V2Storage,
-  V2WriteOp,
+import {
+  decodeDeviceState,
+  decodePreKeySecret,
+  type V2ArchiveEntry,
+  type V2Durability,
+  type V2EpochKeyRow,
+  type V2Storage,
+  type V2WriteOp,
 } from './engine';
 
 export interface V2ArchiveWriteContext {
@@ -207,11 +210,15 @@ export class SpiderV2Store implements V2Storage {
     const nextPendingWires = new Map<string, V2PendingWire>();
     const nextMeta = new Map<string, string>();
 
+    let deviceCorrupt = false;
     if (snap.deviceBlob) {
       const plain = openStoreBlob(key, 'device', this.ownerUid, undefined, snap.deviceBlob);
       // Continuing without the device state would create a new device in place of this one
-      if (!plain) throw new Error('corrupt v2 device state');
-      nextDeviceMeta = plain;
+      if (!plain || !decodeDeviceState(plain)) {
+        deviceCorrupt = true;
+      } else {
+        nextDeviceMeta = plain;
+      }
     }
 
     for (const c of snap.chats) {
@@ -222,6 +229,11 @@ export class SpiderV2Store implements V2Storage {
       } catch {
         // Ignore corrupt chat id
       }
+    }
+    if (deviceCorrupt) {
+      // Preserve loaded chat metadata so encrypted chats remain recognized while blocking new device creation
+      this.chats = nextChats;
+      throw new Error('corrupt v2 device state');
     }
 
     for (const r of snap.epochKeys) {
@@ -287,16 +299,29 @@ export class SpiderV2Store implements V2Storage {
       nextMeta.set(m.k, m.v);
     }
 
-    // Load all per-prekey DPAPI slots for this account
+    // Load all per-prekey DPAPI slots for this account (skip & quarantine individual corrupt pre-keys)
     const prefix = preKeySlotPrefix(this.ownerUid);
     if (this.secureStore.listPrefix) {
       const slots = await this.secureStore.listPrefix(prefix);
       for (const slot of slots) {
         const idNum = Number(slot.slice(prefix.length));
         if (!Number.isInteger(idNum) || idNum <= 0) continue;
-        const raw = await this.secureStore.load(slot);
-        if (raw) {
-          nextPreKeys.set(idNum, fromBase64(raw));
+        let raw: string | undefined;
+        try {
+          raw = await this.secureStore.load(slot);
+        } catch {
+          raw = undefined;
+          continue;
+        }
+        if (!raw) continue;
+        try {
+          const decoded = fromBase64(raw);
+          if (!decodePreKeySecret(decoded)) throw new Error('corrupt pre-key blob');
+          nextPreKeys.set(idNum, decoded);
+        } catch {
+          if (!isReadOnly) {
+            await quarantineCorruptSlot(this.secureStore, slot, raw);
+          }
         }
       }
     }

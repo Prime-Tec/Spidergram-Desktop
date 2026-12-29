@@ -2,6 +2,7 @@
  * SpiderBackupManager: A4 streaming encrypted backup management, calendar scheduling,
  * confirmed delivery (Saved Messages or folder), estimation, and two-pass restore for Desktop.
  */
+import { quarantineCorruptSlot } from '../core/accountSlots';
 import type { SpiderArchiveRecord } from '../core/archiveCodec';
 import {
   ARCHIVE_FLAG_IS_MEDIA,
@@ -226,12 +227,22 @@ export class SpiderBackupManager {
   private readonly inFlight = new Set<string>();
   private readonly accountGen = new Map<string, number>();
   private readonly forgottenAccounts = new Set<string>();
+  private writeGuard?: (ownerUid: bigint) => boolean;
 
   constructor(
     private readonly store: SecureStoreBackend,
     private readonly archive: SpiderArchiveStore,
     private readonly nowFn: () => number = () => Math.floor(Date.now() / 1000),
   ) {}
+
+  setWriteGuard(guard?: (ownerUid: bigint) => boolean): void {
+    this.writeGuard = guard;
+  }
+
+  private canWrite(ownerUid: bigint): boolean {
+    if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid.toString())) return false;
+    return !this.writeGuard || this.writeGuard(ownerUid);
+  }
 
   private genOf(key: string): number {
     return this.accountGen.get(key) ?? 0;
@@ -276,6 +287,9 @@ export class SpiderBackupManager {
         });
       } catch {
         this.settingsCache.set(key, defaultBackupSettings());
+        if (this.canWrite(ownerUid)) {
+          await quarantineCorruptSlot(this.store, `${CFG_SLOT_PREFIX}${key}`, rawCfg);
+        }
       }
     } else {
       this.settingsCache.set(key, defaultBackupSettings());
@@ -303,9 +317,8 @@ export class SpiderBackupManager {
   }
 
   async saveSettings(ownerUid: bigint, next: BackupSettings): Promise<void> {
-    if (ownerUid === 0n) return;
+    if (!this.canWrite(ownerUid)) return;
     const key = ownerUid.toString();
-    if (this.forgottenAccounts.has(key)) return;
     const gen = this.genOf(key);
     const flatIds = next.savedBackupBatches.length > 0
       ? next.savedBackupBatches.flat()
@@ -339,6 +352,9 @@ export class SpiderBackupManager {
     const key = ownerUid.toString();
     if (ownerUid === 0n || this.forgottenAccounts.has(key)) {
       throw new Error('account logged out');
+    }
+    if (!this.canWrite(ownerUid)) {
+      throw new Error('standby');
     }
     const gen = this.genOf(key);
     const code = generateRecoveryCode();

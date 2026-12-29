@@ -647,9 +647,16 @@ export class SpidergramDesktopRuntime {
   setForgetDrainTimeoutForTest(ms: number): void {
     this.v2.setForgetDrainTimeoutForTest(ms);
     this.archive.setForgetDrainTimeoutForTest(ms);
+    this.keyStore.setForgetDrainTimeoutForTest(ms);
+    this.capsStore.setForgetDrainTimeoutForTest(ms);
     this.auto.setForgetDrainTimeoutForTest(ms);
     this.noCopy.setForgetDrainTimeoutForTest(ms);
     this.securityPrefs.setForgetDrainTimeoutForTest(ms);
+    this.ghost.setForgetDrainTimeoutForTest(ms);
+    this.tags.setForgetDrainTimeoutForTest(ms);
+    this.folders.setForgetDrainTimeoutForTest(ms);
+    this.gifs.setForgetDrainTimeoutForTest(ms);
+    this.music.setForgetDrainTimeoutForTest(ms);
   }
 
   constructor(
@@ -776,11 +783,29 @@ export class SpidergramDesktopRuntime {
           }
         },
         reloadAccountState: async (ownerUid) => {
+          await this.keyStore.reload({ ownerUid });
           await this.noCopy.reload({ ownerUid });
           await this.unwanted.load(ownerUid);
+          await this.backup.loadAccount(ownerUid).catch(() => undefined);
+          await this.relay.reload({ ownerUid }).catch(() => undefined);
+          await this.ghost.reload({ ownerUid }).catch(() => undefined);
+          await this.tags.reload({ ownerUid }).catch(() => undefined);
+          await this.folders.reload({ ownerUid }).catch(() => undefined);
+          await this.gifs.reload({ ownerUid }).catch(() => undefined);
+          await this.music.reload({ ownerUid }).catch(() => undefined);
+          await this.circle.reload({ ownerUid }).catch(() => undefined);
           if (!this.v2.isLeader(ownerUid)) await this.later.reload(ownerUid);
         },
-        migrateAccountState: (ownerUid) => this.noCopy.migrateAccount(ownerUid),
+        migrateAccountState: async (ownerUid) => {
+          await this.noCopy.migrateAccount(ownerUid).catch(() => undefined);
+          await this.relay.migrateAccount(ownerUid).catch(() => undefined);
+          await this.ghost.migrateAccount(ownerUid).catch(() => undefined);
+          await this.tags.migrateAccount(ownerUid).catch(() => undefined);
+          await this.folders.migrateAccount(ownerUid).catch(() => undefined);
+          await this.gifs.migrateAccount(ownerUid).catch(() => undefined);
+          await this.music.migrateAccount(ownerUid).catch(() => undefined);
+          await this.circle.migrateAccount(ownerUid).catch(() => undefined);
+        },
         onLeadershipChanged: (ownerUid, isLeader) => {
           if (isLeader) {
             this.broadcastStateSync(ownerUid);
@@ -805,6 +830,13 @@ export class SpidergramDesktopRuntime {
     this.auto.setWriteGuard(canWriteAccount);
     this.noCopy.setWriteGuard(canWriteAccount);
     this.relay.setWriteGuard(canWriteAccount);
+    this.backup.setWriteGuard(canWriteAccount);
+    this.ghost.setWriteGuard(canWriteAccount);
+    this.tags.setWriteGuard(canWriteAccount);
+    this.folders.setWriteGuard(canWriteAccount);
+    this.gifs.setWriteGuard(canWriteAccount);
+    this.music.setWriteGuard(canWriteAccount);
+    this.circle.setWriteGuard(canWriteAccount);
 
     this.auto.setV2ChatGuard((ownerUid, dialogId) => this.v2.isV2ChatSync(ownerUid, dialogId));
 
@@ -925,19 +957,19 @@ export class SpidergramDesktopRuntime {
     if (!this.initPromise) {
       this.initPromise = (async () => {
         await Promise.all([
-          this.keyStore.load(),
-          this.capsStore.load(),
-          this.auto.load(),
-          this.relay.load(),
-          this.noCopy.load(),
-          this.securityPrefs.load(),
-          this.ghost.load(),
-          this.tags.load(),
-          this.folders.load(),
-          this.gifs.load(),
-          this.circle.load(),
-          this.music.load(),
-          this.themes.load(),
+          this.keyStore.load().catch(() => undefined),
+          this.capsStore.load().catch(() => undefined),
+          this.auto.load().catch(() => undefined),
+          this.relay.load().catch(() => undefined),
+          this.noCopy.load().catch(() => undefined),
+          this.securityPrefs.load().catch(() => undefined),
+          this.ghost.load().catch(() => undefined),
+          this.tags.load().catch(() => undefined),
+          this.folders.load().catch(() => undefined),
+          this.gifs.load().catch(() => undefined),
+          this.circle.load().catch(() => undefined),
+          this.music.load().catch(() => undefined),
+          this.themes.load().catch(() => undefined),
         ]);
         this.initialized = true;
         this.scheduleStartupUpdateCheck();
@@ -1105,7 +1137,11 @@ export class SpidergramDesktopRuntime {
    */
   isExplicitlyPlain(ownerUid: bigint, dialogId: bigint, topicId = 0n): boolean {
     if (ownerUid === 0n || dialogId === 0n || !isSupportedSpiderDialog(ownerUid, dialogId)) return true;
-    if (!this.initialized || !this.v2.isAccountLoadedSync(ownerUid)) return false;
+    const v2Loaded = this.v2.isAccountLoadedSync(ownerUid);
+    const v2UnreadableFallback = !v2Loaded
+      && this.v2.isAccountUnreadableSync(ownerUid)
+      && this.plaintextRuleStores.every((store) => store.isReadable(ownerUid) && store.isSaved(ownerUid));
+    if (!this.initialized || (!v2Loaded && !v2UnreadableFallback)) return false;
     if (this.plaintextRuleStores.some((store) => !store.isSaved(ownerUid))) return false;
     if (dialogId < 0n && this.encryptedSupergroupTargets.has(`${ownerUid}:${dialogId}`)) return false;
     if (!this.isEncryptedOrWaitingDialog(ownerUid, dialogId)) {
@@ -1314,6 +1350,11 @@ export class SpidergramDesktopRuntime {
           case 'archived':
             if (!isLeader) void this.showArchivedPendingMessages(ownerUid);
             break;
+          case 'account_logout':
+            this.archive.markAccountForgotten(ownerUid);
+            void this.archive.closeLocalHandle(ownerUid);
+            this.deactivateLeaderServicesForAccount(ownerUid);
+            break;
         }
       };
       this.syncChannels.set(key, ch);
@@ -1491,7 +1532,7 @@ export class SpidergramDesktopRuntime {
     this.relay.setContext({ ownerUid, telegramConnected: this.telegramConnected });
     await this.later.start(ownerUid);
     if (ownerUid !== this.currentUserId || this.forgottenAccounts.has(uidStr) || !this.v2.isLeader(ownerUid)) return;
-    await this.relay.reload().catch(() => undefined);
+    await this.relay.reload({ ownerUid }).catch(() => undefined);
     if (ownerUid !== this.currentUserId || this.forgottenAccounts.has(uidStr) || !this.v2.isLeader(ownerUid)) return;
     this.relay.start();
     this.circle.startPolling(ownerUid, false);
@@ -1632,11 +1673,21 @@ export class SpidergramDesktopRuntime {
     this.forgottenAccounts.delete(next.toString());
     this.archive.allowAccount(next);
     this.v2.allowAccount(next);
+    this.keyStore.allowAccount(next);
+    this.capsStore.allowAccount(next);
     this.auto.allowAccount(next);
     this.noCopy.allowAccount(next);
     this.securityPrefs.allowAccount(next);
     this.relay.allowAccount(next);
     this.backup.allowAccount(next);
+    this.ghost.allowAccount(next);
+    this.ghost.setActiveAccount(next);
+    this.tags.allowAccount(next);
+    this.folders.allowAccount(next);
+    this.gifs.allowAccount(next);
+    this.music.allowAccount(next);
+    this.circle.allowAccount(next);
+    this.circle.setActiveAccount(next);
     this.currentUserId = next;
     this.later.stop();
     this.leaderServicesActivated.clear();
@@ -1720,6 +1771,8 @@ export class SpidergramDesktopRuntime {
     this.relay.stop();
     this.circle.stopPolling();
     this.avatars.clear();
+    // Notify sibling windows to close their DB handles immediately before deleteDatabase runs
+    this.postToSiblings(uid, { type: 'account_logout' });
     this.closeSyncChannels(uid);
 
     const errors: Error[] = [];
@@ -1731,11 +1784,19 @@ export class SpidergramDesktopRuntime {
     };
     await Promise.all([
       v2ThenArchive(),
+      this.keyStore.forgetAccount(uid).catch((err: Error) => errors.push(err)),
+      this.capsStore.forgetAccount(uid).catch((err: Error) => errors.push(err)),
       this.relay.forgetAccount(uid).catch((err: Error) => errors.push(err)),
       this.backup.forgetAccount(uid).catch((err: Error) => errors.push(err)),
       this.auto.forgetAccount(uid).catch((err: Error) => errors.push(err)),
       this.noCopy.forgetAccount(uid).catch((err: Error) => errors.push(err)),
       this.securityPrefs.forgetAccount(uid).catch((err: Error) => errors.push(err)),
+      this.ghost.forgetAccount(uid).catch((err: Error) => errors.push(err)),
+      this.tags.forgetAccount(uid).catch((err: Error) => errors.push(err)),
+      this.folders.forgetAccount(uid).catch((err: Error) => errors.push(err)),
+      this.gifs.forgetAccount(uid).catch((err: Error) => errors.push(err)),
+      this.music.forgetAccount(uid).catch((err: Error) => errors.push(err)),
+      this.circle.forgetAccount(uid).catch((err: Error) => errors.push(err)),
     ]);
 
     this.outgoingIntentByMsgKey.clear();
@@ -1758,7 +1819,38 @@ export class SpidergramDesktopRuntime {
     this.inFlightRelayWires.clear();
     this.knownUsers.clear();
     this.knownUserFullInfo.clear();
+    this.pendingRelayEdits.clear();
+    this.encryptedSupergroupTargets.clear();
+    this.pendingSupergroupMigrations.clear();
+    this.plainMessages.clear();
+    this.noteKeyToMsgKeys.clear();
+    this.pendingOutgoingNotes.clear();
+    this.dialogToWebChat.clear();
+    this.knownPeers.clear();
     this.notifyUi();
+    if (errors.length > 0) throw errors[0];
+  }
+
+  /** Wipes EVERY account present in local Spidergram storage (used by "Sign out of all accounts", B18). */
+  async forgetAllAccounts(): Promise<void> {
+    const uids = new Set<bigint>();
+    if (this.currentUserId > 0n) uids.add(this.currentUserId);
+    const allSlots = await this.store.listPrefix?.('').catch(() => []) ?? [];
+    for (const slot of allSlots) {
+      const m = /(?:^|_)(\d{4,20})(?:_\d+)?$/.exec(slot);
+      if (m) {
+        try {
+          const uid = BigInt(m[1]);
+          if (uid > 0n) uids.add(uid);
+        } catch {
+          // Ignore non-numeric suffix
+        }
+      }
+    }
+    const errors: Error[] = [];
+    for (const uid of uids) {
+      await this.forgetAccount(uid).catch((err: Error) => errors.push(err));
+    }
     if (errors.length > 0) throw errors[0];
   }
 
@@ -7962,7 +8054,7 @@ export class SpidergramDesktopRuntime {
     // View-once messages are never archived, so the owner window could not hand the text back
     if (!viewOnce) void this.passToLeader(ownerUid, msg).catch(() => undefined);
     msg.content = {
-      text: { text: V2_TEXT_WAITING_KEY },
+      text: { text: viewOnce ? '🔒 Откройте в основном окне' : V2_TEXT_WAITING_KEY },
       ...(origTtlSeconds ? { ttlSeconds: origTtlSeconds } : {}),
     };
     this.msgMeta.set(messageKey(msg), {
