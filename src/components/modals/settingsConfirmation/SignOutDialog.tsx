@@ -80,13 +80,9 @@ const SignOutDialog = ({ isOpen, onClose }: OwnProps) => {
       setLaterCount(spidergramRuntime.getLaterCount());
       const uid = spidergramRuntime.getCurrentUserId();
       if (uid !== 0n) {
-        if (spidergramRuntime.keyStore.hasAnyKeys(uid)) {
-          setHasSpiderData(true);
-        } else {
-          void spidergramRuntime.archive.exportRecords(uid)
-            .then((recs) => setHasSpiderData(recs.length > 0))
-            .catch(() => setHasSpiderData(false));
-        }
+        void spidergramRuntime.hasLocalDataForAccount(uid)
+          .then(setHasSpiderData)
+          .catch(() => setHasSpiderData(false));
       } else {
         setHasSpiderData(false);
       }

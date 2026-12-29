@@ -163,8 +163,8 @@ export interface V2DecryptedPendingItem {
 export interface V2ManagerTransport {
   /** Sends a v2 control packet via Telegram MTProto; returns true ONLY on real server ack (no error). */
   sendControlTelegram(ownerUid: bigint, dialogId: bigint, wire: string): Promise<boolean>;
-  /** Best-effort backup-channel post for ANNOUNCE_V2 / VOUCH_V2. */
-  postControlRelay(ownerUid: bigint, dialogId: bigint, wire: string, extraRelayKeys?: Uint8Array[]): Promise<void>;
+  /** Best-effort backup-channel post for ANNOUNCE_V2 / VOUCH_V2. Returns true when confirmed on at least one mailbox. */
+  postControlRelay(ownerUid: bigint, dialogId: bigint, wire: string, extraRelayKeys?: Uint8Array[]): Promise<boolean | void>;
   /** Durable backup-channel write targeting ONLY prior known boxes (excluding excludeEpochHex). Returns true ONLY after durable persist! */
   postControlRelayDurable(
     ownerUid: bigint,
@@ -1032,7 +1032,7 @@ export class SpiderV2Manager {
     const out: bigint[] = [];
     for (const wCid of rt.store.listChatIds()) {
       const cs = rt.engine.chat(wCid);
-      if (cs.epochs.size > 0) {
+      if (cs.epochs.size > 0 || cs.protocolVersion >= 2) {
         const d = rt.store.resolveDialogIdForWireChat(wCid);
         if (d !== 0n) out.push(d);
       }
@@ -1835,7 +1835,9 @@ export class SpiderV2Manager {
             if (retries < this.catchupMaxTransientRetries
               && (!this.transport.isTelegramConnected || this.transport.isTelegramConnected())) {
               retries++;
-              const delayMs = Math.min(transientRetryDelayMs(res.errorText, retries), this.catchupRetryBaseMs);
+              const hasExplicitWait = Boolean(res.errorText && /WAIT_(\d+)/i.test(res.errorText));
+              const rawDelay = transientRetryDelayMs(res.errorText, retries);
+              const delayMs = hasExplicitWait ? rawDelay : Math.min(rawDelay, this.catchupRetryBaseMs);
               await sleepMs(delayMs);
               continue;
             }
@@ -2231,7 +2233,6 @@ export class SpiderV2Manager {
       }
       if (!rt.store.getMeta(`ann_v2:${wCid.toString()}`) && this.autoEngine.isAutoEnabled(ownerUid, dialogId)) {
         needInitialAnnounce = true;
-        await rt.store.putMeta(`ann_v2:${wCid.toString()}`, '1');
       }
     });
 
@@ -2255,17 +2256,22 @@ export class SpiderV2Manager {
     if (!rt || !rt.isActiveLeader()) return undefined;
     const wCid = wireChatId(ownerUid, dialogId);
     let wire: string | undefined;
+    let preKeyId = 0;
     await rt.enqueue(async () => {
       if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
       wire = rt.engine.buildAnnounce(wCid, needEpoch);
-      if (wire && !needEpoch) {
-        await rt.store.putMeta(`ann_v2:${wCid.toString()}`, String(rt.engine.deviceState().currentPreKeyId));
-      }
+      preKeyId = rt.engine.deviceState().currentPreKeyId;
     });
     if (wire) {
-      await this.transport.sendControlTelegram(ownerUid, dialogId, wire).catch(() => false);
-      await this.transport.postControlRelay(ownerUid, dialogId, wire).catch(() => undefined);
+      const tgSent = await this.transport.sendControlTelegram(ownerUid, dialogId, wire).catch(() => false);
+      const relaySent = Boolean(await this.transport.postControlRelay(ownerUid, dialogId, wire).catch(() => false));
+      if ((tgSent || relaySent) && !needEpoch && preKeyId > 0) {
+        await rt.enqueue(async () => {
+          if (!rt.isActiveLeader()) return;
+          await rt.store.putMeta(`ann_v2:${wCid.toString()}`, String(preKeyId));
+        });
+      }
     }
     return wire;
   }

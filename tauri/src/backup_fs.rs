@@ -119,21 +119,29 @@ pub fn spider_backup_finish(handle: String) -> Result<String, String> {
       .remove(&handle)
       .ok_or_else(|| "unknown backup handle".to_string())?
   };
-  entry
+  let flush_res = entry
     .file
     .flush()
-    .map_err(|e| format!("flush backup failed: {e}"))?;
-  entry
-    .file
-    .sync_all()
-    .map_err(|e| format!("sync backup failed: {e}"))?;
+    .map_err(|e| format!("flush backup failed: {e}"))
+    .and_then(|_| {
+      entry
+        .file
+        .sync_all()
+        .map_err(|e| format!("sync backup failed: {e}"))
+    });
   drop(entry.file);
+  if let Err(err) = flush_res {
+    let _ = fs::remove_file(&entry.tmp_path);
+    return Err(err);
+  }
 
   if entry.final_path.exists() {
     let _ = fs::remove_file(&entry.final_path);
   }
-  fs::rename(&entry.tmp_path, &entry.final_path)
-    .map_err(|e| format!("rename backup failed: {e}"))?;
+  if let Err(e) = fs::rename(&entry.tmp_path, &entry.final_path) {
+    let _ = fs::remove_file(&entry.tmp_path);
+    return Err(format!("rename backup failed: {e}"));
+  }
   Ok(entry.final_path.to_string_lossy().to_string())
 }
 

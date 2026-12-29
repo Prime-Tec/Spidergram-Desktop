@@ -10,6 +10,7 @@ import { getFeedMediaKind } from '../../../../global/helpers/feed';
 import { getMessageReplyInfo } from '../../../../global/helpers/replies';
 import { tryParseDeepLink } from '../../../../util/deepLinkParser';
 import { getRichQuoteText } from '../../../../util/text/richQuote';
+import { spidergramRuntime } from '../../../../spidergram/runtime/spidergramRuntime';
 
 import useLastCallback from '../../../../hooks/useLastCallback';
 
@@ -71,6 +72,30 @@ export default function useInnerHandlers({
 
   const handleSenderClick = useLastCallback(() => {
     if (!senderPeer) {
+      if (asForwarded) {
+        void spidergramRuntime.resolveForwardOriginOnClick(chatId, messageId, isScheduled).then((res) => {
+          if (res.ok) {
+            if (!isScheduled) {
+              reportFeedMessageEvent({
+                chatId, threadId, messageId, action: 'open_channel',
+              });
+            }
+            if (res.channelPostId) {
+              focusMessage({ chatId: res.peerId, messageId: res.channelPostId });
+            } else {
+              openChat({ id: res.peerId });
+            }
+          } else {
+            showNotification({
+              message: {
+                key: 'HidAccount',
+                options: { withNodes: true, withMarkdown: true, renderTextFilters: ['br', 'links'] },
+              },
+            });
+          }
+        });
+        return;
+      }
       showNotification({
         message: {
           key: 'HidAccount',

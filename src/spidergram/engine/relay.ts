@@ -919,21 +919,21 @@ export class SpiderRelayEngine {
     return trackedIds.some((id) => !stillQueued.has(id));
   }
 
-  /** Best-effort send of ANNOUNCE_V2 / VOUCH_V2 over current mailboxes (deduplicated per mailbox). */
+  /** Best-effort send of ANNOUNCE_V2 / VOUCH_V2 over current mailboxes (deduplicated per mailbox). Returns true if confirmed on at least one mailbox. */
   async postV2Control(
     ownerUid: bigint,
     dialogId: bigint,
     wire: string,
     extraRelayKeys?: Uint8Array[],
-  ): Promise<void> {
-    if (!this.canPollAccount(ownerUid)) return;
+  ): Promise<boolean> {
+    if (!this.canPollAccount(ownerUid)) return false;
     const gen = this.genOf(ownerUid);
     await this.load();
-    if (!this.isAccountActive(ownerUid, gen)) return;
+    if (!this.isAccountActive(ownerUid, gen)) return false;
     const signer = this.resolveOwnRelaySigner(ownerUid);
-    if (!signer) return;
+    if (!signer) return false;
     const raw = unwrapBytes(wire);
-    if (!raw) return;
+    if (!raw) return false;
     const isRegularAnnounce = raw.length >= 2 && raw[0] === SPIDER_CONTROL && raw[1] === TYPE_ANNOUNCE_V2
       ? parseAnnounceV2(wire)
       : undefined;
@@ -955,11 +955,16 @@ export class SpiderRelayEngine {
       }
     }
     let stateChanged = false;
+    let deliveredAny = false;
     for (const t of [...targets, ...extraMatched]) {
       const dedupKey = announceIdentity
         ? `a:${ownerUid}:${t.boxHex}:${announceIdentity}`
         : `w:${ownerUid}:${t.boxHex}:${wid}`;
-      if (this.announceSent.has(dedupKey) || this.inFlightControls.has(dedupKey)) {
+      if (this.announceSent.has(dedupKey)) {
+        deliveredAny = true;
+        continue;
+      }
+      if (this.inFlightControls.has(dedupKey)) {
         continue;
       }
       this.inFlightControls.add(dedupKey);
@@ -974,13 +979,14 @@ export class SpiderRelayEngine {
           replyTo: 0,
           envelope: raw,
         });
-        if (!this.isAccountActive(ownerUid, gen)) return;
+        if (!this.isAccountActive(ownerUid, gen)) return false;
         this.announceSent.add(dedupKey);
         if (this.announceSent.size > 500) {
           const oldest = this.announceSent.values().next().value;
           if (oldest) this.announceSent.delete(oldest);
         }
         stateChanged = true;
+        deliveredAny = true;
       } catch {
         // Best-effort: failed send stays eligible for retry
       } finally {
@@ -990,6 +996,7 @@ export class SpiderRelayEngine {
     if (stateChanged && this.isAccountActive(ownerUid, gen)) {
       await this.persist(ownerUid).catch(() => undefined);
     }
+    return deliveredAny;
   }
 
   /** Flushes persisted v2 control outbox items over HTTP: single concurrent run, removes ONLY sent/expired IDs. */

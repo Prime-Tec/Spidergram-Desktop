@@ -113,6 +113,7 @@ export interface ArchiveBackend {
   putRow(ownerUid: bigint, row: StoredArchiveRow, replaceSameDialogMsg: boolean, replacesWireHex?: string): Promise<void>;
   getRow(ownerUid: bigint, wireHex: string): Promise<StoredArchiveRow | undefined>;
   getAllRows(ownerUid: bigint): Promise<StoredArchiveRow[]>;
+  countRows(ownerUid: bigint): Promise<number>;
   importRowsAtomic(ownerUid: bigint, rows: StoredArchiveRow[]): Promise<number>;
   deleteByWireHexes(ownerUid: bigint, wireHexes: string[]): Promise<void>;
   deleteByMsgIds(ownerUid: bigint, dialogId: bigint | undefined, msgIds: number[]): Promise<void>;
@@ -298,6 +299,16 @@ export class IndexedDbArchiveBackend implements ArchiveBackend {
       const req = tx.objectStore(STORE_RECORDS).getAll();
       req.onsuccess = () => resolve((req.result as StoredArchiveRow[]) ?? []);
       req.onerror = () => reject(req.error ?? new Error('idb getAll failed'));
+    });
+  }
+
+  async countRows(ownerUid: bigint): Promise<number> {
+    const db = await this.openDb(ownerUid);
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_RECORDS, 'readonly');
+      const req = tx.objectStore(STORE_RECORDS).count();
+      req.onsuccess = () => resolve(typeof req.result === 'number' ? req.result : 0);
+      req.onerror = () => reject(req.error ?? new Error('idb count failed'));
     });
   }
 
@@ -777,6 +788,10 @@ export class MemoryWalArchiveBackend implements ArchiveBackend {
 
   async getAllRows(ownerUid: bigint): Promise<StoredArchiveRow[]> {
     return Array.from(this.mapOf(ownerUid).values()).map((r) => ({ ...r, blob: r.blob.slice() }));
+  }
+
+  async countRows(ownerUid: bigint): Promise<number> {
+    return this.mapOf(ownerUid).size;
   }
 
   async importRowsAtomic(ownerUid: bigint, rows: StoredArchiveRow[]): Promise<number> {
@@ -1783,6 +1798,14 @@ export class SpiderArchiveStore {
   async hasMediaFile(ownerUid: bigint, wireHex: string): Promise<boolean> {
     if (ownerUid === 0n || !wireHex || this.forgottenAccounts.has(ownerUid.toString())) return false;
     return this.backend.hasMediaBlob(ownerUid, wireHex);
+  }
+
+  /** Counts stored archive rows for this account without reading or decrypting any record blobs. */
+  async countRecordsFast(ownerUid: bigint): Promise<number> {
+    if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid.toString())) return 0;
+    const mem = this.memCache.get(ownerUid.toString());
+    if (mem && mem.size > 0) return mem.size;
+    return this.backend.countRows(ownerUid).catch(() => 0);
   }
 
   async exportRecords(

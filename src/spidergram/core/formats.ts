@@ -551,6 +551,12 @@ export interface SpiderQuote {
   offset: number;
 }
 
+export const FORWARD_FLAG_USERNAME = 1;
+
+export function isSpiderForwardUsername(name: string | undefined): boolean {
+  return Boolean(name && /^[A-Za-z0-9_]{1,32}$/.test(name));
+}
+
 export interface SpiderForward {
   fromId: bigint;
   fromName: string;
@@ -560,6 +566,8 @@ export interface SpiderForward {
   target: bigint;
   savedPeer: bigint;
   savedId: number;
+  /** Optional public username (without "@") for click-to-open resolution on unknown peers. */
+  username?: string;
 }
 
 export interface SpiderReplyFrom {
@@ -643,7 +651,9 @@ export function packExtras(e: SpiderExtras): Uint8Array {
   }
   if (e.forward) {
     const v = new TlWriter();
-    v.writeInt32(0); // reserved flags
+    const rawUsername = e.forward.username?.replace(/^@/, '') ?? '';
+    const named = e.forward.fromId !== 0n && isSpiderForwardUsername(rawUsername);
+    v.writeInt32(named ? FORWARD_FLAG_USERNAME : 0);
     v.writeInt64(e.forward.target);
     v.writeInt64(e.forward.fromId);
     v.writeString(cut(e.forward.fromName, MAX_EXTRAS_NAME));
@@ -652,6 +662,9 @@ export function packExtras(e: SpiderExtras): Uint8Array {
     v.writeString(cut(e.forward.postAuthor, MAX_EXTRAS_NAME));
     v.writeInt64(e.forward.savedPeer);
     v.writeInt32(e.forward.savedId);
+    if (named) {
+      v.writeString(rawUsername);
+    }
     put(TAG_FORWARD, v);
   }
   if (e.groupId && e.groupId !== 0n) {
@@ -738,17 +751,28 @@ export function unpackExtras(bytes: Uint8Array | undefined): SpiderExtras {
           if (text) e.quote = { offset, text, entities };
         } else if (tag === TAG_FORWARD) {
           const v = new TlReader(value);
-          v.readInt32(); // reserved flags
-          e.forward = {
+          const flags = v.readInt32();
+          const fwd: SpiderForward = {
             target: v.readInt64(),
             fromId: v.readInt64(),
             fromName: cut(v.readString(), MAX_EXTRAS_NAME),
-            date: v.readInt32(),
-            channelPost: v.readInt32(),
+            date: Math.max(0, v.readInt32()),
+            channelPost: Math.max(0, v.readInt32()),
             postAuthor: cut(v.readString(), MAX_EXTRAS_NAME),
             savedPeer: v.remaining >= 12 ? v.readInt64() : 0n,
-            savedId: v.remaining >= 4 ? v.readInt32() : 0,
+            savedId: v.remaining >= 4 ? Math.max(0, v.readInt32()) : 0,
           };
+          if ((flags & FORWARD_FLAG_USERNAME) !== 0 && v.remaining > 0) {
+            try {
+              const uname = v.readString();
+              if (isSpiderForwardUsername(uname)) {
+                fwd.username = uname;
+              }
+            } catch {
+              // Message remains readable without username
+            }
+          }
+          e.forward = fwd;
         } else if (tag === TAG_GROUP) {
           e.groupId = new TlReader(value).readInt64();
         } else if (tag === TAG_REPLY_FROM) {
