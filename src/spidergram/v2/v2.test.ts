@@ -454,8 +454,8 @@ describe('Spidergram v2 core (codec, transactional engine & cross-platform vecto
       X.engine.chat(chatId).maxEpochSeq = 5;
       const rX = X.engine.rotateEpoch(chatId, true);
       const kRes = B.engine.onKeysV2(chatId, rX.packets[0], true);
-      expect(kRes.accepted).toBe(true);
-      expect(kRes.needRotation).toBe(true);
+      expect(kRes.accepted).toBe(false);
+      expect(kRes.reason).toBe('held_untrusted_sender');
       expect(B.engine.chat(chatId).knownDevices.get('1:66')?.trusted).toBe(false);
       // B still sends on clean {A,B} epoch, so X cannot read!
       const bMsg = B.engine.sendMessage(chatId, CONTEXT_MESSAGE, utf8Encode('for A only'), false, false, false);

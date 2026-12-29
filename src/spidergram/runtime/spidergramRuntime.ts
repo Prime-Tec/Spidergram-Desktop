@@ -597,6 +597,9 @@ export class SpidergramDesktopRuntime {
   private readonly noteKeyToMsgKeys = new Map<string, Set<string>>();
   /** Pending SpiderNotes for outgoing ordinary messages awaiting server id/date in updateMessageSendSucceeded */
   private readonly pendingOutgoingNotes = new Map<string, { emojis?: CustomEmojiSpan[]; effectId?: bigint; text: string }>();
+  /** Supergroups known to be migrating from an encrypted basic group: block plaintext until migration settles. */
+  private readonly encryptedSupergroupTargets = new Set<string>();
+  private readonly pendingSupergroupMigrations = new Map<string, Promise<void>>();
   /** Known Telegram Premium users (SpiderLook never overrides real Telegram Premium) */
   private readonly premiumUsers = new Set<string>();
   /** Ciphertext size threshold above which files split into SpiderParts (overridable in tests) */
@@ -1081,6 +1084,7 @@ export class SpidergramDesktopRuntime {
     if (ownerUid === 0n || dialogId === 0n || !isSupportedSpiderDialog(ownerUid, dialogId)) return true;
     if (!this.initialized || !this.v2.isAccountLoadedSync(ownerUid)) return false;
     if (this.plaintextRuleStores.some((store) => !store.isSaved(ownerUid))) return false;
+    if (dialogId < 0n && this.encryptedSupergroupTargets.has(`${ownerUid}:${dialogId}`)) return false;
     if (!this.isEncryptedOrWaitingDialog(ownerUid, dialogId)) {
       return !this.auto.waitsForKey(
         ownerUid,
@@ -2503,7 +2507,18 @@ export class SpidergramDesktopRuntime {
     if (uid === 0n) throw new Error('not logged in');
     const dialogId = webChatId ? safeToSpiderDialogId(webChatId) : 0n;
     const records = await this.archive.exportRecords(uid, dialogId !== 0n ? { dialogId } : undefined);
-    const packet = await this.auto.sealOwnHistoryTransfer(uid, dialogId, targetDeviceKey, records);
+    const [uStr, dStr] = targetDeviceKey.split(':');
+    let v2Target: DeviceBundle | undefined;
+    try {
+      const tUid = BigInt(uStr || '0');
+      const tDid = BigInt(dStr || '0');
+      if (tUid > 0n && tDid > 0n) {
+        v2Target = this.v2.findEncryptionTargetAcrossChatsSync(uid, tUid, tDid, dialogId);
+      }
+    } catch {
+      // Ignore malformed device key
+    }
+    const packet = await this.auto.sealOwnHistoryTransfer(uid, dialogId, targetDeviceKey, records, v2Target);
     this.notifyUi();
     return packet;
   }
@@ -2556,6 +2571,7 @@ export class SpidergramDesktopRuntime {
       uid,
       packet,
       (senderBundle, legacyIdentity) => this.v2.openHistoryTransferSync(uid, packet, senderBundle, legacyIdentity),
+      (histDialogId, sUid, sDid) => this.v2.findPinnedBundleForHistorySync(uid, histDialogId, sUid, sDid),
     );
     if (!opened) return -1;
 
@@ -2803,7 +2819,8 @@ export class SpidergramDesktopRuntime {
     const dialogId = safeToSpiderDialogId(webChatId);
     if (this.currentUserId === 0n || dialogId === 0n) return false;
     if (!await this.ownsAccount(this.currentUserId)) return false;
-    const ok = await this.auto.approveDevice(this.currentUserId, dialogId, dk);
+    const isV2 = this.v2.isV2ChatSync(this.currentUserId, dialogId);
+    let ok = false;
     const [uStr, dStr] = dk.split(':');
     try {
       const targetUid = BigInt(uStr || '0');
@@ -2811,20 +2828,27 @@ export class SpidergramDesktopRuntime {
       const ed = this.v2.getPinnedEd25519Sync(this.currentUserId, dialogId, targetUid, targetDid)
         ?? this.auto.getDeviceEd25519Public(dk);
       if (targetUid > 0n && targetDid > 0n && ed) {
-        await this.v2.approveDevice(this.currentUserId, dialogId, targetUid, targetDid, ed);
+        const v2Ok = await this.v2.approveDevice(this.currentUserId, dialogId, targetUid, targetDid, ed);
+        if (isV2 && !v2Ok) {
+          this.notifyUi();
+          return false;
+        }
+        ok = v2Ok;
       }
     } catch {
-      // Ignore malformed device key
+      if (isV2) return false;
     }
+    const autoOk = await this.auto.approveDevice(this.currentUserId, dialogId, dk, { isV2Chat: isV2 });
     this.notifyUi();
-    return ok;
+    return isV2 ? ok : (autoOk || ok);
   }
 
   async rejectDevice(webChatId: string, dk: string): Promise<boolean> {
     const dialogId = safeToSpiderDialogId(webChatId);
     if (this.currentUserId === 0n || dialogId === 0n) return false;
     if (!await this.ownsAccount(this.currentUserId)) return false;
-    const ok = await this.auto.rejectDevice(this.currentUserId, dialogId, dk);
+    const isV2 = this.v2.isV2ChatSync(this.currentUserId, dialogId);
+    let ok = false;
     const [uStr, dStr] = dk.split(':');
     try {
       const targetUid = BigInt(uStr || '0');
@@ -2832,13 +2856,19 @@ export class SpidergramDesktopRuntime {
       const ed = this.v2.getPinnedEd25519Sync(this.currentUserId, dialogId, targetUid, targetDid)
         ?? this.auto.getDeviceEd25519Public(dk);
       if (targetUid > 0n && targetDid > 0n && ed) {
-        await this.v2.rejectDevice(this.currentUserId, dialogId, targetUid, targetDid, ed, true);
+        const v2Ok = await this.v2.rejectDevice(this.currentUserId, dialogId, targetUid, targetDid, ed, true);
+        if (isV2 && !v2Ok) {
+          this.notifyUi();
+          return false;
+        }
+        ok = v2Ok;
       }
     } catch {
-      // Ignore malformed device key
+      if (isV2) return false;
     }
+    const autoOk = await this.auto.rejectDevice(this.currentUserId, dialogId, dk, { isV2Chat: isV2 });
     this.notifyUi();
-    return ok;
+    return isV2 ? ok : (autoOk || ok);
   }
 
   async rotateChatKey(webChatId: string): Promise<boolean> {
@@ -3961,6 +3991,10 @@ export class SpidergramDesktopRuntime {
   > {
     await this.ensureLoaded();
     await this.v2.ensureAccountLoaded(ownerUid);
+    const pendingMig = this.pendingSupergroupMigrations.get(`${ownerUid}:${dialogId}`);
+    if (pendingMig) {
+      await pendingMig.catch(() => undefined);
+    }
     const isLeader = this.v2.isLeader(ownerUid);
     if (!isLeader) {
       await this.reloadSharedStoresFromDisk(ownerUid).catch(() => undefined);
@@ -6910,12 +6944,31 @@ export class SpidergramDesktopRuntime {
           const dialogId = safeToSpiderDialogId(update.id);
           if (dialogId < 0n) {
             const chatObj = this.knownPeers.get(update.id) as ApiChat | undefined;
-            const admins = this.extractAdminsFromFullInfo(chatObj, update.fullInfo as {
+            const fullInfo = update.fullInfo as {
               adminMembersById?: Record<string, { userId: string; isAdmin?: boolean; isOwner?: boolean }>;
               members?: Array<{ userId: string; isAdmin?: boolean; isOwner?: boolean }>;
-            });
+              migratedFrom?: { chatId?: string };
+            };
+            const admins = this.extractAdminsFromFullInfo(chatObj, fullInfo);
             if (admins) {
               this.recordGroupAdmins(this.currentUserId, dialogId, admins);
+            }
+            if (Array.isArray(fullInfo.members) && fullInfo.members.length > 0 && this.v2.isLeader(this.currentUserId)) {
+              const nowSec = this.v2.serverNowSeconds();
+              for (const m of fullInfo.members) {
+                const uid = safeToSpiderDialogId(m.userId);
+                if (uid > 0n && (this.v2.isUserExcludedSync(this.currentUserId, dialogId, uid) !== undefined
+                  || this.auto.isUserExcluded(this.currentUserId, dialogId, uid) !== undefined)) {
+                  void this.v2.onUserRejoined(this.currentUserId, dialogId, uid, nowSec);
+                  void this.auto.onUserRejoined(this.currentUserId, dialogId, uid, BigInt(nowSec));
+                }
+              }
+            }
+            if (fullInfo.migratedFrom?.chatId) {
+              const fromDialogId = safeToSpiderDialogId(fullInfo.migratedFrom.chatId);
+              if (fromDialogId < 0n && fromDialogId !== dialogId) {
+                this.triggerSupergroupMigration(this.currentUserId, fromDialogId, dialogId);
+              }
             }
           }
         }
@@ -6931,7 +6984,17 @@ export class SpidergramDesktopRuntime {
               if (removedUid > 0n) {
                 if (cached) cached.admins.delete(removedUid);
                 if (removedUid === this.currentUserId) this.knownAdminDialogs.delete(dialogId);
-                void this.v2.removeUserDevices(this.currentUserId, dialogId, removedUid);
+                const eventSec = this.v2.serverNowSeconds();
+                void this.v2.excludeUser(this.currentUserId, dialogId, removedUid, eventSec);
+                void this.auto.excludeUser(this.currentUserId, dialogId, removedUid, BigInt(eventSec));
+              }
+            }
+            if (update.addedMember?.userId) {
+              const addedUid = safeToSpiderDialogId(update.addedMember.userId);
+              if (addedUid > 0n) {
+                const eventSec = this.v2.serverNowSeconds();
+                void this.v2.onUserRejoined(this.currentUserId, dialogId, addedUid, eventSec);
+                void this.auto.onUserRejoined(this.currentUserId, dialogId, addedUid, BigInt(eventSec));
               }
             }
             if (Array.isArray(update.replacedMembers) && cached) {
@@ -7120,27 +7183,84 @@ export class SpidergramDesktopRuntime {
     const dialogId = safeToSpiderDialogId(msg.chatId);
     if (dialogId >= 0n) return;
     if (!this.v2.isLeader(this.currentUserId)) {
-      if (action.type === 'chatDeleteUser' || action.type === 'chatMigrateTo' || action.type === 'channelMigrateFrom') {
+      if (action.type === 'chatDeleteUser' || action.type === 'chatAddUser'
+        || action.type === 'chatJoinedByLink' || action.type === 'chatJoinedByRequest'
+        || action.type === 'chatJoinedViaCommunity'
+        || action.type === 'chatMigrateTo' || action.type === 'channelMigrateFrom') {
         void this.passToLeader(this.currentUserId, msg).catch(() => undefined);
       }
       return;
     }
+    const eventSec = msg.date && msg.date > 0 ? msg.date : this.v2.serverNowSeconds();
     if (action.type === 'chatDeleteUser' && 'userId' in action && action.userId) {
       const removedUid = safeToSpiderDialogId(action.userId);
       if (removedUid > 0n) {
-        void this.v2.removeUserDevices(this.currentUserId, dialogId, removedUid);
+        void this.v2.excludeUser(this.currentUserId, dialogId, removedUid, eventSec);
+        void this.auto.excludeUser(this.currentUserId, dialogId, removedUid, BigInt(eventSec));
+      }
+    } else if (action.type === 'chatAddUser' && 'userIds' in action && Array.isArray(action.userIds)) {
+      for (const uidStr of action.userIds) {
+        const addedUid = safeToSpiderDialogId(uidStr);
+        if (addedUid > 0n) {
+          void this.v2.onUserRejoined(this.currentUserId, dialogId, addedUid, eventSec);
+          void this.auto.onUserRejoined(this.currentUserId, dialogId, addedUid, BigInt(eventSec));
+        }
+      }
+    } else if (action.type === 'chatJoinedByLink' || action.type === 'chatJoinedByRequest' || action.type === 'chatJoinedViaCommunity') {
+      const joinedUid = msg.senderId ? safeToSpiderDialogId(msg.senderId) : 0n;
+      if (joinedUid > 0n) {
+        void this.v2.onUserRejoined(this.currentUserId, dialogId, joinedUid, eventSec);
+        void this.auto.onUserRejoined(this.currentUserId, dialogId, joinedUid, BigInt(eventSec));
       }
     } else if (action.type === 'chatMigrateTo' && 'channelId' in action && action.channelId) {
       const toDialogId = safeToSpiderDialogId(action.channelId);
       if (toDialogId < 0n && toDialogId !== dialogId) {
-        void this.v2.migrateGroupToSupergroup(this.currentUserId, dialogId, toDialogId);
+        this.triggerSupergroupMigration(this.currentUserId, dialogId, toDialogId);
       }
     } else if (action.type === 'channelMigrateFrom' && 'chatId' in action && action.chatId) {
       const fromDialogId = safeToSpiderDialogId(action.chatId);
       if (fromDialogId < 0n && fromDialogId !== dialogId) {
-        void this.v2.migrateGroupToSupergroup(this.currentUserId, fromDialogId, dialogId);
+        this.triggerSupergroupMigration(this.currentUserId, fromDialogId, dialogId);
       }
     }
+  }
+
+  private triggerSupergroupMigration(ownerUid: bigint, fromDialogId: bigint, toDialogId: bigint): void {
+    if (ownerUid === 0n || fromDialogId >= 0n || toDialogId >= 0n || fromDialogId === toDialogId) return;
+    const key = `${ownerUid}:${toDialogId}`;
+    const loaded = this.initialized && this.v2.isAccountLoadedSync(ownerUid);
+    const oldWasEncrypted = !loaded
+      || this.v2.isV2ChatSync(ownerUid, fromDialogId)
+      || this.v2.hasLiveV2EpochsSync(ownerUid, fromDialogId)
+      || this.auto.isAutoEnabled(ownerUid, fromDialogId)
+      || this.keyStore.keysForChat(ownerUid, fromDialogId).length > 0;
+    if (!oldWasEncrypted) return;
+    this.encryptedSupergroupTargets.add(key);
+    if (this.pendingSupergroupMigrations.has(key)) return;
+    const task = (async () => {
+      try {
+        await this.v2.ensureAccountLoaded(ownerUid);
+        const nowV2 = this.v2.isV2ChatSync(ownerUid, fromDialogId) || this.v2.hasLiveV2EpochsSync(ownerUid, fromDialogId);
+        const nowV1 = this.auto.isAutoEnabled(ownerUid, fromDialogId)
+          || this.keyStore.keysForChat(ownerUid, fromDialogId).length > 0;
+        if (!nowV2 && !nowV1) {
+          this.encryptedSupergroupTargets.delete(key);
+          return;
+        }
+        if (nowV2) {
+          await this.v2.migrateGroupToSupergroup(ownerUid, fromDialogId, toDialogId);
+        }
+        if (nowV1 && !this.auto.isAutoEnabled(ownerUid, toDialogId) && this.v2.isLeader(ownerUid)) {
+          await this.auto.enableChat(ownerUid, toDialogId, false);
+        }
+        if (this.v2.isV2ChatSync(ownerUid, toDialogId) || this.auto.isAutoEnabled(ownerUid, toDialogId)) {
+          this.encryptedSupergroupTargets.delete(key);
+        }
+      } finally {
+        this.pendingSupergroupMigrations.delete(key);
+      }
+    })();
+    this.pendingSupergroupMigrations.set(key, task);
   }
 
   private processChatObject(chat: Partial<ApiChat> | undefined, idOverride?: string): void {
@@ -7165,7 +7285,7 @@ export class SpidergramDesktopRuntime {
         if (dialogId < 0n && merged.migratedTo?.chatId) {
           const toDialogId = safeToSpiderDialogId(merged.migratedTo.chatId);
           if (toDialogId < 0n && toDialogId !== dialogId) {
-            void this.v2.migrateGroupToSupergroup(this.currentUserId, dialogId, toDialogId);
+            this.triggerSupergroupMigration(this.currentUserId, dialogId, toDialogId);
           }
         }
       }

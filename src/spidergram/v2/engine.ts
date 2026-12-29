@@ -81,6 +81,7 @@ import {
   V2PreKeySecret,
   V2RecipientPreKey,
   VERDICT_APPROVE,
+  VERDICT_REJECT,
   verifyV2Auth,
   VERSION_MSG_V2,
   VERSION_SVC_V2,
@@ -117,6 +118,9 @@ export const V2_UPGRADE_GRACE_SECONDS = 7n * 86400n;
 export const SILENT_DEVICE_PATIENCE_SECONDS = 10n * 86400n;
 export const MAX_ROTATIONS_PER_DAY = 8;
 export const MAX_CLOCK_SKEW_SECONDS = 600n;
+export const VOUCH_FUTURE_SKEW_SECONDS = 300n;
+export const MAX_DECISIONS_PER_CHAT = 256;
+export const MAX_HELD_KEYS_PER_CHAT = 32;
 export const V2_NOT_SAVED = 'not_saved';
 
 export const KEY_KIND_SKIPPED = 1;
@@ -129,6 +133,8 @@ const STATE_VERSION = 2;
 const KIND_DEVICE = 1;
 const KIND_CHAT = 2;
 const KIND_PREKEY = 3;
+const TAIL_MAGIC_0 = 0x54; // 'T'
+const TAIL_MAGIC_1 = 0x31; // '1'
 
 // ---- Unified transactional storage & archive interfaces ---------------------------------------
 
@@ -266,6 +272,50 @@ export interface V2EpochState {
   pendingKeyPackets: string[];
 }
 
+export interface V2DeviceDecision {
+  readonly userId: bigint;
+  readonly deviceId: bigint;
+  verdict: number;
+  decidedAt: bigint;
+  local: boolean;
+  targetIdentityHash: Uint8Array;
+}
+
+export interface V2HeldKeyEntry {
+  readonly wire: string;
+  readonly senderUserId: bigint;
+  readonly senderDeviceId: bigint;
+  readonly receivedAt: bigint;
+  readonly isDm: boolean;
+  readonly dmPeerUid: bigint;
+  readonly senderIsAdmin: boolean;
+  readonly members?: V2Member[];
+}
+
+export interface V2VouchContext {
+  readonly transportSenderUid?: bigint;
+  readonly isDm?: boolean;
+  readonly dmPeerUid?: bigint;
+  readonly adminsKnown?: boolean;
+  readonly authorIsAdmin?: boolean;
+  readonly targetIsAdmin?: boolean;
+}
+
+export interface V2KeysContext {
+  readonly transportSenderUid?: bigint;
+  readonly isDm?: boolean;
+  readonly dmPeerUid?: bigint;
+  readonly adminsKnown?: boolean;
+  readonly senderIsAdmin?: boolean;
+  readonly hasExternalV1Keys?: boolean;
+}
+
+export interface V2MembersContext {
+  readonly transportSenderUid?: bigint;
+  readonly isDm?: boolean;
+  readonly dmPeerUid?: bigint;
+}
+
 export interface V2ChatState {
   readonly chatId: bigint;
   protocolVersion: number;
@@ -273,10 +323,15 @@ export interface V2ChatState {
   v2ReadySince: bigint;
   v2UpgradedAt: bigint;
   maxEpochSeq: number;
+  hasTrustTail: boolean;
+  migratedToChatId: bigint;
   readonly legacyV1Keys: Map<number, Uint8Array>;
   readonly seenEpochIds: Map<string, bigint>;
   rotationTimestamps: bigint[];
   readonly knownDevices: Map<string, V2PeerDevice>;
+  readonly decisions: Map<string, V2DeviceDecision>;
+  readonly excludedUsers: Map<bigint, bigint>;
+  readonly heldKeys: V2HeldKeyEntry[];
   readonly pendingMembers: Map<string, V2Member[]>;
   readonly epochs: Map<string, V2EpochState>;
 }
@@ -801,15 +856,62 @@ export class SpiderV2Engine {
       v2ReadySince: 0n,
       v2UpgradedAt: 0n,
       maxEpochSeq: 0,
+      hasTrustTail: true,
+      migratedToChatId: 0n,
       legacyV1Keys: new Map(),
       seenEpochIds: new Map(),
       rotationTimestamps: [],
       knownDevices: new Map(),
+      decisions: new Map(),
+      excludedUsers: new Map(),
+      heldKeys: [],
       pendingMembers: new Map(),
       epochs: new Map(),
     };
     this.chats.set(k, st);
     return st;
+  }
+
+  /**
+   * Rebuilds trust for legacy v2 chat state saved without the T1 trust tail:
+   * restores trust from v1 peers, moves unknown peers to pending, keeps rejections.
+   */
+  rebuildTrustFromV1IfLegacy(chatId: bigint, v1Peers: readonly V2PeerDevice[]): boolean {
+    const st = this.chat(chatId);
+    if (st.hasTrustTail) return false;
+    const now = this.clock();
+    const v1ByKey = new Map<string, V2PeerDevice>();
+    for (const vp of v1Peers) {
+      v1ByKey.set(`${vp.userId}:${vp.deviceId}`, vp);
+    }
+    for (const [k, p] of st.knownDevices.entries()) {
+      const vp = v1ByKey.get(k);
+      const matchesV1 = Boolean(vp && bytesEqual(vp.ed25519Pub, p.ed25519Pub));
+      if (p.rejected || (matchesV1 && vp!.rejected)) {
+        p.trusted = false;
+        p.rejected = true;
+        if (p.rejectedAt === 0n) p.rejectedAt = (matchesV1 && vp!.rejectedAt > 0n) ? vp!.rejectedAt : now;
+        st.decisions.set(k, {
+          userId: p.userId,
+          deviceId: p.deviceId,
+          verdict: VERDICT_REJECT,
+          decidedAt: p.rejectedAt,
+          local: true,
+          targetIdentityHash: v2IdentityHash(p.userId, p.deviceId, p.ed25519Pub),
+        });
+      } else if (matchesV1 && vp!.trusted) {
+        p.trusted = true;
+        p.rejected = false;
+      } else {
+        p.trusted = false;
+        p.rejected = false;
+      }
+    }
+    pruneDecisions(st);
+    st.hasTrustTail = true;
+    return this.commitOrClearChat(chatId, 'rebuild_legacy_trust', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
   }
 
   initV1Chat(
@@ -924,7 +1026,7 @@ export class SpiderV2Engine {
     if (st.protocolVersion >= 2) return true;
     let trustedCount = 0;
     for (const p of st.knownDevices.values()) {
-      if (!p.trusted || p.rejected) continue;
+      if (!p.trusted || p.rejected || st.excludedUsers.has(p.userId)) continue;
       trustedCount++;
       const hasPreKey = p.highestPreKeyId > 0
         && p.x25519Pub !== undefined
@@ -990,14 +1092,28 @@ export class SpiderV2Engine {
       return { accepted: true, reason: 'self', needRotation: false, preKeyExpired: false };
     }
     const st = this.chat(chatId);
+    if (st.excludedUsers.has(ann.userId)) {
+      return { accepted: false, reason: 'sender_excluded', needRotation: false, preKeyExpired: false };
+    }
     const now = this.clock();
     const k = `${ann.userId}:${ann.deviceId}`;
+    const annIdHash = v2IdentityHash(ann.userId, ann.deviceId, ann.ed25519Pub);
+    const dec = st.decisions.get(k);
+    const decMatches = Boolean(dec && bytesEqual(dec.targetIdentityHash, annIdHash));
     const existing = st.knownDevices.get(k);
     if (existing) {
       if (!bytesEqual(existing.ed25519Pub, ann.ed25519Pub)) {
         return { accepted: false, reason: 'ed25519_pin_mismatch', needRotation: false, preKeyExpired: false };
       }
-      if (existing.rejected) {
+      if (existing.rejected || (decMatches && dec!.verdict === VERDICT_REJECT)) {
+        if (!existing.rejected) {
+          existing.trusted = false;
+          existing.rejected = true;
+          existing.rejectedAt = dec!.decidedAt;
+          this.commitOrClearChat(chatId, 'announce_decision_reject', 'NORMAL', [
+            { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+          ]);
+        }
         return { accepted: false, reason: 'device_rejected', needRotation: false, preKeyExpired: false };
       }
       if (ann.preKeyId < existing.highestPreKeyId) {
@@ -1008,7 +1124,18 @@ export class SpiderV2Engine {
           return { accepted: false, reason: 'prekey_mismatch_same_id', needRotation: false, preKeyExpired: false };
         }
       }
-      const upgraded = ann.preKeyId > existing.highestPreKeyId
+      let trustChanged = false;
+      if (!existing.trusted) {
+        if (decMatches && dec!.verdict === VERDICT_APPROVE) {
+          existing.trusted = true;
+          trustChanged = true;
+        } else if (!decMatches && autoTrust && !st.confirmNewDevices) {
+          existing.trusted = true;
+          trustChanged = true;
+        }
+      }
+      const upgraded = trustChanged
+        || ann.preKeyId > existing.highestPreKeyId
         || ann.capsLevel > existing.capsLevel
         || !existing.x25519Pub;
       existing.highestPreKeyId = Math.max(existing.highestPreKeyId, ann.preKeyId);
@@ -1016,8 +1143,11 @@ export class SpiderV2Engine {
       existing.x25519Pub = ann.x25519Pub.slice();
       existing.mlkemPub = ann.mlkemPub.slice();
       existing.capsLevel = Math.max(existing.capsLevel, ann.capsLevel);
+      if (trustChanged) {
+        this.drainHeldKeysForDeviceLocked(st, chatId, existing.userId, existing.deviceId);
+      }
       const needsEpochFlag = (ann.flags & ANNOUNCE_FLAG_NEED_EPOCH) !== 0;
-      const needRot = existing.trusted && (needsEpochFlag || !this.isInActiveEpoch(st, ann.userId, ann.deviceId, now));
+      const needRot = existing.trusted && (trustChanged || needsEpochFlag || !this.isInActiveEpoch(st, ann.userId, ann.deviceId, now));
       if (upgraded || needRot) {
         if (!this.commitOrClearChat(chatId, 'announce_update', 'NORMAL', [
           { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
@@ -1028,11 +1158,40 @@ export class SpiderV2Engine {
       return { accepted: true, reason: 'updated', needRotation: needRot, preKeyExpired: false };
     }
 
+    if (decMatches && dec!.verdict === VERDICT_REJECT) {
+      const rejectedPeer: V2PeerDevice = {
+        userId: ann.userId,
+        deviceId: ann.deviceId,
+        ed25519Pub: ann.ed25519Pub.slice(),
+        trusted: false,
+        rejected: true,
+        rejectedAt: dec!.decidedAt,
+        verified: false,
+        capsLevel: ann.capsLevel,
+        highestPreKeyId: ann.preKeyId,
+        preKeyCreated: ann.preKeyCreated,
+        x25519Pub: ann.x25519Pub.slice(),
+        mlkemPub: ann.mlkemPub.slice(),
+        ackedMyPreKeyId: 0,
+        firstSeenAt: now,
+      };
+      st.knownDevices.set(k, rejectedPeer);
+      if (!this.commitOrClearChat(chatId, 'announce_rejected_by_decision', 'NORMAL', [
+        { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+      ])) {
+        return { accepted: false, reason: V2_NOT_SAVED, needRotation: false, preKeyExpired: false };
+      }
+      return { accepted: false, reason: 'device_rejected', needRotation: false, preKeyExpired: false };
+    }
+
+    const trustedNew = decMatches
+      ? dec!.verdict === VERDICT_APPROVE
+      : (autoTrust && !st.confirmNewDevices);
     const fresh: V2PeerDevice = {
       userId: ann.userId,
       deviceId: ann.deviceId,
       ed25519Pub: ann.ed25519Pub.slice(),
-      trusted: autoTrust && !st.confirmNewDevices,
+      trusted: trustedNew,
       rejected: false,
       rejectedAt: 0n,
       verified: false,
@@ -1053,99 +1212,417 @@ export class SpiderV2Engine {
     return { accepted: true, reason: 'new_device', needRotation: fresh.trusted, preKeyExpired: false };
   }
 
-  onVouchV2(chatId: bigint, wire: string, senderIsAdminOrSelf: boolean): V2ControlResult {
-    this.ensureInitialized();
+  onVouchV2(chatId: bigint, wire: string, ctxOrAdmin: boolean | V2VouchContext): V2ControlResult {
+    const d = this.ensureInitialized();
     const v = parseVouchV2(wire);
     if (!v || v.chatId !== chatId) {
       return { accepted: false, reason: 'malformed_or_wrong_chat', needRotation: false, preKeyExpired: false };
     }
+    const ctx: V2VouchContext = typeof ctxOrAdmin === 'boolean'
+      ? { isDm: chatId > 0n, authorIsAdmin: chatId < 0n && ctxOrAdmin, targetIsAdmin: false }
+      : ctxOrAdmin;
+
+    // 1. Transport sender must match vouch author when known
+    if (ctx.transportSenderUid !== undefined && ctx.transportSenderUid > 0n && v.userId !== ctx.transportSenderUid) {
+      return { accepted: false, reason: 'sender_mismatch', needRotation: false, preKeyExpired: false };
+    }
+    // 2. Author and target cannot be the same device; target cannot be this device (both verdicts)
+    if (v.userId === v.targetUserId && v.deviceId === v.targetDeviceId) {
+      return { accepted: false, reason: 'self_vouch', needRotation: false, preKeyExpired: false };
+    }
+    if (v.targetUserId === d.ownerUid && v.targetDeviceId === d.deviceId) {
+      return { accepted: false, reason: 'target_is_self', needRotation: false, preKeyExpired: false };
+    }
+
     const st = this.chat(chatId);
+    // Excluded author cannot vouch
+    if (st.excludedUsers.has(v.userId)) {
+      return { accepted: false, reason: 'author_excluded', needRotation: false, preKeyExpired: false };
+    }
+    // Excluded target cannot be approved (reject is still recorded so returning user keeps rejection)
+    if (st.excludedUsers.has(v.targetUserId) && v.verdict === VERDICT_APPROVE) {
+      return { accepted: false, reason: 'target_excluded', needRotation: false, preKeyExpired: false };
+    }
+
+    // 3. Author MUST be a known, trusted, non-rejected device with matching pinned Ed25519 key (no exceptions)
     const sender = st.knownDevices.get(`${v.userId}:${v.deviceId}`);
-    if (sender && (sender.rejected || !bytesEqual(sender.ed25519Pub, v.ed25519Pub))) {
+    if (!sender || !bytesEqual(sender.ed25519Pub, v.ed25519Pub) || !sender.trusted || sender.rejected) {
       return { accepted: false, reason: 'untrusted_voucher', needRotation: false, preKeyExpired: false };
     }
-    if (!senderIsAdminOrSelf) {
-      if (!sender || !sender.trusted) {
-        return { accepted: false, reason: 'untrusted_voucher', needRotation: false, preKeyExpired: false };
+
+    const tk = `${v.targetUserId}:${v.targetDeviceId}`;
+    const target = st.knownDevices.get(tk);
+    if (target) {
+      const expectedHash = v2IdentityHash(target.userId, target.deviceId, target.ed25519Pub);
+      if (!bytesEqual(expectedHash, v.targetIdentityHash)) {
+        return { accepted: false, reason: 'target_hash_mismatch', needRotation: false, preKeyExpired: false };
       }
     }
-    const target = st.knownDevices.get(`${v.targetUserId}:${v.targetDeviceId}`);
-    if (!target) {
-      return { accepted: false, reason: 'unknown_target', needRotation: false, preKeyExpired: false };
+
+    // 4. Role & age authorization
+    const isDm = ctx.isDm ?? (chatId > 0n);
+    if (!isDm && ctx.adminsKnown === false) {
+      const needsAdminRole = v.verdict === VERDICT_APPROVE || v.targetUserId !== v.userId;
+      if (needsAdminRole) {
+        return { accepted: false, reason: 'need_admin_role', needRotation: false, preKeyExpired: false };
+      }
     }
-    const expectedHash = v2IdentityHash(target.userId, target.deviceId, target.ed25519Pub);
-    if (!bytesEqual(expectedHash, v.targetIdentityHash)) {
-      return { accepted: false, reason: 'target_hash_mismatch', needRotation: false, preKeyExpired: false };
+    const notOlderThanAuthor = !target || target.firstSeenAt >= sender.firstSeenAt;
+    let authorized = false;
+    if (isDm) {
+      const validDmTarget = !ctx.dmPeerUid || ctx.dmPeerUid <= 0n
+        || v.targetUserId === d.ownerUid || v.targetUserId === ctx.dmPeerUid;
+      if (validDmTarget) {
+        if (v.userId === d.ownerUid) {
+          if (v.verdict === VERDICT_APPROVE) {
+            authorized = true;
+          } else {
+            authorized = v.targetUserId !== d.ownerUid || notOlderThanAuthor;
+          }
+        } else if (v.targetUserId === v.userId) {
+          authorized = v.verdict === VERDICT_APPROVE || notOlderThanAuthor;
+        }
+      }
+    } else if (ctx.authorIsAdmin) {
+      if (v.verdict === VERDICT_APPROVE) {
+        authorized = true;
+      } else {
+        authorized = !ctx.targetIsAdmin || notOlderThanAuthor;
+      }
+    } else if (v.verdict === VERDICT_REJECT) {
+      authorized = v.targetUserId === v.userId && notOlderThanAuthor;
     }
+
+    if (!authorized) {
+      return { accepted: false, reason: 'unauthorized_voucher', needRotation: false, preKeyExpired: false };
+    }
+
+    // 5. Timestamp validation & decision precedence
+    const now = this.clock();
+    if (v.created > now + VOUCH_FUTURE_SKEW_SECONDS) {
+      return { accepted: false, reason: 'future_timestamp', needRotation: false, preKeyExpired: false };
+    }
+
+    const prev = st.decisions.get(tk);
+    if (prev && prev.local && prev.verdict === VERDICT_REJECT && v.verdict === VERDICT_APPROVE) {
+      return { accepted: false, reason: 'local_reject_overrides', needRotation: false, preKeyExpired: false };
+    }
+    if (prev) {
+      if (v.created < prev.decidedAt) {
+        return { accepted: false, reason: 'stale_decision', needRotation: false, preKeyExpired: false };
+      }
+      if (v.created === prev.decidedAt) {
+        if (!(v.verdict === VERDICT_REJECT && prev.verdict === VERDICT_APPROVE)) {
+          return { accepted: false, reason: 'stale_decision', needRotation: false, preKeyExpired: false };
+        }
+      }
+    }
+
+    st.decisions.set(tk, {
+      userId: v.targetUserId,
+      deviceId: v.targetDeviceId,
+      verdict: v.verdict,
+      decidedAt: v.created,
+      local: false,
+      targetIdentityHash: v.targetIdentityHash.slice(),
+    });
+    pruneDecisions(st);
+
     if (v.verdict === VERDICT_APPROVE) {
-      target.trusted = true;
-      target.rejected = false;
-      target.rejectedAt = 0n;
+      if (target) {
+        target.trusted = true;
+        target.rejected = false;
+        target.rejectedAt = 0n;
+        this.drainHeldKeysForDeviceLocked(st, chatId, target.userId, target.deviceId);
+      }
       if (!this.commitOrClearChat(chatId, 'vouch_approve', 'NORMAL', [
         { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
       ])) {
         return { accepted: false, reason: V2_NOT_SAVED, needRotation: false, preKeyExpired: false };
       }
-      return { accepted: true, reason: 'approved', needRotation: true, preKeyExpired: false };
+      return {
+        accepted: true,
+        reason: target ? 'approved' : 'approved_pending_device',
+        needRotation: Boolean(target),
+        preKeyExpired: false,
+      };
     }
-    target.trusted = false;
-    target.rejected = true;
-    target.rejectedAt = this.clock();
+
+    if (target) {
+      target.trusted = false;
+      target.rejected = true;
+      target.rejectedAt = v.created;
+    }
+    this.dropHeldKeysForDevice(st, v.targetUserId, v.targetDeviceId);
     if (!this.commitOrClearChat(chatId, 'vouch_reject', 'NORMAL', [
       { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
     ])) {
       return { accepted: false, reason: V2_NOT_SAVED, needRotation: false, preKeyExpired: false };
     }
-    return { accepted: true, reason: 'rejected', needRotation: true, preKeyExpired: false };
+    return {
+      accepted: true,
+      reason: target ? 'rejected' : 'rejected_pending_device',
+      needRotation: Boolean(target),
+      preKeyExpired: false,
+    };
   }
 
   approveDevice(chatId: bigint, userId: bigint, deviceId: bigint, expectedEd25519?: Uint8Array): boolean {
     const st = this.chat(chatId);
-    const p = st.knownDevices.get(`${userId}:${deviceId}`);
+    if (st.excludedUsers.has(userId)) return false;
+    const k = `${userId}:${deviceId}`;
+    const p = st.knownDevices.get(k);
     if (!p || (expectedEd25519 && !bytesEqual(p.ed25519Pub, expectedEd25519))) return false;
+    const now = this.clock();
     p.trusted = true;
     p.rejected = false;
     p.rejectedAt = 0n;
-    this.commitOrClearChat(chatId, 'approve_local', 'NORMAL', [
+    st.decisions.set(k, {
+      userId,
+      deviceId,
+      verdict: VERDICT_APPROVE,
+      decidedAt: now,
+      local: true,
+      targetIdentityHash: v2IdentityHash(userId, deviceId, p.ed25519Pub),
+    });
+    pruneDecisions(st);
+    this.drainHeldKeysForDeviceLocked(st, chatId, userId, deviceId);
+    return this.commitOrClearChat(chatId, 'approve_local', 'NORMAL', [
       { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
     ]);
-    return true;
   }
 
   rejectDevice(chatId: bigint, userId: bigint, deviceId: bigint): boolean {
     const st = this.chat(chatId);
-    const p = st.knownDevices.get(`${userId}:${deviceId}`);
+    const k = `${userId}:${deviceId}`;
+    const p = st.knownDevices.get(k);
     if (!p) return false;
+    const now = this.clock();
     p.trusted = false;
     p.rejected = true;
-    p.rejectedAt = this.clock();
-    this.commitOrClearChat(chatId, 'reject_local', 'NORMAL', [
+    p.rejectedAt = now;
+    st.decisions.set(k, {
+      userId,
+      deviceId,
+      verdict: VERDICT_REJECT,
+      decidedAt: now,
+      local: true,
+      targetIdentityHash: v2IdentityHash(userId, deviceId, p.ed25519Pub),
+    });
+    pruneDecisions(st);
+    this.dropHeldKeysForDevice(st, userId, deviceId);
+    return this.commitOrClearChat(chatId, 'reject_local', 'NORMAL', [
       { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
     ]);
-    return true;
   }
 
   /** Removes a device that left the chat/group so existing epochs containing it are no longer sendable. */
   removeDevice(chatId: bigint, userId: bigint, deviceId: bigint): boolean {
     const st = this.chat(chatId);
     if (!st.knownDevices.delete(`${userId}:${deviceId}`)) return false;
-    this.commitOrClearChat(chatId, 'remove_device', 'NORMAL', [
+    this.dropHeldKeysForDevice(st, userId, deviceId);
+    return this.commitOrClearChat(chatId, 'remove_device', 'NORMAL', [
       { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
     ]);
-    return true;
   }
 
-  onMembersV2(chatId: bigint, wire: string): V2ControlResult {
+  /** Records a permanent exclusion trace for a removed/left group participant and drops its devices. */
+  excludeUser(chatId: bigint, userId: bigint, excludedAt?: bigint): boolean {
+    const d = this.ensureInitialized();
+    if (userId <= 0n || userId === d.ownerUid) return false;
+    const st = this.chat(chatId);
+    const at = excludedAt !== undefined && excludedAt > 0n ? excludedAt : this.clock();
+    const prev = st.excludedUsers.get(userId);
+    const nextAt = prev !== undefined && prev > at ? prev : at;
+    st.excludedUsers.set(userId, nextAt);
+
+    for (const [k, p] of Array.from(st.knownDevices.entries())) {
+      if (p.userId === userId) st.knownDevices.delete(k);
+    }
+    for (let i = st.heldKeys.length - 1; i >= 0; i--) {
+      if (st.heldKeys[i].senderUserId === userId) st.heldKeys.splice(i, 1);
+    }
+    // Non-reject decisions made before or at exclusion expire with the removed device; rejections stay
+    for (const [k, dec] of Array.from(st.decisions.entries())) {
+      if (dec.userId === userId && dec.verdict !== VERDICT_REJECT && dec.decidedAt <= nextAt) {
+        st.decisions.delete(k);
+      }
+    }
+    return this.commitOrClearChat(chatId, 'exclude_user', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
+  }
+
+  /** Clears an exclusion trace ONLY on a fresh rejoin event strictly newer than the exclusion timestamp. */
+  onUserRejoined(chatId: bigint, userId: bigint, joinedAt?: bigint): boolean {
+    const st = this.chat(chatId);
+    const prev = st.excludedUsers.get(userId);
+    if (prev === undefined) return false;
+    const at = joinedAt !== undefined && joinedAt > 0n ? joinedAt : this.clock();
+    if (at <= prev) return false;
+    st.excludedUsers.delete(userId);
+    return this.commitOrClearChat(chatId, 'user_rejoined', 'NORMAL', [
+      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    ]);
+  }
+
+  isUserExcluded(chatId: bigint, userId: bigint): bigint | undefined {
+    return this.chat(chatId).excludedUsers.get(userId);
+  }
+
+  /** One-time atomic migration of a v2 basic group to a supergroup (merges stricter trust, preserves traces/decisions). */
+  migrateGroupToSupergroup(fromChatId: bigint, toChatId: bigint): { migrated: boolean; shouldRotate: boolean } {
+    const d = this.ensureInitialized();
+    if (fromChatId >= 0n || toChatId >= 0n || fromChatId === toChatId) {
+      return { migrated: false, shouldRotate: false };
+    }
+    const oldCs = this.chat(fromChatId);
+    if (oldCs.migratedToChatId !== 0n || oldCs.protocolVersion < 2) {
+      return { migrated: false, shouldRotate: false };
+    }
+    const now = this.clock();
+    const newCs = this.chat(toChatId);
+    newCs.protocolVersion = 2;
+    if (newCs.v2UpgradedAt === 0n) newCs.v2UpgradedAt = now;
+    newCs.confirmNewDevices = newCs.confirmNewDevices || oldCs.confirmNewDevices;
+
+    // 1. Merge exclusion traces (strictest)
+    for (const [uid, exAt] of oldCs.excludedUsers.entries()) {
+      const curEx = newCs.excludedUsers.get(uid);
+      if (curEx === undefined || exAt > curEx) {
+        newCs.excludedUsers.set(uid, exAt);
+      }
+      for (const [k, p] of Array.from(newCs.knownDevices.entries())) {
+        if (p.userId === uid) newCs.knownDevices.delete(k);
+      }
+    }
+
+    // 2. Merge decisions (stricter / local reject wins)
+    for (const [k, dec] of oldCs.decisions.entries()) {
+      if (newCs.excludedUsers.has(dec.userId) && dec.verdict !== VERDICT_REJECT) continue;
+      const cur = newCs.decisions.get(k);
+      if (!cur) {
+        newCs.decisions.set(k, {
+          userId: dec.userId,
+          deviceId: dec.deviceId,
+          verdict: dec.verdict,
+          decidedAt: dec.decidedAt,
+          local: dec.local,
+          targetIdentityHash: dec.targetIdentityHash.slice(),
+        });
+      } else if (cur.verdict === VERDICT_REJECT && dec.verdict === VERDICT_APPROVE) {
+        // Keep stricter rejection in new group
+      } else if (dec.verdict === VERDICT_REJECT && cur.verdict !== VERDICT_REJECT) {
+        newCs.decisions.set(k, {
+          userId: dec.userId,
+          deviceId: dec.deviceId,
+          verdict: dec.verdict,
+          decidedAt: dec.decidedAt > cur.decidedAt ? dec.decidedAt : cur.decidedAt,
+          local: cur.local || dec.local,
+          targetIdentityHash: dec.targetIdentityHash.slice(),
+        });
+      } else if (dec.decidedAt > cur.decidedAt || (dec.local && !cur.local && dec.verdict === cur.verdict)) {
+        newCs.decisions.set(k, {
+          userId: dec.userId,
+          deviceId: dec.deviceId,
+          verdict: dec.verdict,
+          decidedAt: dec.decidedAt,
+          local: cur.local || dec.local,
+          targetIdentityHash: dec.targetIdentityHash.slice(),
+        });
+      }
+    }
+    pruneDecisions(newCs);
+
+    // 3. Merge devices: add missing; on conflict stricter wins (excluded > rejected > pending > trusted)
+    for (const [k, oldP] of oldCs.knownDevices.entries()) {
+      if (oldP.userId === d.ownerUid && oldP.deviceId === d.deviceId) continue;
+      if (newCs.excludedUsers.has(oldP.userId)) continue;
+      const dec = newCs.decisions.get(k);
+      const decMatches = Boolean(dec && bytesEqual(dec.targetIdentityHash, v2IdentityHash(oldP.userId, oldP.deviceId, oldP.ed25519Pub)));
+      const cur = newCs.knownDevices.get(k);
+      if (!cur) {
+        const isRej = oldP.rejected || (decMatches && dec!.verdict === VERDICT_REJECT);
+        newCs.knownDevices.set(k, {
+          userId: oldP.userId,
+          deviceId: oldP.deviceId,
+          ed25519Pub: oldP.ed25519Pub.slice(),
+          trusted: !isRej && oldP.trusted,
+          rejected: isRej,
+          rejectedAt: isRej ? (oldP.rejectedAt || dec?.decidedAt || now) : 0n,
+          verified: !isRej && oldP.verified,
+          capsLevel: oldP.capsLevel,
+          highestPreKeyId: oldP.highestPreKeyId,
+          preKeyCreated: oldP.preKeyCreated,
+          x25519Pub: oldP.x25519Pub?.slice(),
+          mlkemPub: oldP.mlkemPub?.slice(),
+          ackedMyPreKeyId: 0,
+          firstSeenAt: oldP.firstSeenAt,
+        });
+      } else if (bytesEqual(cur.ed25519Pub, oldP.ed25519Pub)) {
+        const mergedRej = cur.rejected || oldP.rejected || (decMatches && dec!.verdict === VERDICT_REJECT);
+        const mergedTrusted = !mergedRej && cur.trusted && oldP.trusted;
+        cur.rejected = mergedRej;
+        cur.trusted = mergedTrusted;
+        if (mergedRej && cur.rejectedAt === 0n) {
+          cur.rejectedAt = oldP.rejectedAt || dec?.decidedAt || now;
+        }
+        cur.capsLevel = Math.max(cur.capsLevel, oldP.capsLevel);
+        if (oldP.highestPreKeyId > cur.highestPreKeyId && oldP.x25519Pub && oldP.mlkemPub) {
+          cur.highestPreKeyId = oldP.highestPreKeyId;
+          cur.preKeyCreated = oldP.preKeyCreated;
+          cur.x25519Pub = oldP.x25519Pub.slice();
+          cur.mlkemPub = oldP.mlkemPub.slice();
+        }
+      }
+    }
+
+    // 4. Write migratedTo marker and copied new group state in ONE atomic transaction
+    oldCs.migratedToChatId = toChatId;
+    let ok = false;
+    try {
+      ok = this.storage.commitBatch('supergroup_migrate_v2', 'FULL', [
+        { type: 'saveChatMeta', chatId: fromChatId, data: encodeChatState(oldCs) },
+        { type: 'saveChatMeta', chatId: toChatId, data: encodeChatState(newCs) },
+      ]);
+    } catch (err) {
+      this.chats.delete(fromChatId.toString());
+      this.chats.delete(toChatId.toString());
+      throw err;
+    }
+    if (!ok) {
+      this.chats.delete(fromChatId.toString());
+      this.chats.delete(toChatId.toString());
+      return { migrated: false, shouldRotate: false };
+    }
+    const shouldRotate = !this.hasSendableOrPendingCleanEpoch(toChatId);
+    return { migrated: true, shouldRotate };
+  }
+
+  onMembersV2(chatId: bigint, wire: string, ctx?: V2MembersContext): V2ControlResult {
     const d = this.ensureInitialized();
     const pkt = parseMembersV2(wire);
     if (!pkt || pkt.chatId !== chatId) {
       return { accepted: false, reason: 'malformed_members', needRotation: false, preKeyExpired: false };
     }
+    if (ctx?.transportSenderUid !== undefined && ctx.transportSenderUid > 0n && pkt.senderUserId !== ctx.transportSenderUid) {
+      return { accepted: false, reason: 'sender_mismatch', needRotation: false, preKeyExpired: false };
+    }
     const st = this.chat(chatId);
+    if (st.excludedUsers.has(pkt.senderUserId)) {
+      return { accepted: false, reason: 'sender_excluded', needRotation: false, preKeyExpired: false };
+    }
+    const isDm = ctx?.isDm ?? (chatId > 0n);
+    if (isDm && !areValidDmMembers(pkt.members, d.ownerUid, ctx?.dmPeerUid)) {
+      return { accepted: false, reason: 'dm_foreign_member', needRotation: false, preKeyExpired: false };
+    }
     if (!(pkt.senderUserId === d.ownerUid && pkt.senderDeviceId === d.deviceId)) {
       const sender = st.knownDevices.get(`${pkt.senderUserId}:${pkt.senderDeviceId}`);
       if (sender && !bytesEqual(sender.ed25519Pub, pkt.senderEd25519)) {
         return { accepted: false, reason: 'sender_pin_mismatch', needRotation: false, preKeyExpired: false };
+      }
+      if (sender && sender.rejected) {
+        return { accepted: false, reason: 'sender_rejected', needRotation: false, preKeyExpired: false };
       }
     }
     st.pendingMembers.set(toHex(pkt.membersHash), pkt.members);
@@ -1175,7 +1652,7 @@ export class SpiderV2Engine {
     const recipients: V2RecipientPreKey[] = [];
     const skippedNoPk: string[] = [];
     for (const p of st.knownDevices.values()) {
-      if (!p.trusted || p.rejected) continue;
+      if (!p.trusted || p.rejected || st.excludedUsers.has(p.userId)) continue;
       if (p.userId === d.ownerUid && p.deviceId === d.deviceId) continue;
       if (p.highestPreKeyId <= 0 || !p.x25519Pub || !p.mlkemPub) {
         skippedNoPk.push(`${p.userId}:${p.deviceId}`);
@@ -1270,52 +1747,58 @@ export class SpiderV2Engine {
     ]);
   }
 
-  onKeysV2(chatId: bigint, wire: string, allowTofu: boolean): V2ControlResult {
+  onKeysV2(chatId: bigint, wire: string, allowTofuOrCtx: boolean | V2KeysContext): V2ControlResult {
+    const st = this.chat(chatId);
+    const ctx: V2KeysContext = typeof allowTofuOrCtx === 'boolean'
+      ? { isDm: chatId > 0n, senderIsAdmin: chatId < 0n && allowTofuOrCtx }
+      : allowTofuOrCtx;
+    return this.applyKeysV2Locked(st, chatId, wire, ctx, undefined, true);
+  }
+
+  private applyKeysV2Locked(
+    st: V2ChatState,
+    chatId: bigint,
+    wire: string,
+    ctx: V2KeysContext,
+    preloadedMembers: V2Member[] | undefined,
+    commitNow: boolean,
+  ): V2ControlResult {
     const d = this.ensureInitialized();
     const pkt = parseKeysV2(wire, d.ownerUid, d.deviceId, (id) => this.loadPreKeySecret(id));
     if (!pkt || pkt.chatId !== chatId) {
       return { accepted: false, reason: 'malformed_or_wrong_chat', needRotation: false, preKeyExpired: false };
     }
-    const st = this.chat(chatId);
+    if (ctx.transportSenderUid !== undefined && ctx.transportSenderUid > 0n && pkt.senderUserId !== ctx.transportSenderUid) {
+      pkt.epochSecretForMe?.fill(0);
+      return { accepted: false, reason: 'sender_mismatch', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
+    }
+    if (st.excludedUsers.has(pkt.senderUserId)) {
+      pkt.epochSecretForMe?.fill(0);
+      return { accepted: false, reason: 'sender_excluded', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
+    }
+
     const now = this.clock();
+    const isDm = ctx.isDm ?? (chatId > 0n);
     const sk = `${pkt.senderUserId}:${pkt.senderDeviceId}`;
     const isSelfSender = pkt.senderUserId === d.ownerUid && pkt.senderDeviceId === d.deviceId;
-    let senderPeer: V2PeerDevice | undefined;
-    let newPeerToAdd: V2PeerDevice | undefined;
+    const senderIdHash = v2IdentityHash(pkt.senderUserId, pkt.senderDeviceId, pkt.senderEd25519);
+    const senderDec = st.decisions.get(sk);
+    const senderDecMatches = Boolean(senderDec && bytesEqual(senderDec.targetIdentityHash, senderIdHash));
+    let senderPeer = !isSelfSender ? st.knownDevices.get(sk) : undefined;
 
     if (!isSelfSender) {
-      senderPeer = st.knownDevices.get(sk);
       if (senderPeer) {
         if (!bytesEqual(senderPeer.ed25519Pub, pkt.senderEd25519)) {
+          pkt.epochSecretForMe?.fill(0);
           return { accepted: false, reason: 'sender_pin_mismatch', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
         }
-        if (senderPeer.rejected) {
+        if (senderPeer.rejected || (senderDecMatches && senderDec!.verdict === VERDICT_REJECT)) {
+          pkt.epochSecretForMe?.fill(0);
           return { accepted: false, reason: 'sender_rejected', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
         }
-        if (!senderPeer.trusted && !allowTofu) {
-          return { accepted: false, reason: 'sender_untrusted', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
-        }
-      } else {
-        if (!allowTofu) {
-          return { accepted: false, reason: 'unknown_sender', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
-        }
-        newPeerToAdd = {
-          userId: pkt.senderUserId,
-          deviceId: pkt.senderDeviceId,
-          ed25519Pub: pkt.senderEd25519.slice(),
-          // CRITICAL: when confirmNewDevices is on, a new device sending KEYS_V2 first is NEVER auto-trusted!
-          trusted: !st.confirmNewDevices,
-          rejected: false,
-          rejectedAt: 0n,
-          verified: false,
-          capsLevel: pkt.senderCapsLevel,
-          highestPreKeyId: pkt.senderPreKeyId,
-          preKeyCreated: pkt.senderPreKeyCreated,
-          x25519Pub: pkt.senderX25519.slice(),
-          mlkemPub: pkt.senderMlKem.slice(),
-          ackedMyPreKeyId: pkt.matchedPreKeyId > 0 ? pkt.matchedPreKeyId : 0,
-          firstSeenAt: now,
-        };
+      } else if (senderDecMatches && senderDec!.verdict === VERDICT_REJECT) {
+        pkt.epochSecretForMe?.fill(0);
+        return { accepted: false, reason: 'sender_rejected', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
       }
     }
 
@@ -1349,7 +1832,7 @@ export class SpiderV2Engine {
       };
     }
 
-    const members = pkt.inlineMembers ?? st.pendingMembers.get(toHex(pkt.membersHash));
+    const members = pkt.inlineMembers ?? preloadedMembers ?? st.pendingMembers.get(toHex(pkt.membersHash));
     if (!members) {
       pkt.epochSecretForMe.fill(0);
       return { accepted: false, reason: 'missing_members_list', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
@@ -1357,6 +1840,10 @@ export class SpiderV2Engine {
     if (!isCanonicalOrder(members) || !bytesEqual(computeMembersHash(members), pkt.membersHash)) {
       pkt.epochSecretForMe.fill(0);
       return { accepted: false, reason: 'members_hash_mismatch', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
+    }
+    if (isDm && !areValidDmMembers(members, d.ownerUid, ctx.dmPeerUid)) {
+      pkt.epochSecretForMe.fill(0);
+      return { accepted: false, reason: 'dm_foreign_member', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
     }
 
     const myIdx = findMemberIndex(members, d.ownerUid, d.deviceId, d.ed25519Pub);
@@ -1371,17 +1858,6 @@ export class SpiderV2Engine {
       return { accepted: false, reason: 'creator_not_in_D', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
     }
 
-    const creatorWasPreviouslyTrusted = isSelfSender
-      || Boolean(senderPeer && senderPeer.trusted && !senderPeer.rejected);
-    const hadLegacyV1 = st.legacyV1Keys.size > 0;
-    let hadOtherTrustedBefore = false;
-    for (const p of st.knownDevices.values()) {
-      if (p.trusted && !p.rejected) {
-        hadOtherTrustedBefore = true;
-        break;
-      }
-    }
-
     // Validate member pins BEFORE mutating st.knownDevices
     for (const m of members) {
       if (m.userId === d.ownerUid && m.deviceId === d.deviceId) continue;
@@ -1392,20 +1868,150 @@ export class SpiderV2Engine {
       }
     }
 
-    // Apply peer updates now that packet integrity and member pins are fully verified
-    if (newPeerToAdd) {
-      st.knownDevices.set(sk, newPeerToAdd);
-      senderPeer = newPeerToAdd;
-    } else if (senderPeer) {
-      if (pkt.senderPreKeyId > senderPeer.highestPreKeyId) {
-        senderPeer.highestPreKeyId = pkt.senderPreKeyId;
-        senderPeer.preKeyCreated = pkt.senderPreKeyCreated;
-        senderPeer.x25519Pub = pkt.senderX25519.slice();
-        senderPeer.mlkemPub = pkt.senderMlKem.slice();
+    const creatorWasPreviouslyTrusted = isSelfSender
+      || Boolean(senderPeer && senderPeer.trusted && !senderPeer.rejected);
+    const hasApprovedDecision = Boolean(senderDecMatches && senderDec!.verdict === VERDICT_APPROVE);
+    const hadLegacyV1 = st.legacyV1Keys.size > 0 || Boolean(ctx.hasExternalV1Keys);
+    const hasAnyChatKey = hadLegacyV1 || st.epochs.size > 0 || st.seenEpochIds.size > 0 || st.maxEpochSeq > 0;
+    let hadOtherTrustedBefore = false;
+    for (const p of st.knownDevices.values()) {
+      if (p.trusted && !p.rejected) {
+        hadOtherTrustedBefore = true;
+        break;
       }
-      senderPeer.capsLevel = Math.max(senderPeer.capsLevel, pkt.senderCapsLevel);
-      if (pkt.matchedPreKeyId > senderPeer.ackedMyPreKeyId) {
-        senderPeer.ackedMyPreKeyId = pkt.matchedPreKeyId;
+    }
+
+    // Decide whether admin role is required before accepting/holding in a group
+    if (!isDm && ctx.adminsKnown === false) {
+      const needsFirstJoinAdminCheck = !creatorWasPreviouslyTrusted && !hasApprovedDecision
+        && !hasAnyChatKey && !st.confirmNewDevices;
+      let hasUnknownForeignMember = false;
+      if (creatorWasPreviouslyTrusted || hasApprovedDecision) {
+        for (const m of members) {
+          if (m.userId === d.ownerUid || st.excludedUsers.has(m.userId)) continue;
+          const mk = `${m.userId}:${m.deviceId}`;
+          if (st.knownDevices.has(mk)) continue;
+          const mDec = st.decisions.get(mk);
+          const mDecMatches = Boolean(mDec && bytesEqual(mDec.targetIdentityHash, v2IdentityHash(m.userId, m.deviceId, m.ed25519Pub)));
+          if (!mDecMatches) {
+            hasUnknownForeignMember = true;
+            break;
+          }
+        }
+      }
+      if (needsFirstJoinAdminCheck || hasUnknownForeignMember) {
+        pkt.epochSecretForMe.fill(0);
+        return { accepted: false, reason: 'need_admin_role', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
+      }
+    }
+
+    // Decide whether the sender is trusted to install this epoch immediately, or must be held pending approval
+    let creatorAutoTrusted = false;
+    if (!creatorWasPreviouslyTrusted) {
+      if (hasApprovedDecision) {
+        creatorAutoTrusted = true;
+      } else if (isDm) {
+        creatorAutoTrusted = !st.confirmNewDevices;
+      } else {
+        // Group: unknown/pending admin device accepted without prompt ONLY on first join (no v1/v2 keys yet)
+        creatorAutoTrusted = Boolean(ctx.senderIsAdmin) && !hasAnyChatKey && !st.confirmNewDevices;
+      }
+    }
+
+    if (!creatorWasPreviouslyTrusted && !creatorAutoTrusted) {
+      // Register sender as pending (if not already known) and hold the KEYS_V2 packet until approved
+      pkt.epochSecretForMe.fill(0);
+      if (!senderPeer) {
+        st.knownDevices.set(sk, {
+          userId: pkt.senderUserId,
+          deviceId: pkt.senderDeviceId,
+          ed25519Pub: pkt.senderEd25519.slice(),
+          trusted: false,
+          rejected: false,
+          rejectedAt: 0n,
+          verified: false,
+          capsLevel: pkt.senderCapsLevel,
+          highestPreKeyId: pkt.senderPreKeyId,
+          preKeyCreated: pkt.senderPreKeyCreated,
+          x25519Pub: pkt.senderX25519.slice(),
+          mlkemPub: pkt.senderMlKem.slice(),
+          ackedMyPreKeyId: pkt.matchedPreKeyId > 0 ? pkt.matchedPreKeyId : 0,
+          firstSeenAt: now,
+        });
+      } else {
+        if (pkt.senderPreKeyId > senderPeer.highestPreKeyId) {
+          senderPeer.highestPreKeyId = pkt.senderPreKeyId;
+          senderPeer.preKeyCreated = pkt.senderPreKeyCreated;
+          senderPeer.x25519Pub = pkt.senderX25519.slice();
+          senderPeer.mlkemPub = pkt.senderMlKem.slice();
+        }
+        senderPeer.capsLevel = Math.max(senderPeer.capsLevel, pkt.senderCapsLevel);
+        if (pkt.matchedPreKeyId > senderPeer.ackedMyPreKeyId) {
+          senderPeer.ackedMyPreKeyId = pkt.matchedPreKeyId;
+        }
+      }
+      if (!st.heldKeys.some((h) => h.wire === wire)) {
+        st.heldKeys.push({
+          wire,
+          senderUserId: pkt.senderUserId,
+          senderDeviceId: pkt.senderDeviceId,
+          receivedAt: now,
+          isDm,
+          dmPeerUid: ctx.dmPeerUid ?? 0n,
+          senderIsAdmin: Boolean(ctx.senderIsAdmin),
+          members: pkt.inlineMembers ? undefined : members.map((m) => ({
+            userId: m.userId,
+            deviceId: m.deviceId,
+            ed25519Pub: m.ed25519Pub.slice(),
+          })),
+        });
+        while (st.heldKeys.length > MAX_HELD_KEYS_PER_CHAT) {
+          st.heldKeys.shift();
+        }
+      }
+      if (commitNow && !this.commitOrClearChat(chatId, 'keys_held_untrusted', 'NORMAL', [
+        { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+      ])) {
+        return { accepted: false, reason: V2_NOT_SAVED, needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
+      }
+      return { accepted: false, reason: 'held_untrusted_sender', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
+    }
+
+    // Apply sender updates now that packet integrity, authorization, and member pins are verified
+    if (!isSelfSender) {
+      if (!senderPeer) {
+        senderPeer = {
+          userId: pkt.senderUserId,
+          deviceId: pkt.senderDeviceId,
+          ed25519Pub: pkt.senderEd25519.slice(),
+          trusted: true,
+          rejected: false,
+          rejectedAt: 0n,
+          verified: false,
+          capsLevel: pkt.senderCapsLevel,
+          highestPreKeyId: pkt.senderPreKeyId,
+          preKeyCreated: pkt.senderPreKeyCreated,
+          x25519Pub: pkt.senderX25519.slice(),
+          mlkemPub: pkt.senderMlKem.slice(),
+          ackedMyPreKeyId: pkt.matchedPreKeyId > 0 ? pkt.matchedPreKeyId : 0,
+          firstSeenAt: now,
+        };
+        st.knownDevices.set(sk, senderPeer);
+      } else {
+        if (creatorAutoTrusted) {
+          senderPeer.trusted = true;
+          senderPeer.rejected = false;
+        }
+        if (pkt.senderPreKeyId > senderPeer.highestPreKeyId) {
+          senderPeer.highestPreKeyId = pkt.senderPreKeyId;
+          senderPeer.preKeyCreated = pkt.senderPreKeyCreated;
+          senderPeer.x25519Pub = pkt.senderX25519.slice();
+          senderPeer.mlkemPub = pkt.senderMlKem.slice();
+        }
+        senderPeer.capsLevel = Math.max(senderPeer.capsLevel, pkt.senderCapsLevel);
+        if (pkt.matchedPreKeyId > senderPeer.ackedMyPreKeyId) {
+          senderPeer.ackedMyPreKeyId = pkt.matchedPreKeyId;
+        }
       }
     }
 
@@ -1413,12 +2019,47 @@ export class SpiderV2Engine {
     let hasUnconfirmed = !creatorTrusted;
     for (const m of members) {
       if (m.userId === d.ownerUid && m.deviceId === d.deviceId) continue;
+      if (st.excludedUsers.has(m.userId)) {
+        // Excluded user's trace is never cleared by a peer's member list; epoch stays readOnly
+        hasUnconfirmed = true;
+        continue;
+      }
       const mk = `${m.userId}:${m.deviceId}`;
       const known = st.knownDevices.get(mk);
       if (known) {
         if (known.rejected || !known.trusted) hasUnconfirmed = true;
       } else {
-        const autoTrustMember = allowTofu && !st.confirmNewDevices && creatorTrusted;
+        const mHash = v2IdentityHash(m.userId, m.deviceId, m.ed25519Pub);
+        const mDec = st.decisions.get(mk);
+        const mDecMatches = Boolean(mDec && bytesEqual(mDec.targetIdentityHash, mHash));
+        if (mDecMatches && mDec!.verdict === VERDICT_REJECT) {
+          st.knownDevices.set(mk, {
+            userId: m.userId,
+            deviceId: m.deviceId,
+            ed25519Pub: m.ed25519Pub.slice(),
+            trusted: false,
+            rejected: true,
+            rejectedAt: mDec!.decidedAt,
+            verified: false,
+            capsLevel: CAPS_LEVEL_V2,
+            highestPreKeyId: 0,
+            preKeyCreated: 0n,
+            ackedMyPreKeyId: 0,
+            firstSeenAt: now,
+          });
+          hasUnconfirmed = true;
+          continue;
+        }
+        let autoTrustMember = false;
+        if (mDecMatches && mDec!.verdict === VERDICT_APPROVE) {
+          autoTrustMember = true;
+        } else if (isDm) {
+          // DM: unknown member trusted only if author trusted, confirm off, and member belongs to author's userId
+          autoTrustMember = creatorTrusted && !st.confirmNewDevices && m.userId === pkt.senderUserId;
+        } else {
+          // Group: unknown member from trusted admin is trusted, except own account devices (and excluded/rejected above)
+          autoTrustMember = creatorTrusted && Boolean(ctx.senderIsAdmin) && m.userId !== d.ownerUid;
+        }
         st.knownDevices.set(mk, {
           userId: m.userId,
           deviceId: m.deviceId,
@@ -1466,12 +2107,50 @@ export class SpiderV2Engine {
     }
     installEpochLocked(st, ep, now);
     st.pendingMembers.delete(toHex(pkt.membersHash));
-    if (!this.commitOrClearChat(chatId, 'epoch_install', 'NORMAL', [
+    if (commitNow && !this.commitOrClearChat(chatId, 'epoch_install', 'NORMAL', [
       { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
     ])) {
       return { accepted: false, reason: V2_NOT_SAVED, needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
     }
     return { accepted: true, reason: 'installed', needRotation: hasUnconfirmed, preKeyExpired: false, epochId: pkt.epochId };
+  }
+
+  private drainHeldKeysForDeviceLocked(st: V2ChatState, chatId: bigint, userId: bigint, deviceId: bigint): void {
+    const remaining: V2HeldKeyEntry[] = [];
+    const toReplay: V2HeldKeyEntry[] = [];
+    for (const h of st.heldKeys) {
+      if (h.senderUserId === userId && h.senderDeviceId === deviceId) {
+        toReplay.push(h);
+      } else {
+        remaining.push(h);
+      }
+    }
+    if (toReplay.length === 0) return;
+    st.heldKeys.length = 0;
+    st.heldKeys.push(...remaining);
+    for (const h of toReplay) {
+      this.applyKeysV2Locked(
+        st,
+        chatId,
+        h.wire,
+        {
+          transportSenderUid: h.senderUserId,
+          isDm: h.isDm,
+          dmPeerUid: h.dmPeerUid > 0n ? h.dmPeerUid : undefined,
+          senderIsAdmin: h.senderIsAdmin,
+        },
+        h.members,
+        false,
+      );
+    }
+  }
+
+  private dropHeldKeysForDevice(st: V2ChatState, userId: bigint, deviceId: bigint): void {
+    for (let i = st.heldKeys.length - 1; i >= 0; i--) {
+      if (st.heldKeys[i].senderUserId === userId && st.heldKeys[i].senderDeviceId === deviceId) {
+        st.heldKeys.splice(i, 1);
+      }
+    }
   }
 
   // ---- Sending v2 messages (single FULL atomic transaction) -----------------------------------
@@ -1844,6 +2523,25 @@ export class SpiderV2Engine {
 
     // 2. Legacy v1 envelope handling (in-flight / history / post-upgrade warning without lock)
     if (kind === SPIDER_VERSION) {
+      const exAtV1 = transportSenderUid > 0n ? st.excludedUsers.get(transportSenderUid) : undefined;
+      if (exAtV1 !== undefined) {
+        const effDateV1 = messageDate > 0n ? messageDate : now;
+        if (effDateV1 > exAtV1) {
+          return {
+            status: 'SENDER_REJECTED',
+            isMedia: false,
+            senderUserId: transportSenderUid,
+            senderDeviceId: 0n,
+            msgIndex: -1,
+            archiveFailed: false,
+            needRotation: false,
+            snapshotRollbackDetected: false,
+            duplicateIndexAnomaly: false,
+            trustedLock: false,
+            legacyFormat: true,
+          };
+        }
+      }
       const env = parseEnvelope(wire);
       if (env) {
         const v1Key = st.legacyV1Keys.get(env.keyId);
@@ -1914,11 +2612,14 @@ export class SpiderV2Engine {
       return recvOf('INVALID_SIGNATURE');
     }
 
-    // 3. Reject NEW messages from a rejected device (no trusted lock; already-archived messages handled in step 1!)
+    // 3. Reject NEW messages from a rejected device or excluded user with date > excludedAt
     const isOwnSender = parsed.senderIdx === ep.myIdx;
     if (!isOwnSender) {
+      const exAt = st.excludedUsers.get(sender.userId);
+      const effDateCheck = messageDate > 0n ? messageDate : now;
+      const excludedAfter = exAt !== undefined && effDateCheck > exAt;
       const peer = st.knownDevices.get(`${sender.userId}:${sender.deviceId}`);
-      if (peer && peer.rejected) {
+      if (excludedAfter || (peer && peer.rejected)) {
         return {
           status: 'SENDER_REJECTED',
           isMedia: false,
@@ -2670,14 +3371,46 @@ function isEpochSendable(
   if (ep.readOnly) return false;
   if (now - ep.createdAt >= EPOCH_KEEP_SECONDS) return false;
   if (requireConfirmedKeys && ep.pendingKeyPackets.length > 0) return false;
-  // Dynamically verify CURRENT trust for every member in D (handles post-epoch rejection & concurrent rotation race!)
+  // Dynamically verify CURRENT trust for every member in D (handles post-epoch rejection, exclusion & concurrent rotation race!)
   for (const m of ep.members) {
     if (m.userId === myUid && m.deviceId === myDid) continue;
+    if (st.excludedUsers.has(m.userId)) return false;
     const known = st.knownDevices.get(`${m.userId}:${m.deviceId}`);
     if (!known || !known.trusted || known.rejected) return false;
     if (!bytesEqual(known.ed25519Pub, m.ed25519Pub)) return false;
   }
   return true;
+}
+
+function areValidDmMembers(members: readonly V2Member[], myUid: bigint, dmPeerUid?: bigint): boolean {
+  if (dmPeerUid !== undefined && dmPeerUid > 0n) {
+    for (const m of members) {
+      if (m.userId !== myUid && m.userId !== dmPeerUid) return false;
+    }
+    return true;
+  }
+  const uids = new Set<bigint>();
+  for (const m of members) {
+    uids.add(m.userId);
+    if (uids.size > 2) return false;
+  }
+  return uids.has(myUid);
+}
+
+function pruneDecisions(st: V2ChatState): void {
+  while (st.decisions.size > MAX_DECISIONS_PER_CHAT) {
+    let oldestKey: string | undefined;
+    let oldestTs = 0n;
+    for (const [k, dec] of st.decisions.entries()) {
+      if (dec.verdict !== VERDICT_APPROVE) continue;
+      if (oldestKey === undefined || dec.decidedAt < oldestTs || (dec.decidedAt === oldestTs && k < oldestKey)) {
+        oldestKey = k;
+        oldestTs = dec.decidedAt;
+      }
+    }
+    if (!oldestKey) break;
+    st.decisions.delete(oldestKey);
+  }
 }
 
 function installEpochLocked(st: V2ChatState, ep: V2EpochState, now: bigint): void {
@@ -2948,6 +3681,48 @@ export function encodeChatState(st: V2ChatState): Uint8Array {
     }
   }
 
+  // Local T1 trust tail (skipped by legacy decoders that stop after epochs)
+  const decs = Array.from(st.decisions.values()).sort((a, b) =>
+    a.userId !== b.userId ? (a.userId < b.userId ? -1 : 1) : (a.deviceId < b.deviceId ? -1 : 1),
+  );
+  const exs = Array.from(st.excludedUsers.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const wTail = new BeWriter(
+    2 + 4 + decs.length * (8 + 8 + 1 + 1 + 8 + 32)
+    + 4 + exs.length * (8 + 8)
+    + 8
+    + 4,
+  );
+  wTail.putByte(TAIL_MAGIC_0).putByte(TAIL_MAGIC_1);
+  wTail.putInt32(decs.length);
+  for (const dec of decs) {
+    wTail.putInt64(dec.userId).putInt64(dec.deviceId)
+      .putByte(dec.verdict).putByte(dec.local ? 1 : 0)
+      .putInt64(dec.decidedAt).putBytes(dec.targetIdentityHash);
+  }
+  wTail.putInt32(exs.length);
+  for (const [uid, exAt] of exs) {
+    wTail.putInt64(uid).putInt64(exAt);
+  }
+  wTail.putInt64(st.migratedToChatId);
+  wTail.putInt32(st.heldKeys.length);
+  push(wTail.array());
+  for (const hk of st.heldKeys) {
+    const wb = utf8Encode(hk.wire);
+    const mc = hk.members ? hk.members.length : 0;
+    const hw = new BeWriter(4 + wb.length + 8 + 8 + 8 + 1 + 8 + 2 + mc * (16 + ED25519_PUBLIC_BYTES));
+    hw.putInt32(wb.length).putBytes(wb)
+      .putInt64(hk.senderUserId).putInt64(hk.senderDeviceId).putInt64(hk.receivedAt)
+      .putByte((hk.isDm ? 1 : 0) | (hk.senderIsAdmin ? 2 : 0))
+      .putInt64(hk.dmPeerUid)
+      .putByte((mc >>> 8) & 0xff).putByte(mc & 0xff);
+    if (hk.members) {
+      for (const m of hk.members) {
+        hw.putInt64(m.userId).putInt64(m.deviceId).putBytes(m.ed25519Pub);
+      }
+    }
+    push(hw.array());
+  }
+
   let total = 0;
   for (const c of chunks) total += c.length;
   const out = new Uint8Array(total);
@@ -2976,10 +3751,15 @@ export function decodeChatState(raw: Uint8Array): V2ChatState | undefined {
     v2ReadySince,
     v2UpgradedAt,
     maxEpochSeq,
+    hasTrustTail: false,
+    migratedToChatId: 0n,
     legacyV1Keys: new Map(),
     seenEpochIds: new Map(),
     rotationTimestamps: [],
     knownDevices: new Map(),
+    decisions: new Map(),
+    excludedUsers: new Map(),
+    heldKeys: [],
     pendingMembers: new Map(),
     epochs: new Map(),
   };
@@ -3102,6 +3882,78 @@ export function decodeChatState(raw: Uint8Array): V2ChatState | undefined {
       callKey,
       pendingKeyPackets,
     });
+  }
+
+  if (r.remaining >= 2) {
+    const t0 = r.getByte();
+    const t1 = r.getByte();
+    if (t0 === TAIL_MAGIC_0 && t1 === TAIL_MAGIC_1) {
+      st.hasTrustTail = true;
+      try {
+        if (r.remaining >= 4) {
+          const dn = r.getInt32();
+          for (let i = 0; i < dn; i++) {
+            const uid = r.getInt64();
+            const did = r.getInt64();
+            const verdict = r.getByte();
+            const flags = r.getByte();
+            const decidedAt = r.getInt64();
+            const hash = r.take(32);
+            st.decisions.set(`${uid}:${did}`, {
+              userId: uid,
+              deviceId: did,
+              verdict,
+              decidedAt,
+              local: (flags & 1) !== 0,
+              targetIdentityHash: hash,
+            });
+          }
+        }
+        if (r.remaining >= 4) {
+          const exn = r.getInt32();
+          for (let i = 0; i < exn; i++) {
+            const uid = r.getInt64();
+            const exAt = r.getInt64();
+            st.excludedUsers.set(uid, exAt);
+          }
+        }
+        if (r.remaining >= 8) {
+          st.migratedToChatId = r.getInt64();
+        }
+        if (r.remaining >= 4) {
+          const hkn = r.getInt32();
+          for (let i = 0; i < hkn; i++) {
+            const wlen = r.getInt32();
+            const wire = utf8Decode(r.take(wlen));
+            const sUid = r.getInt64();
+            const sDid = r.getInt64();
+            const recvAt = r.getInt64();
+            const hFlags = r.getByte();
+            const dmPeerUid = r.getInt64();
+            const mc = (r.getByte() << 8) | r.getByte();
+            let hMembers: V2Member[] | undefined;
+            if (mc > 0) {
+              hMembers = [];
+              for (let j = 0; j < mc; j++) {
+                hMembers.push({ userId: r.getInt64(), deviceId: r.getInt64(), ed25519Pub: r.take(ED25519_PUBLIC_BYTES) });
+              }
+            }
+            st.heldKeys.push({
+              wire,
+              senderUserId: sUid,
+              senderDeviceId: sDid,
+              receivedAt: recvAt,
+              isDm: (hFlags & 1) !== 0,
+              senderIsAdmin: (hFlags & 2) !== 0,
+              dmPeerUid,
+              members: hMembers,
+            });
+          }
+        }
+      } catch {
+        // Ignore truncated optional tail fields beyond what was parsed
+      }
+    }
   }
 
   return st;

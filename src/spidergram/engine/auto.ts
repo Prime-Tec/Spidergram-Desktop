@@ -90,6 +90,8 @@ interface ChatAutoState {
   plainOk: boolean;
   /** v2 epochSeq observed when plainOk was recorded (-1 = legacy state saved before Release B). */
   plainOkV2Seq: number;
+  /** Permanent exclusion traces for removed/left group participants (userId -> excludedAt). */
+  excludedUsers: Map<bigint, bigint>;
 }
 
 export interface DeviceInfoView {
@@ -147,6 +149,7 @@ interface SerializedChatAuto {
   histOff?: string[];
   pOk?: boolean;
   pOkSeq?: number;
+  ex?: Record<string, string>;
 }
 
 interface SerializedAutoStore {
@@ -205,6 +208,7 @@ function deserializeChatAuto(c: SerializedChatAuto): ChatAutoState {
     historyOffers: new Set(c.histOff || []),
     plainOk: Boolean(c.pOk),
     plainOkV2Seq: typeof c.pOkSeq === 'number' ? c.pOkSeq : (c.pOk ? -1 : 0),
+    excludedUsers: new Map(Object.entries(c.ex || {}).map(([k, v]) => [BigInt(k), BigInt(v)])),
     heldKeys: (c.hk || []).map((h) => ({
       senderKey: h.sk,
       senderUid: BigInt(h.su),
@@ -236,6 +240,9 @@ function serializeChatAuto(c: ChatAutoState): SerializedChatAuto {
     histOff: c.historyOffers.size > 0 ? Array.from(c.historyOffers) : undefined,
     pOk: c.plainOk || undefined,
     pOkSeq: c.plainOk ? c.plainOkV2Seq : undefined,
+    ex: c.excludedUsers.size > 0
+      ? Object.fromEntries(Array.from(c.excludedUsers.entries(), ([k, v]) => [k.toString(), v.toString()]))
+      : undefined,
     hk: c.heldKeys.map((h) => ({
       sk: h.senderKey,
       su: h.senderUid.toString(),
@@ -505,6 +512,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         historyOffers: new Set(),
         plainOk: false,
         plainOkV2Seq: 0,
+        excludedUsers: new Map(),
       };
       this.chats.set(ck, state);
     }
@@ -531,7 +539,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     const isDm = dialogId > 0n;
     const dmConfirmOn = isDm && Boolean(this.securityPrefs?.effectiveConfirmNewDevices(ownerUid, dialogId));
     const admins = isDm ? undefined : this.cachedAdmins.get(chatMapKey(ownerUid, dialogId));
-    return computeTrust({
+    const res = computeTrust({
       self: bundleKey(id.bundle),
       pinned: this.devices,
       vouches: state.vouches.values(),
@@ -542,6 +550,93 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       localRejected: state.localRejected,
       groupAdmins: admins,
     });
+    if (state.excludedUsers.size > 0) {
+      const filteredTrusted = new Set<string>();
+      for (const dk of res.trusted) {
+        const uid = userOfDeviceKey(dk);
+        if (uid === undefined || !state.excludedUsers.has(uid)) {
+          filteredTrusted.add(dk);
+        }
+      }
+      return {
+        ...res,
+        trusted: filteredTrusted,
+      };
+    }
+    return res;
+  }
+
+  /** Records an exclusion trace for a removed/left group member, strips its devices and rotates v1 key if needed. */
+  async excludeUser(ownerUid: bigint, dialogId: bigint, userId: bigint, excludedAt?: bigint): Promise<void> {
+    if (ownerUid === 0n || dialogId >= 0n || userId <= 0n || userId === ownerUid || !this.canWrite(ownerUid)) return;
+    const outboundWires: string[] = [];
+    const changed = await this.enqueueWrite(ownerUid, false, async () => {
+      const state = this.getOrCreateChat(ownerUid, dialogId);
+      const at = excludedAt !== undefined && excludedAt > 0n ? excludedAt : this.nowFn();
+      const prev = state.excludedUsers.get(userId);
+      const nextAt = prev !== undefined && prev > at ? prev : at;
+      state.excludedUsers.set(userId, nextAt);
+
+      const trustBefore = this.computeChatTrust(ownerUid, dialogId);
+      let removedTrusted = false;
+      const prefix = `${userId}:`;
+      for (const dk of Array.from(state.members)) {
+        if (dk.startsWith(prefix)) {
+          if (trustBefore?.trusted.has(dk)) removedTrusted = true;
+          state.members.delete(dk);
+        }
+      }
+      for (const dk of Array.from(state.localTrust)) {
+        if (dk.startsWith(prefix)) state.localTrust.delete(dk);
+      }
+      for (const dk of Array.from(state.verified)) {
+        if (dk.startsWith(prefix)) state.verified.delete(dk);
+      }
+      for (const dk of Array.from(state.served.keys())) {
+        if (dk.startsWith(prefix)) state.served.delete(dk);
+      }
+      for (const dk of Array.from(state.historyOffers)) {
+        if (dk.startsWith(prefix)) state.historyOffers.delete(dk);
+      }
+      state.heldKeys = state.heldKeys.filter((h) => h.senderUid !== userId);
+      // Drop non-reject vouches about the excluded user made at or before exclusion; keep rejections
+      for (const [vid, v] of Array.from(state.vouches.entries())) {
+        if (v.targetUserId === userId && v.verdict !== VERDICT_REJECT && v.created <= nextAt) {
+          state.vouches.delete(vid);
+        }
+      }
+
+      if (removedTrusted && !this.isV2Chat(ownerUid, dialogId) && this.keyStore.keysForChat(ownerUid, dialogId).length > 0) {
+        await this.rotateKeyLocked(ownerUid, dialogId, outboundWires);
+      }
+      await this.persistAccountLocked(ownerUid);
+      return true;
+    });
+    if (!changed) return;
+    for (const w of outboundWires) {
+      await this.transport.sendControlMessage(ownerUid, dialogId, w);
+    }
+    this.transport.onStateChanged?.(ownerUid, dialogId);
+  }
+
+  /** Clears a v1 exclusion trace only on a fresh rejoin strictly newer than the exclusion time. */
+  async onUserRejoined(ownerUid: bigint, dialogId: bigint, userId: bigint, joinedAt?: bigint): Promise<boolean> {
+    if (ownerUid === 0n || dialogId >= 0n || userId <= 0n || !this.canWrite(ownerUid)) return false;
+    return this.enqueueWrite(ownerUid, false, async () => {
+      const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+      if (!state) return false;
+      const prev = state.excludedUsers.get(userId);
+      if (prev === undefined) return false;
+      const at = joinedAt !== undefined && joinedAt > 0n ? joinedAt : this.nowFn();
+      if (at <= prev) return false;
+      state.excludedUsers.delete(userId);
+      await this.persistAccountLocked(ownerUid);
+      return true;
+    });
+  }
+
+  isUserExcluded(ownerUid: bigint, dialogId: bigint, userId: bigint): bigint | undefined {
+    return this.chats.get(chatMapKey(ownerUid, dialogId))?.excludedUsers.get(userId);
   }
 
   /**
@@ -720,6 +815,9 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       const expectedWireChat = wireChatId(ownerUid, dialogId);
       const effectiveDate = editDate > msgDate ? editDate : msgDate;
       const state = this.getOrCreateChat(ownerUid, dialogId);
+      if (senderUid > 0n && state.excludedUsers.has(senderUid)) {
+        return false;
+      }
 
       if (type === TYPE_ANNOUNCE) {
         const ann = parseAnnounce(raw);
@@ -768,6 +866,9 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       if (type === TYPE_VOUCH) {
         const vouch = parseVouch(raw);
         if (!vouch || vouch.chatId !== expectedWireChat || vouch.userId !== senderUid) {
+          return false;
+        }
+        if (vouch.verdict === VERDICT_APPROVE && state.excludedUsers.has(vouch.targetUserId)) {
           return false;
         }
         const authorKey = vouchKey(vouch);
@@ -847,7 +948,14 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       this.devices.set(dk, bundle);
       return true;
     }
-    return constantTimeEquals(bundleHash(existing), bundleHash(bundle));
+    if (!constantTimeEquals(existing.ed25519, bundle.ed25519)) {
+      return false;
+    }
+    // Pin v1 by Ed25519; accept and persist updated static X25519/ML-KEM (heals overwritten bundles)
+    if (!constantTimeEquals(bundleHash(existing), bundleHash(bundle))) {
+      this.devices.set(dk, bundle);
+    }
+    return true;
   }
 
   private recordFirstSeen(state: ChatAutoState, dk: string, date: bigint): void {
@@ -1334,10 +1442,11 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     dialogId: bigint,
     targetKey: string,
     records: readonly SpiderArchiveRecord[],
+    targetBundleOverride?: DeviceBundle,
   ): Promise<Uint8Array> {
     return this.enqueueIdentityOp(ownerUid, async () => {
       const id = await this.ensureIdentityLocked(ownerUid);
-      const target = this.devices.get(targetKey);
+      const target = targetBundleOverride ?? this.devices.get(targetKey);
       if (!target || target.userId !== ownerUid || target.deviceId === id.bundle.deviceId) {
         throw new Error('own-device history transfer only allowed for another device of the same account');
       }
@@ -1386,6 +1495,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     ownerUid: bigint,
     packet: Uint8Array,
     v2OpenFn?: (senderBundle: DeviceBundle, legacyIdentity: DeviceIdentity) => OpenedHistoryTransfer | undefined,
+    senderBundleResolver?: (dialogId: bigint, senderUid: bigint, senderDeviceId: bigint) => DeviceBundle | undefined,
   ): OpenedHistoryTransfer | undefined {
     if (ownerUid === 0n || packet.length < 66) return undefined;
     const id = this.identities.get(ownerUid);
@@ -1404,9 +1514,9 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     if (kind === HISTORY_KIND_OWN_DEVICE && senderUid !== ownerUid) return undefined;
     if (kind !== HISTORY_KIND_OWN_DEVICE && kind !== HISTORY_KIND_ADMIN_GROUP) return undefined;
     const senderKey = deviceKey(senderUid, senderDeviceId);
-    const senderBundle = this.devices.get(senderKey);
+    const senderBundle = senderBundleResolver?.(dialogId, senderUid, senderDeviceId) ?? this.devices.get(senderKey);
     if (!senderBundle) return undefined;
-    if (dialogId !== 0n) {
+    if (dialogId !== 0n && !this.isV2Chat(ownerUid, dialogId)) {
       const trust = this.computeChatTrust(ownerUid, dialogId);
       if (trust?.rejected.has(senderKey)) return undefined;
     }
@@ -1492,35 +1602,31 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     return out;
   }
 
-  /** Records a v2 peer device discovered via ANNOUNCE_V2 so UI device lists and history transfer know about it. */
+  /** Records capability level and auto-enable for a v2 peer WITHOUT modifying permanent v1 device bundles. */
   async noteV2PeerDevice(
     ownerUid: bigint,
     dialogId: bigint,
     userId: bigint,
     deviceId: bigint,
     ed25519Pub: Uint8Array,
-    x25519Pub: Uint8Array,
-    mlkemPub: Uint8Array,
+    _x25519Pub: Uint8Array,
+    _mlkemPub: Uint8Array,
     capsLevel: number,
   ): Promise<void> {
     if (ownerUid === 0n || !this.canWrite(ownerUid)) return;
     await this.enqueueWrite(ownerUid, undefined, async () => {
-      const bundle: DeviceBundle = {
-        userId,
-        deviceId,
-        ed25519: ed25519Pub.slice(),
-        x25519: x25519Pub.slice(),
-        mlkem: mlkemPub.slice(),
-      };
-      const dk = bundleKey(bundle);
+      const dk = deviceKey(userId, deviceId);
       const existing = this.devices.get(dk);
       if (existing && !constantTimeEquals(existing.ed25519, ed25519Pub)) {
         return; // Ed25519 pin mismatch!
       }
-      this.devices.set(dk, bundle);
+      // Never write rotating v2 X25519/ML-KEM into permanent v1 devices map
       const st = this.getOrCreateChat(ownerUid, dialogId);
-      st.members.add(dk);
-      this.recordFirstSeen(st, dk, this.nowFn());
+      if (st.excludedUsers.has(userId)) return;
+      if (existing) {
+        st.members.add(dk);
+        this.recordFirstSeen(st, dk, this.nowFn());
+      }
       if (!st.enabled && !this.optedOut.has(chatMapKey(ownerUid, dialogId))) {
         st.enabled = true;
         if (st.enabledAt === 0n) st.enabledAt = this.nowFn();

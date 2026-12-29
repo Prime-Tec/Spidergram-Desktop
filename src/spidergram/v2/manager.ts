@@ -58,7 +58,7 @@ import {
   V2_NOT_SAVED,
 } from './engine';
 import { AccountCoreLock, defaultAccountLockProvider, type AccountLockProvider } from './lock';
-import { SpiderV2Store, type V2ArchiveWriteContext, type V2StoreCrashHook } from './store';
+import { SpiderV2Store, type V2ArchiveWriteContext, type V2HeldAdminControl, type V2StoreCrashHook } from './store';
 
 // ---- Protocol runtime bounds (matching Android SpiderV2Manager.java & v2-design.md) -----------
 
@@ -284,15 +284,9 @@ class AccountRuntime {
   readonly viewOnceWireByMsg = new Map<string, Uint8Array>();
   readonly sentWireLru = new Map<string, string>();
   readonly inFlightKeyPackets = new Map<string, number>();
-  readonly pendingKeysAwaitingMembers = new Map<string, string[]>();
-  /** Group KEYS_V2 / VOUCH_V2 packets held while Telegram group admin data is unknown or stale. */
-  readonly pendingAdminCheckControls = new Map<string, Array<{
-    senderId: bigint;
-    wire: string;
-    messageDate: number;
-    fromRelay: boolean;
-    sourceRelayKey?: Uint8Array;
-  }>>();
+  readonly pendingKeysAwaitingMembers = new Map<string, V2HeldAdminControl[]>();
+  /** Group KEYS_V2 / VOUCH_V2 packets held while Telegram group admin data is unknown or stale (persisted in store). */
+  readonly pendingAdminCheckControls = new Map<string, V2HeldAdminControl[]>();
   readonly scheduledEpochRefresh = new Map<string, ReturnType<typeof setTimeout>>();
   readonly lastAutoEpochRefreshFailMs = new Map<string, number>();
   /** Tracks per-dialog syncGeneration for which Phase 1 top sweep has already completed. */
@@ -806,11 +800,24 @@ export class SpiderV2Manager {
     }
 
     rt.epochToDialog.clear();
+    rt.pendingAdminCheckControls.clear();
+    for (const heldDialogId of rt.store.listHeldAdminDialogIds()) {
+      const held = rt.store.loadHeldAdminControls(heldDialogId);
+      if (held.length > 0) {
+        rt.pendingAdminCheckControls.set(heldDialogId.toString(), held);
+      }
+    }
     const clearPlainDialogs: bigint[] = [];
     for (const wCid of rt.store.listChatIds()) {
       const dialogId = rt.store.resolveDialogIdForWireChat(wCid);
       const cs = rt.engine.chat(wCid);
       if (dialogId !== 0n) {
+        if (!cs.hasTrustTail) {
+          const v1Peers = this.autoEngine.exportV1PeersForMigration(rt.ownerUid, dialogId);
+          if (rt.engine.rebuildTrustFromV1IfLegacy(wCid, v1Peers)) {
+            await this.flushOrReload(rt);
+          }
+        }
         if (cs.protocolVersion >= 2 && cs.epochs.size === 0) {
           await this.maybeEnsureSendableEpochLocked(rt, dialogId, wCid, true);
         }
@@ -2037,7 +2044,6 @@ export class SpiderV2Manager {
     const wCid = wireChatId(ownerUid, dialogId);
     const dm = dialogId > 0n;
     const adminsKnown = dm || (this.transport.areGroupAdminsKnown ? this.transport.areGroupAdminsKnown(ownerUid, dialogId) : true);
-    const allowTofu = dm || (senderId > 0n && Boolean(this.transport.isGroupAdmin?.(ownerUid, dialogId, senderId)));
 
     let triggerRotate = false;
     let justUpgraded = false;
@@ -2046,18 +2052,20 @@ export class SpiderV2Manager {
     let preKeyExpired = false;
     let needAdminRefresh = false;
     let notSaved = false;
+    let notifyStateChanged = false;
     let sendableEpochSeq = 0;
-    let installedEpochId: Uint8Array | undefined;
+    const installedEpochIds: Uint8Array[] = [];
     let shown: string | undefined;
     const immediateOutbox: PendingOutboxDispatch[] = [];
-    let bufferedKeysToReplay: string[] | undefined;
+    let bufferedKeysToReplay: V2HeldAdminControl[] | undefined;
 
-    const holdForAdminCheck = () => {
+    const holdForAdminCheck = async () => {
       const dk = dialogId.toString();
       const buf = rt.pendingAdminCheckControls.get(dk) ?? [];
       if (buf.length < 32 && !buf.some((item) => item.wire === wire)) {
         buf.push({ senderId, wire, messageDate, fromRelay, sourceRelayKey: sourceRelayKey?.slice() });
         rt.pendingAdminCheckControls.set(dk, buf);
+        await rt.store.saveHeldAdminControls(dialogId, buf);
       }
       needAdminRefresh = true;
     };
@@ -2075,6 +2083,7 @@ export class SpiderV2Manager {
           shown = '⚠️ Spidergram: служебное сообщение не прошло проверку подписи и проигнорировано';
           return;
         }
+        const epochsBefore = new Set(rt.engine.chat(wCid).epochs.keys());
         const res = rt.engine.onAnnounceV2(wCid, wire, dm);
         if (res.reason === V2_NOT_SAVED) {
           notSaved = true;
@@ -2090,6 +2099,13 @@ export class SpiderV2Manager {
             shown = '⚠️ Spidergram: служебное сообщение не прошло проверку подписи и проигнорировано';
           }
           return;
+        }
+        for (const [epHex, ep] of rt.engine.chat(wCid).epochs.entries()) {
+          if (!epochsBefore.has(epHex)) {
+            rt.epochToDialog.set(epHex, dialogId);
+            installedEpochIds.push(ep.epochId.slice());
+            epochInstalled = true;
+          }
         }
         await this.autoEngine.noteV2PeerDevice(
           ownerUid, dialogId, ann.userId, ann.deviceId, ann.ed25519Pub, ann.x25519Pub, ann.mlkemPub, ann.capsLevel,
@@ -2117,22 +2133,37 @@ export class SpiderV2Manager {
           shown = '⚠️ Spidergram: служебное сообщение не прошло проверку подписи и проигнорировано';
           return;
         }
-        const isAdminOrSelf = dm || v.userId === ownerUid
-          || Boolean(this.transport.isGroupAdmin?.(ownerUid, dialogId, v.userId));
-        const res = rt.engine.onVouchV2(wCid, wire, isAdminOrSelf);
+        const authorIsAdmin = !dm && adminsKnown && Boolean(this.transport.isGroupAdmin?.(ownerUid, dialogId, v.userId));
+        const targetIsAdmin = !dm && adminsKnown && Boolean(this.transport.isGroupAdmin?.(ownerUid, dialogId, v.targetUserId));
+        const epochsBefore = new Set(rt.engine.chat(wCid).epochs.keys());
+        const res = rt.engine.onVouchV2(wCid, wire, {
+          transportSenderUid: senderId,
+          isDm: dm,
+          dmPeerUid: dm ? dialogId : undefined,
+          adminsKnown,
+          authorIsAdmin,
+          targetIsAdmin,
+        });
         if (res.reason === V2_NOT_SAVED) {
           notSaved = true;
           return;
         }
+        if (res.reason === 'need_admin_role') {
+          await holdForAdminCheck();
+          shown = '🔑 Spidergram: проверяем права администратора группы';
+          return;
+        }
         await this.flushOrReload(rt);
         if (!res.accepted) {
-          if (!dm && !isAdminOrSelf && !adminsKnown && res.reason === 'untrusted_voucher') {
-            holdForAdminCheck();
-            shown = '🔑 Spidergram: проверяем права администратора группы';
-            return;
-          }
           shown = '⚠️ Spidergram: служебное сообщение не прошло проверку подписи и проигнорировано';
           return;
+        }
+        for (const [epHex, ep] of rt.engine.chat(wCid).epochs.entries()) {
+          if (!epochsBefore.has(epHex)) {
+            rt.epochToDialog.set(epHex, dialogId);
+            installedEpochIds.push(ep.epochId.slice());
+            epochInstalled = true;
+          }
         }
         if (v.verdict === VERDICT_REJECT && !rt.engine.canSendV1(wCid)) {
           triggerRotate = true;
@@ -2147,7 +2178,11 @@ export class SpiderV2Manager {
           ? `✅ Spidergram: подтверждено устройство: ${v.targetUserId.toString()}`
           : `⛔ Spidergram: отклонено устройство: ${v.targetUserId.toString()}.`;
       } else if (type === TYPE_MEMBERS_V2) {
-        const res = rt.engine.onMembersV2(wCid, wire);
+        const res = rt.engine.onMembersV2(wCid, wire, {
+          transportSenderUid: senderId,
+          isDm: dm,
+          dmPeerUid: dm ? dialogId : undefined,
+        });
         if (res.reason === V2_NOT_SAVED) {
           notSaved = true;
           return;
@@ -2161,17 +2196,32 @@ export class SpiderV2Manager {
         rt.pendingKeysAwaitingMembers.delete(dialogId.toString());
         shown = '🔑 Spidergram: обновлён список устройств чата';
       } else if (type === TYPE_KEYS_V2) {
-        const res = rt.engine.onKeysV2(wCid, wire, allowTofu);
+        const senderIsAdmin = !dm && adminsKnown && senderId > 0n
+          && Boolean(this.transport.isGroupAdmin?.(ownerUid, dialogId, senderId));
+        const hasExternalV1Keys = this.keyStore.keysForChat(ownerUid, dialogId).length > 0;
+        const res = rt.engine.onKeysV2(wCid, wire, {
+          transportSenderUid: senderId,
+          isDm: dm,
+          dmPeerUid: dm ? dialogId : undefined,
+          adminsKnown,
+          senderIsAdmin,
+          hasExternalV1Keys,
+        });
         if (res.reason === V2_NOT_SAVED) {
           notSaved = true;
+          return;
+        }
+        if (res.reason === 'need_admin_role') {
+          await holdForAdminCheck();
+          shown = '🔑 Spidergram: проверяем права администратора группы';
           return;
         }
         await this.flushOrReload(rt);
         if (res.accepted) {
           epochInstalled = true;
-          installedEpochId = res.epochId;
-          if (installedEpochId) {
-            rt.epochToDialog.set(toHex(installedEpochId), dialogId);
+          if (res.epochId) {
+            installedEpochIds.push(res.epochId);
+            rt.epochToDialog.set(toHex(res.epochId), dialogId);
           }
           const active = rt.engine.activeSendEpoch(wCid);
           if (active) {
@@ -2191,12 +2241,14 @@ export class SpiderV2Manager {
           if (res.reason === 'missing_members_list') {
             const dk = dialogId.toString();
             const buf = rt.pendingKeysAwaitingMembers.get(dk) ?? [];
-            if (buf.length < 16 && !buf.includes(wire)) buf.push(wire);
+            if (buf.length < 16 && !buf.some((it) => it.wire === wire)) {
+              buf.push({ senderId, wire, messageDate, fromRelay, sourceRelayKey: sourceRelayKey?.slice() });
+            }
             rt.pendingKeysAwaitingMembers.set(dk, buf);
             shown = '🔑 Spidergram: ключ чата обновлён';
-          } else if (!dm && !allowTofu && !adminsKnown && (res.reason === 'unknown_sender' || res.reason === 'sender_untrusted')) {
-            holdForAdminCheck();
-            shown = '🔑 Spidergram: проверяем права администратора группы';
+          } else if (res.reason === 'held_untrusted_sender') {
+            notifyStateChanged = true;
+            shown = '🔑 Spidergram: ключ чата ждёт подтверждения устройства';
           } else if (res.reason === 'not_for_me' || res.reason === 'epoch_replay' || res.reason === 'epoch_expired' || preKeyExpired) {
             shown = '🔑 Spidergram: ключ чата обновлён';
           } else {
@@ -2226,19 +2278,23 @@ export class SpiderV2Manager {
       await this.rotateEpoch(ownerUid, dialogId, justUpgraded, extraBoxes);
     }
     if (bufferedKeysToReplay && bufferedKeysToReplay.length > 0) {
-      for (const kw of bufferedKeysToReplay) {
-        await this.onControlV2(ownerUid, dialogId, senderId, kw, messageDate, fromRelay, sourceRelayKey);
+      for (const item of bufferedKeysToReplay) {
+        await this.onControlV2(
+          ownerUid, dialogId, item.senderId, item.wire, item.messageDate, item.fromRelay, item.sourceRelayKey,
+        );
       }
     }
     if (sendableEpochSeq > 0) {
       await this.notifySendableEpochReady(rt, dialogId, sendableEpochSeq);
     }
-    if (epochInstalled && installedEpochId) {
-      await this.onEpochInstalled(rt, dialogId, installedEpochId);
+    if (epochInstalled && installedEpochIds.length > 0) {
+      for (const epId of installedEpochIds) {
+        await this.onEpochInstalled(rt, dialogId, epId);
+      }
       if (sendableEpochSeq <= 0) {
         this.transport.onV2StateChanged?.(ownerUid, dialogId);
       }
-    } else if ((justUpgraded || immediateOutbox.length > 0) && sendableEpochSeq <= 0) {
+    } else if ((justUpgraded || immediateOutbox.length > 0 || notifyStateChanged) && sendableEpochSeq <= 0) {
       this.transport.onV2StateChanged?.(ownerUid, dialogId);
     }
     if (needAdminRefresh && this.transport.refreshGroupAdmins) {
@@ -2257,6 +2313,10 @@ export class SpiderV2Manager {
     const held = rt.pendingAdminCheckControls.get(dk);
     if (!held || held.length === 0) return;
     rt.pendingAdminCheckControls.delete(dk);
+    await rt.enqueue(async () => {
+      if (!rt.isActiveLeader()) return;
+      await rt.store.saveHeldAdminControls(dialogId, []);
+    });
     for (const item of held) {
       await this.onControlV2(
         ownerUid, dialogId, item.senderId, item.wire, item.messageDate, item.fromRelay, item.sourceRelayKey,
@@ -2380,20 +2440,36 @@ export class SpiderV2Manager {
     userId: bigint,
     deviceId: bigint,
     ed25519Pub?: Uint8Array,
-  ): Promise<void> {
-    if (ownerUid === 0n || dialogId === 0n) return;
+  ): Promise<boolean> {
+    if (ownerUid === 0n || dialogId === 0n) return false;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || !rt.isActiveLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return false;
     const wCid = wireChatId(ownerUid, dialogId);
     let vouchWire: string | undefined;
     let onV2 = false;
+    let saved = false;
     let sendableSeq = 0;
+    const newlyInstalledEpochs: Uint8Array[] = [];
 
     await rt.enqueue(async () => {
       if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
-      rt.engine.approveDevice(wCid, userId, deviceId, ed25519Pub);
-      await this.flushOrReload(rt);
+      const epochsBefore = new Set(rt.engine.chat(wCid).epochs.keys());
+      if (!rt.engine.approveDevice(wCid, userId, deviceId, ed25519Pub)) {
+        return;
+      }
+      try {
+        await this.flushOrReload(rt);
+      } catch {
+        return;
+      }
+      saved = true;
+      for (const [epHex, ep] of rt.engine.chat(wCid).epochs.entries()) {
+        if (!epochsBefore.has(epHex)) {
+          rt.epochToDialog.set(epHex, dialogId);
+          newlyInstalledEpochs.push(ep.epochId.slice());
+        }
+      }
       onV2 = !rt.engine.canSendV1(wCid);
       if (onV2) {
         const active = rt.engine.activeSendEpoch(wCid);
@@ -2401,12 +2477,17 @@ export class SpiderV2Manager {
           await this.recordSendableEpochSeqLocked(rt, wCid, active.epochSeq);
           sendableSeq = active.epochSeq;
         }
-        if (ed25519Pub) {
-          vouchWire = rt.engine.buildVouch(wCid, VERDICT_APPROVE, userId, deviceId, ed25519Pub);
+        const pinnedEd = ed25519Pub ?? this.getPinnedEd25519Sync(ownerUid, dialogId, userId, deviceId);
+        if (pinnedEd) {
+          vouchWire = rt.engine.buildVouch(wCid, VERDICT_APPROVE, userId, deviceId, pinnedEd);
         }
       }
     });
 
+    if (!saved) return false;
+    for (const epId of newlyInstalledEpochs) {
+      await this.onEpochInstalled(rt, dialogId, epId);
+    }
     if (sendableSeq > 0) {
       await this.notifySendableEpochReady(rt, dialogId, sendableSeq);
     }
@@ -2417,6 +2498,7 @@ export class SpiderV2Manager {
     if (onV2) {
       await this.rotateEpoch(ownerUid, dialogId, true);
     }
+    return true;
   }
 
   async rejectDevice(
@@ -2426,20 +2508,23 @@ export class SpiderV2Manager {
     deviceId: bigint,
     ed25519Pub?: Uint8Array,
     broadcast = true,
-  ): Promise<void> {
-    if (ownerUid === 0n || dialogId === 0n) return;
+  ): Promise<boolean> {
+    if (ownerUid === 0n || dialogId === 0n) return false;
     const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || !rt.isActiveLeader()) return;
+    if (!rt || !rt.isActiveLeader()) return false;
     const wCid = wireChatId(ownerUid, dialogId);
     let vouchWire: string | undefined;
     let onV2 = false;
     let justUpgraded = false;
+    let saved = false;
     const immediateOutbox: PendingOutboxDispatch[] = [];
 
     await rt.enqueue(async () => {
       if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
-      rt.engine.rejectDevice(wCid, userId, deviceId);
+      if (!rt.engine.rejectDevice(wCid, userId, deviceId)) {
+        return;
+      }
       const wasV1 = rt.engine.canSendV1(wCid);
       if (rt.engine.checkV2Upgrade(wCid)) {
         justUpgraded = wasV1;
@@ -2448,12 +2533,21 @@ export class SpiderV2Manager {
       if (onV2) {
         await this.maybeEnsureSendableEpochLocked(rt, dialogId, wCid, true, immediateOutbox);
       }
-      await this.flushOrReload(rt);
-      if (broadcast && onV2 && ed25519Pub) {
-        vouchWire = rt.engine.buildVouch(wCid, VERDICT_REJECT, userId, deviceId, ed25519Pub);
+      try {
+        await this.flushOrReload(rt);
+      } catch {
+        return;
+      }
+      saved = true;
+      if (broadcast && onV2) {
+        const pinnedEd = ed25519Pub ?? this.getPinnedEd25519Sync(ownerUid, dialogId, userId, deviceId);
+        if (pinnedEd) {
+          vouchWire = rt.engine.buildVouch(wCid, VERDICT_REJECT, userId, deviceId, pinnedEd);
+        }
       }
     });
 
+    if (!saved) return false;
     if (vouchWire) {
       await this.transport.sendControlTelegram(ownerUid, dialogId, vouchWire).catch(() => false);
       await this.transport.postControlRelay(ownerUid, dialogId, vouchWire).catch(() => undefined);
@@ -2466,41 +2560,68 @@ export class SpiderV2Manager {
       await this.rotateEpoch(ownerUid, dialogId, true);
     }
     this.transport.onV2StateChanged?.(ownerUid, dialogId);
+    return true;
   }
 
   async disableSilentDevice(ownerUid: bigint, dialogId: bigint, userId: bigint, deviceId: bigint): Promise<boolean> {
     if (ownerUid === 0n || dialogId === 0n || userId <= 0n || deviceId === 0n) return false;
     const ed = this.getPinnedEd25519Sync(ownerUid, dialogId, userId, deviceId);
     if (!ed) return false;
-    await this.rejectDevice(ownerUid, dialogId, userId, deviceId, ed, false);
-    return true;
+    return this.rejectDevice(ownerUid, dialogId, userId, deviceId, ed, false);
   }
 
-  async removeUserDevices(ownerUid: bigint, dialogId: bigint, removedUserId: bigint): Promise<void> {
-    if (ownerUid === 0n || dialogId === 0n || removedUserId <= 0n) return;
+  async removeUserDevices(ownerUid: bigint, dialogId: bigint, removedUserId: bigint, eventDateSec?: number): Promise<void> {
+    await this.excludeUser(ownerUid, dialogId, removedUserId, eventDateSec);
+  }
+
+  async excludeUser(ownerUid: bigint, dialogId: bigint, excludedUserId: bigint, eventDateSec?: number): Promise<void> {
+    if (ownerUid === 0n || dialogId >= 0n || excludedUserId <= 0n || excludedUserId === ownerUid) return;
     const rt = await this.ensureAccountLoaded(ownerUid);
     if (!rt || !rt.isActiveLeader()) return;
     const wCid = wireChatId(ownerUid, dialogId);
-    let removedAny = false;
+    let needRotate = false;
     let onV2 = false;
 
     await rt.enqueue(async () => {
       if (!rt.isActiveLeader()) return;
+      await rt.store.rememberDialogMapping(wCid, dialogId);
       const cs = rt.engine.chat(wCid);
-      const devIds: bigint[] = [];
-      for (const p of cs.knownDevices.values()) {
-        if (p.userId === removedUserId) devIds.push(p.deviceId);
+      const hadDevices = Array.from(cs.knownDevices.values()).some((p) => p.userId === excludedUserId);
+      const activeBefore = rt.engine.activeSendEpoch(wCid);
+      const inActive = Boolean(activeBefore?.members.some((m) => m.userId === excludedUserId));
+      const at = eventDateSec && eventDateSec > 0 ? BigInt(eventDateSec) : BigInt(this.serverNowSeconds());
+      if (rt.engine.excludeUser(wCid, excludedUserId, at)) {
+        await this.flushOrReload(rt);
       }
-      for (const did of devIds) {
-        if (rt.engine.removeDevice(wCid, removedUserId, did)) removedAny = true;
-      }
-      if (removedAny) await this.flushOrReload(rt);
       onV2 = !rt.engine.canSendV1(wCid);
+      needRotate = onV2 && (hadDevices || inActive);
     });
 
-    if (removedAny && onV2) {
+    if (needRotate) {
       await this.rotateEpoch(ownerUid, dialogId, true);
     }
+    this.transport.onV2StateChanged?.(ownerUid, dialogId);
+  }
+
+  async onUserRejoined(ownerUid: bigint, dialogId: bigint, userId: bigint, eventDateSec?: number): Promise<void> {
+    if (ownerUid === 0n || dialogId >= 0n || userId <= 0n) return;
+    const rt = await this.ensureAccountLoaded(ownerUid);
+    if (!rt || !rt.isActiveLeader()) return;
+    const wCid = wireChatId(ownerUid, dialogId);
+    await rt.enqueue(async () => {
+      if (!rt.isActiveLeader()) return;
+      const at = eventDateSec && eventDateSec > 0 ? BigInt(eventDateSec) : BigInt(this.serverNowSeconds());
+      if (rt.engine.onUserRejoined(wCid, userId, at)) {
+        await this.flushOrReload(rt);
+      }
+    });
+  }
+
+  isUserExcludedSync(ownerUid: bigint, dialogId: bigint, userId: bigint): bigint | undefined {
+    if (ownerUid === 0n || dialogId >= 0n || userId <= 0n) return undefined;
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized) return undefined;
+    return rt.engine.isUserExcluded(wireChatId(ownerUid, dialogId), userId);
   }
 
   async setConfirmNewDevices(ownerUid: bigint, dialogId: bigint, enabled: boolean): Promise<void> {
@@ -2537,51 +2658,33 @@ export class SpiderV2Manager {
     });
   }
 
-  /** Basic group -> supergroup migration on v2: NEVER copy chains; start a fresh v2 chat & epoch. */
+  /** Basic group -> supergroup migration on v2: one-time atomic move, preserves traces/decisions, keeps stricter trust. */
   async migrateGroupToSupergroup(ownerUid: bigint, fromDialogId: bigint, toDialogId: bigint): Promise<boolean> {
     if (ownerUid === 0n || fromDialogId >= 0n || toDialogId >= 0n || fromDialogId === toDialogId) return false;
     const rt = await this.ensureAccountLoaded(ownerUid);
     if (!rt || !rt.isActiveLeader()) return false;
     const fromWire = wireChatId(ownerUid, fromDialogId);
     const toWire = wireChatId(ownerUid, toDialogId);
-    let wasV2 = false;
+    let migrated = false;
+    let shouldRotate = false;
 
     await rt.enqueue(async () => {
       if (!rt.isActiveLeader()) return;
-      const oldCs = rt.engine.chat(fromWire);
-      wasV2 = oldCs.protocolVersion >= 2;
-      if (!wasV2) return;
+      const res = rt.engine.migrateGroupToSupergroup(fromWire, toWire);
+      if (!res.migrated) return;
       await rt.store.rememberDialogMapping(toWire, toDialogId);
-      rt.engine.initFreshV2Chat(toWire, oldCs.confirmNewDevices);
-      const newCs = rt.engine.chat(toWire);
-      for (const [k, p] of oldCs.knownDevices.entries()) {
-        newCs.knownDevices.set(k, {
-          userId: p.userId,
-          deviceId: p.deviceId,
-          ed25519Pub: p.ed25519Pub.slice(),
-          trusted: p.trusted,
-          rejected: p.rejected,
-          rejectedAt: p.rejectedAt,
-          verified: p.verified,
-          capsLevel: p.capsLevel,
-          highestPreKeyId: p.highestPreKeyId,
-          preKeyCreated: p.preKeyCreated,
-          x25519Pub: p.x25519Pub?.slice(),
-          mlkemPub: p.mlkemPub?.slice(),
-          ackedMyPreKeyId: 0,
-          firstSeenAt: p.firstSeenAt,
-        });
-      }
-      rt.store.commitBatch('supergroup_migrate_v2', 'FULL', [
-        { type: 'saveChatMeta', chatId: toWire, data: encodeChatState(newCs) },
-      ]);
       await this.flushOrReload(rt);
+      migrated = true;
+      shouldRotate = res.shouldRotate;
     });
 
-    if (wasV2) {
+    if (migrated && shouldRotate) {
       await this.rotateEpoch(ownerUid, toDialogId, true);
     }
-    return wasV2;
+    if (migrated) {
+      this.transport.onV2StateChanged?.(ownerUid, toDialogId);
+    }
+    return migrated;
   }
 
   // ---- Sending v2 messages (idempotent v2_sent_cache + single FULL IDB transaction) -----------
@@ -3200,6 +3303,60 @@ export class SpiderV2Manager {
       x25519: p.x25519Pub.slice(),
       mlkem: p.mlkemPub.slice(),
     };
+  }
+
+  /** Finds the newest v2 encryption target or pinned identity for (userId, deviceId) across chats (used for SPHT). */
+  findEncryptionTargetAcrossChatsSync(ownerUid: bigint, userId: bigint, deviceId: bigint, dialogIdHint = 0n): DeviceBundle | undefined {
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized) return undefined;
+    if (dialogIdHint !== 0n) {
+      const direct = this.encryptionTargetForDeviceSync(ownerUid, dialogIdHint, userId, deviceId);
+      if (direct) return direct;
+    }
+    const dk = `${userId}:${deviceId}`;
+    let best: V2PeerDevice | undefined;
+    for (const wCid of rt.store.listChatIds()) {
+      const p = rt.engine.chat(wCid).knownDevices.get(dk);
+      if (!p || p.rejected || !p.x25519Pub || !p.mlkemPub) continue;
+      if (!best || p.highestPreKeyId > best.highestPreKeyId) best = p;
+    }
+    if (!best || !best.x25519Pub || !best.mlkemPub) return undefined;
+    return {
+      userId: best.userId,
+      deviceId: best.deviceId,
+      ed25519: best.ed25519Pub.slice(),
+      x25519: best.x25519Pub.slice(),
+      mlkem: best.mlkemPub.slice(),
+    };
+  }
+
+  /** Finds pinned Ed25519 for (userId, deviceId) in dialogIdHint or across v2 chats (for verifying v2-only SPHT senders). */
+  findPinnedBundleForHistorySync(ownerUid: bigint, dialogId: bigint, userId: bigint, deviceId: bigint): DeviceBundle | undefined {
+    const direct = this.findEncryptionTargetAcrossChatsSync(ownerUid, userId, deviceId, dialogId);
+    if (direct) return direct;
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized) return undefined;
+    const dk = `${userId}:${deviceId}`;
+    const checkChat = (wCid: bigint): DeviceBundle | undefined => {
+      const p = rt.engine.chat(wCid).knownDevices.get(dk);
+      if (!p || p.rejected) return undefined;
+      return {
+        userId: p.userId,
+        deviceId: p.deviceId,
+        ed25519: p.ed25519Pub.slice(),
+        x25519: p.x25519Pub ? p.x25519Pub.slice() : new Uint8Array(32),
+        mlkem: p.mlkemPub ? p.mlkemPub.slice() : new Uint8Array(1184),
+      };
+    };
+    if (dialogId !== 0n) {
+      const hit = checkChat(wireChatId(ownerUid, dialogId));
+      if (hit) return hit;
+    }
+    for (const wCid of rt.store.listChatIds()) {
+      const hit = checkChat(wCid);
+      if (hit) return hit;
+    }
+    return undefined;
   }
 
   openHistoryTransferSync(

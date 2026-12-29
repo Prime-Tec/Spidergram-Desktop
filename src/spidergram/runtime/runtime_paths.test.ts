@@ -683,6 +683,19 @@ describe('Encrypted runtime path checks', () => {
       },
     } as never);
     const adminVouchDave = secondAdminEngine.buildVouch(GROUP_ID, VERDICT_APPROVE, DAVE, daveDev.deviceId, daveDev.ed25519Pub);
+    // Unknown (untrusted) device of SECOND_ADMIN must NOT be able to vouch until it is known and trusted
+    await rt.v2.onControlV2(OWNER, GROUP_ID, SECOND_ADMIN, adminVouchDave, now(), false);
+    expect(rt.v2.listDevicesSync(OWNER, GROUP_ID).find((d) => d.userId === DAVE)?.trusted).toBe(false);
+
+    // Once SECOND_ADMIN announces and is approved by trusted admin ALICE, its VOUCH_V2 is accepted
+    await rt.v2.onControlV2(OWNER, GROUP_ID, SECOND_ADMIN, secondAdminEngine.buildAnnounce(GROUP_ID, false), now(), false);
+    const secondAdminDev = secondAdminEngine.deviceState();
+    const aliceVouchesSecond = aliceEngine.buildVouch(
+      GROUP_ID, VERDICT_APPROVE, SECOND_ADMIN, secondAdminDev.deviceId, secondAdminDev.ed25519Pub,
+    );
+    await rt.v2.onControlV2(OWNER, GROUP_ID, ALICE, aliceVouchesSecond, now(), false);
+    expect(rt.v2.listDevicesSync(OWNER, GROUP_ID).find((d) => d.userId === SECOND_ADMIN)?.trusted).toBe(true);
+
     await rt.v2.onControlV2(OWNER, GROUP_ID, SECOND_ADMIN, adminVouchDave, now(), false);
     expect(rt.v2.listDevicesSync(OWNER, GROUP_ID).find((d) => d.userId === DAVE)?.trusted).toBe(true);
 

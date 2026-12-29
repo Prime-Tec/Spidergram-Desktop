@@ -88,6 +88,14 @@ export interface V2PendingWire {
   wire: string;
 }
 
+export interface V2HeldAdminControl {
+  readonly senderId: bigint;
+  readonly wire: string;
+  readonly messageDate: number;
+  readonly fromRelay: boolean;
+  readonly sourceRelayKey?: Uint8Array;
+}
+
 export type V2StoreCrashHook = (stage: string, afterCommit: boolean) => void;
 
 interface PendingBatchRecord {
@@ -970,6 +978,69 @@ export class SpiderV2Store implements V2Storage {
       if (cid < 0n) set.add(cid);
     }
     return Array.from(set);
+  }
+
+  loadHeldAdminControls(dialogId: bigint): V2HeldAdminControl[] {
+    const raw = this.meta.get(`held_admin:${dialogId.toString()}`);
+    if (!raw) return [];
+    const key = this.archiveKey ?? this.archive.getArchiveKeySync(this.ownerUid);
+    if (!key) return [];
+    try {
+      const plain = openStoreBlob(key, 'held_admin', this.ownerUid, be64(dialogId), fromBase64(raw));
+      if (!plain) return [];
+      const parsed = JSON.parse(new TextDecoder().decode(plain)) as Array<{
+        s: string; w: string; d: number; r: boolean; k?: string;
+      }>;
+      if (!Array.isArray(parsed)) return [];
+      const out: V2HeldAdminControl[] = [];
+      for (const item of parsed) {
+        if (!item || typeof item.w !== 'string' || typeof item.s !== 'string') continue;
+        out.push({
+          senderId: BigInt(item.s),
+          wire: item.w,
+          messageDate: typeof item.d === 'number' ? item.d : 0,
+          fromRelay: Boolean(item.r),
+          sourceRelayKey: typeof item.k === 'string' && item.k.length > 0 ? fromBase64(item.k) : undefined,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  listHeldAdminDialogIds(): bigint[] {
+    const out: bigint[] = [];
+    for (const k of this.meta.keys()) {
+      if (!k.startsWith('held_admin:')) continue;
+      try {
+        const d = BigInt(k.slice('held_admin:'.length));
+        if (d !== 0n) out.push(d);
+      } catch {
+        // Ignore malformed key
+      }
+    }
+    return out;
+  }
+
+  async saveHeldAdminControls(dialogId: bigint, items: readonly V2HeldAdminControl[]): Promise<void> {
+    if (this.forgotten) return;
+    const metaKey = `held_admin:${dialogId.toString()}`;
+    if (items.length === 0) {
+      await this.deleteMeta(metaKey);
+      return;
+    }
+    const key = this.archiveKey ?? await this.archive.ensureArchiveKey(this.ownerUid);
+    if (!key || this.forgotten) return;
+    const encoded = new TextEncoder().encode(JSON.stringify(items.map((it) => ({
+      s: it.senderId.toString(),
+      w: it.wire,
+      d: it.messageDate,
+      r: it.fromRelay,
+      k: it.sourceRelayKey ? toBase64(it.sourceRelayKey) : undefined,
+    }))));
+    const blob = sealStoreBlob(key, 'held_admin', this.ownerUid, be64(dialogId), encoded);
+    await this.putMeta(metaKey, toBase64(blob));
   }
 
   private buildArchiveRecord(e: V2ArchiveEntry, ctx?: V2ArchiveWriteContext): SpiderArchiveRecord {
