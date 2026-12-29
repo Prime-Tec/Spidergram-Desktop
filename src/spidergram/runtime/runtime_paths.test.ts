@@ -7,6 +7,8 @@ import {
 } from 'vitest';
 
 import type { ApiAttachment, ApiChat, ApiMessage } from '../../api/types';
+import { ApiMediaFormat } from '../../api/types';
+import { FILE_POLICY_ALL, MEDIA_CATEGORY_COUNT, MEDIA_PHOTOS } from '../core/backupCodec';
 import {
   CONTEXT_MESSAGE, looksEncrypted, openEnvelopeAny, parseEnvelope, wireChatId,
 } from '../core/codec';
@@ -449,6 +451,111 @@ describe('Encrypted runtime path checks', () => {
         } as unknown as ApiMessage,
         text: 'Опасная правка',
       }] as never)).rejects.toThrow(/Spidergram/);
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  });
+
+  it('keeps view-once media ephemeral on send/decrypt and excludes it from archive and backup', async () => {
+    const blobUrl = URL.createObjectURL(new Blob([new Uint8Array([5, 6, 7, 8])], { type: 'image/jpeg' }));
+    try {
+      const sendPre = await rt.beforeCallApi('sendMessage', [{
+        chat: peerChat,
+        text: '',
+        attachment: {
+          blobUrl,
+          filename: 'once.jpg',
+          mimeType: 'image/jpeg',
+          size: 4,
+          ttlSeconds: 2147483647,
+        } as ApiAttachment,
+      }] as never);
+      expect(sendPre.handled).toBe(false);
+      const out = (sendPre as { handled: false; args: [{ text: string; attachment?: ApiAttachment }] }).args[0];
+      expect(out.attachment?.ttlSeconds).toBe(2147483647);
+
+      const cipherBytes = new Uint8Array(await (await fetch(out.attachment!.blobUrl)).arrayBuffer());
+      const wid = wireIdHex(out.text);
+
+      // Deliver through real incoming decryption path using the outgoing container's ttlSeconds
+      const incoming: ApiMessage = {
+        id: 413,
+        chatId: peerChat.id,
+        senderId: OWNER.toString(),
+        isOutgoing: true,
+        date: now(),
+        content: {
+          document: {
+            id: '41301',
+            fileName: 'spidergram',
+            mimeType: 'application/octet-stream',
+            size: cipherBytes.length,
+          } as ApiMessage['content']['document'],
+          text: { text: out.text },
+          ttlSeconds: out.attachment?.ttlSeconds,
+        },
+      };
+      expect(rt.decryptApiMessageInPlace(incoming)).toBe(true);
+      expect(incoming.content.ttlSeconds).toBe(2147483647);
+      expect(rt.getMessageMeta(peerChat.id, 413)?.viewOnce).toBe(true);
+
+      // Download and decrypt via real downloadMedia path
+      rt.registerRawApiCaller((async (fn: string) => {
+        if (fn === 'downloadMedia') {
+          return { dataBlob: new Blob([cipherBytes.slice().buffer], { type: 'application/octet-stream' }) };
+        }
+        return undefined;
+      }) as never);
+      const dl = await rt.beforeCallApi('downloadMedia', [{
+        url: `photo${incoming.content.photo!.id}`,
+        mediaFormat: ApiMediaFormat.BlobUrl,
+      }] as never);
+      expect(dl.handled).toBe(true);
+
+      // Must NEVER enter archive or archive media store
+      expect(await rt.archive.get(OWNER, wid)).toBeUndefined();
+      expect(await rt.archive.getMediaFile(OWNER, wid)).toBeUndefined();
+
+      // Add one ordinary message and run a real backup with FILE_POLICY_ALL for photos
+      const normalSend = await rt.beforeCallApi('sendMessage', [{ chat: peerChat, text: 'Обычное для копии' }] as never);
+      const normalWire = ((normalSend as { handled: false; args: [{ text: string }] }).args[0]).text;
+      await rt.archive.updateMsgId(OWNER, wireIdHex(normalWire), PEER, 414);
+
+      const code = await rt.backup.createOrRotateRecoveryCode(OWNER);
+      expect(code.length).toBeGreaterThan(10);
+      const policies = new Array<number>(MEDIA_CATEGORY_COUNT).fill(0);
+      policies[MEDIA_PHOTOS] = FILE_POLICY_ALL;
+      await rt.backup.saveSettings(OWNER, {
+        ...rt.backup.getSettings(OWNER),
+        enabled: true,
+        mediaPolicies: policies,
+      });
+      const backupRes = await rt.backup.createBackup(OWNER, {
+        collectChatSettings: () => [],
+        collectVerifiedDevices: () => [],
+        applyRestoredChatSettings: async () => undefined,
+        applyRestoredVerifiedDevices: async () => undefined,
+        deliverToSavedMessages: async () => 9001,
+      }, { manual: true, kdf: { memKiB: 1024, iterations: 1, parallelism: 1 } });
+      expect(backupRes.ok).toBe(true);
+      expect(backupRes.recordsCount).toBe(1);
+      expect(backupRes.filesCount).toBe(0);
+
+      // Sending view-once media offline (without Telegram) must fail closed and never upload to backup channel
+      rt.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateBroken' });
+      mailbox.asked.length = 0;
+      await expect(rt.beforeCallApi('sendMessage', [{
+        chat: peerChat,
+        text: '',
+        attachment: {
+          blobUrl,
+          filename: 'once_offline.jpg',
+          mimeType: 'image/jpeg',
+          size: 4,
+          ttlSeconds: 2147483647,
+        } as ApiAttachment,
+      }] as never)).rejects.toThrow(/Spidergram/);
+      expect(mailbox.asked.some((r) => r.op === 'send' || r.op === 'put')).toBe(false);
     } finally {
       URL.revokeObjectURL(blobUrl);
     }

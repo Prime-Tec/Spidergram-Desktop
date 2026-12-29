@@ -4861,11 +4861,19 @@ export class SpidergramDesktopRuntime {
     sendCacheKey?: string,
   ) {
     const att: ApiAttachment = params.attachment!;
+    const ttlSeconds = att.ttlSeconds && att.ttlSeconds > 0 ? att.ttlSeconds : undefined;
+    const viewOnce = Boolean(ttlSeconds);
+    if (viewOnce && !this.telegramConnected) {
+      throw new Error('Spidergram: одноразовые медиа требуют подключения к Telegram');
+    }
     const blobResp = await fetch(att.blobUrl);
     const plainBytes = new Uint8Array(await blobResp.arrayBuffer());
 
     // v2.1: Split oversized files (>2 GB, or partCipherLimitBytes in tests) into up to 10 SpiderParts
     if (encryptedFileLength(BigInt(plainBytes.length)) > this.partCipherLimitBytes) {
+      if (viewOnce) {
+        throw new Error('Spidergram: одноразовые медиа такого размера не поддерживаются');
+      }
       return this.encryptAndSendMultipartAttachment(
         params, rest, att, plainBytes, sendTarget, wireChat, threadId, extras, canPack, nextReplyInfo, sendCacheKey,
       );
@@ -4914,7 +4922,6 @@ export class SpidergramDesktopRuntime {
       }
     }
 
-    const viewOnce = Boolean((att as { ttlSeconds?: number }).ttlSeconds);
     const descBytes = packMediaDescriptor({
       kind: isPhoto ? MEDIA_KIND_PHOTO : MEDIA_KIND_DOCUMENT,
       flags: att.shouldSendAsSpoiler ? 1 : 0,
@@ -4980,8 +4987,8 @@ export class SpidergramDesktopRuntime {
       : undefined;
 
     // If Telegram is offline, upload encrypted attachment chunks to Yandex Cloud relay
-    // (never for scheduled messages — scheduled attachments require Telegram until Release В).
-    if (!params.scheduledAt && !this.telegramConnected) {
+    // (never for scheduled or view-once messages — those require Telegram).
+    if (!params.scheduledAt && !viewOnce && !this.telegramConnected) {
       const signerDid = this.v2.deviceStateSync(this.currentUserId)?.deviceId
         ?? this.auto.getIdentity(this.currentUserId)?.bundle.deviceId;
       const rawEnv = unwrapBytes(wire);
@@ -5013,6 +5020,7 @@ export class SpidergramDesktopRuntime {
       size: cipherBytes.length,
       shouldSendAsFile: true,
       uniqueId: att.uniqueId,
+      ...(ttlSeconds ? { ttlSeconds } : {}),
     };
 
     const nextParams = {
@@ -6592,10 +6600,14 @@ export class SpidergramDesktopRuntime {
 
   /** Shows a placeholder and asks the window that owns the account to decrypt and archive the message. */
   private waitForLeaderToDecrypt(ownerUid: bigint, msg: ApiMessage, wireHex: string, viewOnce: boolean): void {
+    const origTtlSeconds = msg.content?.ttlSeconds;
     this.rememberPendingMessage(msg, wireHex, viewOnce);
     // View-once messages are never archived, so the owner window could not hand the text back
     if (!viewOnce) void this.passToLeader(ownerUid, msg).catch(() => undefined);
-    msg.content = { text: { text: V2_TEXT_WAITING_KEY } };
+    msg.content = {
+      text: { text: V2_TEXT_WAITING_KEY },
+      ...(origTtlSeconds ? { ttlSeconds: origTtlSeconds } : {}),
+    };
     this.msgMeta.set(messageKey(msg), {
       encrypted: true,
       relayOnly: false,
@@ -6746,8 +6758,12 @@ export class SpidergramDesktopRuntime {
     }
 
     if (res.status === 'UNKNOWN_EPOCH') {
+      const origTtlSeconds = msg.content?.ttlSeconds;
       this.rememberPendingMessage(msg, wid, viewOnce);
-      msg.content = { text: { text: V2_TEXT_WAITING_KEY } };
+      msg.content = {
+        text: { text: V2_TEXT_WAITING_KEY },
+        ...(origTtlSeconds ? { ttlSeconds: origTtlSeconds } : {}),
+      };
       this.msgMeta.set(messageKey(msg), {
         encrypted: true,
         relayOnly: Boolean(relayInfo?.relayOnly),
@@ -6808,6 +6824,7 @@ export class SpidergramDesktopRuntime {
       if (!desc) return false;
       this.rememberMediaDescriptor(messageKey(msg), desc);
       const origDocId = msg.content.document?.id;
+      const origTtlSeconds = msg.content?.ttlSeconds;
       let partLocalId: string | undefined;
       if (desc.part) {
         const fnAttr = desc.attributes.find((a) => a.type === 'filename');
@@ -6826,6 +6843,9 @@ export class SpidergramDesktopRuntime {
       if (content.text) {
         const completed = completeSpiderEntities(desc.caption, desc.entities);
         content.text = toApiFormattedText(desc.caption, completed);
+      }
+      if (origTtlSeconds) {
+        content.ttlSeconds = origTtlSeconds;
       }
       msg.content = content;
       if (mediaMeta) {
@@ -6987,8 +7007,12 @@ export class SpidergramDesktopRuntime {
         return this.applyV2RecvResultToMessage(msg, ownerUid, dialogId, senderUid, rawText, wid, cached, false, relayInfo, viewOnce);
       }
       const liveCopy: ApiMessage = { ...msg, content: { ...msg.content } };
+      const origTtlSeconds = msg.content?.ttlSeconds;
       // Show clean non-ciphertext placeholder immediately, then decrypt + atomically commit in rt.enqueue and emit updateMessage
-      msg.content = { text: { text: V2_TEXT_WAITING_KEY } };
+      msg.content = {
+        text: { text: V2_TEXT_WAITING_KEY },
+        ...(origTtlSeconds ? { ttlSeconds: origTtlSeconds } : {}),
+      };
       this.msgMeta.set(messageKey(msg), {
         encrypted: true,
         relayOnly: Boolean(relayInfo?.relayOnly),
@@ -7109,6 +7133,7 @@ export class SpidergramDesktopRuntime {
       if (!desc) return false;
       this.rememberMediaDescriptor(messageKey(msg), desc);
       const origDocId = msg.content.document?.id;
+      const origTtlSeconds = msg.content?.ttlSeconds;
       let partLocalId: string | undefined;
       if (desc.part) {
         const fnAttr = desc.attributes.find((a) => a.type === 'filename');
@@ -7127,6 +7152,9 @@ export class SpidergramDesktopRuntime {
       if (content.text) {
         const completed = completeSpiderEntities(desc.caption, desc.entities);
         content.text = toApiFormattedText(desc.caption, completed);
+      }
+      if (origTtlSeconds) {
+        content.ttlSeconds = origTtlSeconds;
       }
       msg.content = content;
       if (mediaMeta) {
