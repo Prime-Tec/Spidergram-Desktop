@@ -57,6 +57,7 @@ export const RELAY_REQUEST_TIMEOUT_MS = 20_000;
 
 const RELAY_STATE_SLOT = 'spider_relay_v1';
 const RELAY_V2_OUTBOX_SLOT = 'spider_relay_v2_outbox_v1';
+const RELAY_HELD_SLOT = 'spider_relay_held_v1';
 
 /** Unified mailbox target (either a v2 live epoch relay box or a legacy v1 SpiderChatKey). */
 export interface RelayBoxTarget {
@@ -123,13 +124,20 @@ export interface RelayDeliveredLive {
   live: RelayLive;
 }
 
+export type RelayItemFate = 'wait' | undefined;
+
 export interface RelayCallbacks {
   onRelayMessage?(msg: RelayDeliveredMessage): void | Promise<void>;
-  onRelayEdit?(ownerUid: bigint, dialogId: bigint, replyWireHex: string, newWire: string, item: RelayItem): void | Promise<void>;
+  /** 'wait': the message it is about is not here yet. */
+  onRelayEdit?(
+    ownerUid: bigint, dialogId: bigint, replyWireHex: string, newWire: string, item: RelayItem,
+  ): RelayItemFate | Promise<RelayItemFate>;
   /** `isContent`: Telegram could not be asked to delete them, so its copies are hidden here. */
   onRelayDelete?(ownerUid: bigint, dialogId: bigint, wireIds: string[], senderUid: bigint, isContent: boolean): void | Promise<void>;
   onRelayRead?(ownerUid: bigint, dialogId: bigint, wireIds: string[], readerUid: bigint, contentRead: boolean): void | Promise<void>;
-  onRelayReaction?(ownerUid: bigint, dialogId: bigint, replyWireHex: string, senderUid: bigint, reactions: RelayReaction[]): void | Promise<void>;
+  onRelayReaction?(
+    ownerUid: bigint, dialogId: bigint, replyWireHex: string, senderUid: bigint, reactions: RelayReaction[],
+  ): RelayItemFate | Promise<RelayItemFate>;
   onRelayBoard?(ownerUid: bigint, dialogId: bigint, senderUid: bigint, date: number, envelope: Uint8Array): void | Promise<void>;
   onRelayLive?(live: RelayDeliveredLive): void;
   onStatusChanged?(status: RelayStatus): void;
@@ -165,13 +173,27 @@ const DEFAULT_HTTP_CLIENT: RelayHttpClient = {
 const MAX_HELD_ITEMS_PER_CHAT = 64;
 const HELD_ITEM_TTL_MS = 24 * 3600_000;
 
+interface StoredHeldItem {
+  d: string;
+  h: string;
+  b: string;
+  s: number;
+  r: string;
+  u: string;
+  v: string;
+  w?: string;
+  t: number;
+}
+
+/** What waits for a decision about its sender or for the message it is about. */
 interface HeldRelayItem {
   readonly hKey: string;
-  readonly key: RelayBoxTarget;
+  readonly boxHex: string;
   readonly seq: number;
   readonly raw: Uint8Array;
   readonly userId: bigint;
   readonly deviceId: bigint;
+  readonly waitsFor?: string;
   readonly heldAtMs: number;
 }
 
@@ -288,6 +310,10 @@ export class SpiderRelayEngine {
     return `${RELAY_V2_OUTBOX_SLOT}_${ownerUid}`;
   }
 
+  private heldSlot(ownerUid: bigint): string {
+    return `${RELAY_HELD_SLOT}_${ownerUid}`;
+  }
+
   hasPendingV2ControlForTest(ownerUid: bigint, wire: string): boolean {
     const uidStr = ownerUid.toString();
     return this.v2ControlOutbox.some((i) => i.ownerUid === uidStr && i.wire === wire);
@@ -327,6 +353,7 @@ export class SpiderRelayEngine {
 
     await this.backend.remove(this.stateSlot(ownerUid)).catch(() => undefined);
     await this.backend.remove(this.outboxSlot(ownerUid)).catch(() => undefined);
+    await this.backend.remove(this.heldSlot(ownerUid)).catch(() => undefined);
     await this.clearLegacySharedForAccount(ownerUid);
   }
 
@@ -442,6 +469,10 @@ export class SpiderRelayEngine {
 
   private async loadAccountSlot(ownerUid: bigint, replaceExisting = false): Promise<void> {
     if (ownerUid === 0n || this.forgottenAccounts.has(ownerUid)) return;
+    if (replaceExisting) {
+      for (const k of Array.from(this.heldItemsByChat.keys())) if (k.startsWith(`${ownerUid}:`)) this.heldItemsByChat.delete(k);
+    }
+    await this.loadHeld(ownerUid);
     const slot = this.stateSlot(ownerUid);
     const raw = await this.backend.load(slot).catch(() => undefined);
     const legacyRaw = raw === undefined ? await this.backend.load(RELAY_STATE_SLOT).catch(() => undefined) : undefined;
@@ -1452,56 +1483,138 @@ export class SpiderRelayEngine {
     return 'unknown';
   }
 
-  private holdItemForTrustDecision(
-    hKey: string,
-    key: RelayBoxTarget,
-    seq: number,
-    raw: Uint8Array,
-    userId: bigint,
-    deviceId: bigint,
-  ): void {
+  /** Keeps a letter on disk until its sender is approved or, with `waitsFor`, until that message comes. False: not written. */
+  private async holdItem(
+    hKey: string, key: RelayBoxTarget, seq: number, raw: Uint8Array, userId: bigint, deviceId: bigint, waitsFor?: string,
+  ): Promise<boolean> {
     const chatKey = `${key.ownerUid}:${key.dialogId}`;
-    const nowMs = Date.now();
-    const list = (this.heldItemsByChat.get(chatKey) ?? [])
-      .filter((it) => nowMs - it.heldAtMs <= HELD_ITEM_TTL_MS);
-    if (!list.some((it) => it.hKey === hKey)) {
-      list.push({ hKey, key, seq, raw: raw.slice(), userId, deviceId, heldAtMs: nowMs });
-      while (list.length > MAX_HELD_ITEMS_PER_CHAT) {
-        list.shift();
-      }
+    const before = this.heldItemsByChat.get(chatKey);
+    const list = this.withoutOldHeld(before);
+    const known = list.findIndex((it) => it.hKey === hKey);
+    if (known >= 0 && list[known].waitsFor === waitsFor) return true;
+    if (known >= 0) {
+      list[known] = { ...list[known], waitsFor };
+    } else {
+      list.push({ hKey, boxHex: key.boxHex, seq, raw: raw.slice(), userId, deviceId, waitsFor, heldAtMs: Date.now() });
+    }
+    while (list.length > MAX_HELD_ITEMS_PER_CHAT) {
+      const counts = new Map<bigint, number>();
+      for (const it of list) counts.set(it.userId, (counts.get(it.userId) ?? 0) + 1);
+      const most = Math.max(...counts.values());
+      list.splice(list.findIndex((it) => counts.get(it.userId) === most), 1);
     }
     this.heldItemsByChat.set(chatKey, list);
+    try {
+      await this.persistHeld(key.ownerUid);
+      return true;
+    } catch {
+      if (before) this.heldItemsByChat.set(chatKey, before);
+      else this.heldItemsByChat.delete(chatKey);
+      return false;
+    }
   }
 
-  /** Replays held relay items from previously unknown/pending devices after a trust decision arrives (R5). */
-  async replayHeldItemsForChat(ownerUid: bigint, dialogId: bigint): Promise<void> {
+  private withoutOldHeld(list?: HeldRelayItem[]): HeldRelayItem[] {
+    const now = Date.now();
+    return (list ?? []).filter((it) => now - it.heldAtMs <= HELD_ITEM_TTL_MS);
+  }
+
+  private async persistHeld(ownerUid: bigint): Promise<void> {
+    if (!this.isAccountActive(ownerUid)) return;
+    const gen = this.genOf(ownerUid);
+    const slot = this.heldSlot(ownerUid);
+    const out: StoredHeldItem[] = [];
+    for (const [chatKey, list] of this.heldItemsByChat) {
+      if (!chatKey.startsWith(`${ownerUid}:`)) continue;
+      for (const it of this.withoutOldHeld(list)) {
+        out.push({
+          d: chatKey.slice(chatKey.indexOf(':') + 1),
+          h: it.hKey,
+          b: it.boxHex,
+          s: it.seq,
+          r: toBase64(it.raw),
+          u: it.userId.toString(),
+          v: it.deviceId.toString(),
+          w: it.waitsFor,
+          t: it.heldAtMs,
+        });
+      }
+    }
+    if (out.length === 0) {
+      await this.backend.remove(slot);
+      return;
+    }
+    await this.backend.save(slot, JSON.stringify(out));
+    if (!this.isAccountActive(ownerUid, gen)) await this.backend.remove(slot).catch(() => undefined);
+  }
+
+  private async loadHeld(ownerUid: bigint): Promise<void> {
+    const slot = this.heldSlot(ownerUid);
+    const raw = await this.backend.load(slot).catch(() => undefined);
+    if (raw === undefined || this.forgottenAccounts.has(ownerUid)) return;
+    try {
+      for (const it of JSON.parse(raw) as StoredHeldItem[]) {
+        const chatKey = `${ownerUid}:${it.d}`;
+        const list = this.heldItemsByChat.get(chatKey) ?? [];
+        if (list.some((x) => x.hKey === it.h)) continue;
+        list.push({
+          hKey: it.h,
+          boxHex: it.b,
+          seq: it.s,
+          raw: fromBase64(it.r),
+          userId: BigInt(it.u),
+          deviceId: BigInt(it.v),
+          waitsFor: it.w,
+          heldAtMs: it.t,
+        });
+        this.heldItemsByChat.set(chatKey, list);
+      }
+    } catch {
+      if (this.isAccountActive(ownerUid)) await quarantineCorruptSlot(this.backend, slot, raw);
+    }
+  }
+
+  isWaitedFor(ownerUid: bigint, dialogId: bigint, wireHex: string): boolean {
+    return Boolean(this.heldItemsByChat.get(`${ownerUid}:${dialogId}`)?.some((it) => it.waitsFor === wireHex));
+  }
+
+  async replayAllHeldItems(ownerUid: bigint): Promise<void> {
+    for (const chatKey of Array.from(this.heldItemsByChat.keys())) {
+      if (chatKey.startsWith(`${ownerUid}:`)) {
+        await this.replayHeldItemsForChat(ownerUid, BigInt(chatKey.slice(chatKey.indexOf(':') + 1)));
+      }
+    }
+  }
+
+  /** What waited in a chat is looked at again: after a decision about a device, or when message `wireHex` has come. */
+  async replayHeldItemsForChat(ownerUid: bigint, dialogId: bigint, wireHex?: string): Promise<void> {
     if (!this.canPollAccount(ownerUid)) return;
     const chatKey = `${ownerUid}:${dialogId}`;
-    const list = this.heldItemsByChat.get(chatKey);
-    if (!list || list.length === 0) return;
-    const nowMs = Date.now();
-    const stillHeld: HeldRelayItem[] = [];
-    const toProcess: HeldRelayItem[] = [];
-    for (const entry of list) {
-      if (nowMs - entry.heldAtMs > HELD_ITEM_TTL_MS) continue;
+    const had = this.heldItemsByChat.get(chatKey);
+    if (!had || had.length === 0) return;
+    const targets = this.allTargetsForDialog(ownerUid, dialogId);
+    const gone = new Set<string>();
+    for (const entry of this.withoutOldHeld(had)) {
+      if (!this.canPollAccount(ownerUid)) break;
+      if (wireHex && entry.waitsFor !== wireHex) continue;
       const trust = this.resolveDeviceTrustState(ownerUid, dialogId, entry.userId, entry.deviceId);
       if (trust === 'rejected') {
         this.markHandled(entry.hKey);
       } else if (trust === 'self' || trust === 'trusted') {
-        toProcess.push(entry);
-      } else {
-        stillHeld.push(entry);
+        const key = targets.find((t) => t.boxHex === entry.boxHex);
+        if (key) await this.handleRawItem(key, entry.seq, entry.raw).catch(() => undefined);
       }
+      if (this.handled.has(entry.hKey)) gone.add(entry.hKey);
     }
-    if (stillHeld.length > 0) {
-      this.heldItemsByChat.set(chatKey, stillHeld);
+    const now = this.heldItemsByChat.get(chatKey) ?? [];
+    const rest = this.withoutOldHeld(now).filter((it) => !gone.has(it.hKey));
+    if (rest.length === now.length) return;
+    if (rest.length > 0) {
+      this.heldItemsByChat.set(chatKey, rest);
     } else {
       this.heldItemsByChat.delete(chatKey);
     }
-    for (const entry of toProcess) {
-      if (!this.canPollAccount(ownerUid)) break;
-      await this.handleRawItem(entry.key, entry.seq, entry.raw).catch(() => undefined);
-    }
+    await this.persistHeld(ownerUid).catch(() => undefined);
   }
 
   private async handleRawItem(key: RelayBoxTarget, seq: number, raw: Uint8Array): Promise<boolean> {
@@ -1544,8 +1657,7 @@ export class SpiderRelayEngine {
         this.markHandled(hKey);
         return true;
       }
-      this.holdItemForTrustDecision(hKey, key, seq, raw, item.userId, item.deviceId);
-      return true;
+      return this.holdItem(hKey, key, seq, raw, item.userId, item.deviceId);
     }
     if (!pinnedEd) {
       this.markHandled(hKey);
@@ -1593,7 +1705,10 @@ export class SpiderRelayEngine {
         });
       } else if (item.type === RELAY_TYPE_EDIT && item.replyWire) {
         const newWire = wrapBytes(item.envelope);
-        await this.callbacks.onRelayEdit?.(key.ownerUid, key.dialogId, toHex(item.replyWire), newWire, item);
+        const target = toHex(item.replyWire);
+        if (await this.callbacks.onRelayEdit?.(key.ownerUid, key.dialogId, target, newWire, item) === 'wait') {
+          return await this.holdItem(hKey, key, seq, raw, item.userId, item.deviceId, target);
+        }
       } else if (item.type === RELAY_TYPE_DELETE) {
         const ids = splitWireIds(item.envelope);
         if (ids.length > 0) {
@@ -1611,7 +1726,10 @@ export class SpiderRelayEngine {
       } else if (item.type === RELAY_TYPE_REACTION && item.replyWire) {
         const reacts = unpackRelayReactions(item.envelope);
         if (reacts) {
-          await this.callbacks.onRelayReaction?.(key.ownerUid, key.dialogId, toHex(item.replyWire), item.userId, reacts);
+          const target = toHex(item.replyWire);
+          if (await this.callbacks.onRelayReaction?.(key.ownerUid, key.dialogId, target, item.userId, reacts) === 'wait') {
+            return await this.holdItem(hKey, key, seq, raw, item.userId, item.deviceId, target);
+          }
         }
       } else if (item.type === RELAY_TYPE_BOARD) {
         await this.callbacks.onRelayBoard?.(key.ownerUid, key.dialogId, item.userId, Number(item.date), item.envelope);

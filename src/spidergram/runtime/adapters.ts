@@ -60,6 +60,7 @@ import {
   MEDIA_KIND_GEO,
   MEDIA_KIND_PHOTO,
   MEDIA_KIND_VENUE,
+  POLL_FLAG_CLOSED,
   POLL_FLAG_HIDE,
   POLL_FLAG_MULTIPLE,
   POLL_FLAG_ONCE,
@@ -78,7 +79,7 @@ import {
 } from '../core/formats';
 import type { TlDocumentAttribute, TlMessageEntity } from '../core/tl';
 import type { BoardPollView, BoardTasksView } from '../engine/board';
-import { spiderDialogIdToWebChatId } from '../engine/peerId';
+import { spiderDialogIdToWebChatId, webChatIdToSpiderDialogId } from '../engine/peerId';
 
 // ---- Entities conversion ----
 
@@ -397,6 +398,45 @@ export function buildSpiderTasksFromNewTodo(newTodo: ApiNewMediaTodo): { tasks: 
   const lines = [`☑️ ${todo.title.text}`];
   todo.items.forEach((it) => lines.push(`• ${it.title.text}`));
   return { tasks, fallbackText: lines.join('\n') };
+}
+
+/** A poll that is sent on: the same questions, no votes. A quiz needs its right answer, Telegram tells it only after a vote. */
+export function buildSpiderPollFromMessage(
+  { summary, results, attachedMedia }: ApiMessagePoll, caption?: ApiFormattedText,
+): { extras: { poll: SpiderPoll }; fallbackText: string } | undefined {
+  if (attachedMedia || results.solutionMedia || summary.answers.some((a) => a.media)) return undefined;
+  const byOption = Object.values(results.resultByOption ?? {});
+  const correctAnswers = summary.answers
+    .map((a, i) => (byOption.some((x) => x.isCorrect && x.option === a.option) ? i : -1))
+    .filter((i) => i >= 0);
+  if (summary.isQuiz && !summary.isClosed && correctAnswers.length === 0) return undefined;
+  const { poll, fallbackText } = buildSpiderPollFromNewPoll({
+    summary: summary.closePeriod ? { ...summary, closeDate: undefined } : summary,
+    correctAnswers,
+    solution: results.solution,
+    solutionEntities: results.solutionEntities,
+  });
+  poll.caption = caption?.text ?? '';
+  poll.captionEntities = apiEntitiesToTl(caption?.entities);
+  if (summary.isClosed) {
+    poll.flags |= POLL_FLAG_CLOSED;
+    poll.closePeriod = 0;
+    poll.closeDate = 0;
+    poll.counts = summary.answers.map((a) => byOption.find((x) => x.option === a.option)?.votersCount ?? 0);
+    poll.total = results.totalVoters ?? 0;
+  }
+  return { extras: { poll }, fallbackText };
+}
+
+/** A checklist that is sent on, with what is done in it. */
+export function buildSpiderTasksFromMessage(
+  { todo, completions }: ApiMediaTodo,
+): { extras: { todo: SpiderTasks }; fallbackText: string } {
+  const { tasks, fallbackText } = buildSpiderTasksFromNewTodo({ todo });
+  tasks.done = (completions ?? []).map((c) => ({
+    id: c.itemId, by: webChatIdToSpiderDialogId(c.completedBy), date: c.completedAt,
+  }));
+  return { extras: { todo: tasks }, fallbackText };
 }
 
 export function buildApiTodoFromSpider(view: BoardTasksView): ApiMediaTodo {

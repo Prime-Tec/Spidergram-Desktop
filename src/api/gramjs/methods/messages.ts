@@ -1488,7 +1488,7 @@ export async function deleteMessages({
   );
 
   if (!result) {
-    return;
+    return undefined;
   }
 
   processAffectedHistory(chat, result);
@@ -1498,6 +1498,8 @@ export async function deleteMessages({
     ids: messageIds,
     ...(isChannel && { chatId: chat.id }),
   });
+
+  return true;
 }
 
 export async function deleteParticipantHistory({

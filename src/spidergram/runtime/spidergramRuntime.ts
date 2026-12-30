@@ -18,6 +18,7 @@ import type {
   ApiInputReplyInfo,
   ApiMessage,
   ApiMessageEntity,
+  ApiMessagePoll,
   ApiMessageReplyInfo,
   ApiOnProgress,
   ApiPeer,
@@ -210,6 +211,7 @@ import {
   reactionToTagKey,
   type RelayBoxTarget,
   type RelayDeliveredMessage,
+  type RelayItemFate,
   type RelayHttpClient,
   type RelayStatus,
   type BackupCreateResult,
@@ -271,7 +273,9 @@ import {
   buildApiTodoFromSpider,
   buildForwardInfoFromSpider,
   buildMediaContentFromDescriptor,
+  buildSpiderPollFromMessage,
   buildSpiderPollFromNewPoll,
+  buildSpiderTasksFromMessage,
   buildSpiderTasksFromNewTodo,
   decodeRichMessageSafe,
   deserializeOptionBytes,
@@ -407,9 +411,25 @@ function looksLikePhoneTitle(value: string): boolean {
   return Boolean(trimmed) && /^\+?\d[\d\s\-()]{5,}$/.test(trimmed);
 }
 
-function isUnencryptableForwardContent(msg: ApiMessage): boolean {
+/** A poll or a checklist to be sent anew in an encrypted chat; undefined if it does not fit there. */
+function packForwardedBoard(msg: ApiMessage, polls?: Record<string, ApiMessagePoll>) {
+  try {
+    const poll = msg.content.pollId ? polls?.[msg.content.pollId] : undefined;
+    const caption = msg.content.text;
+    const board = poll ? buildSpiderPollFromMessage(poll, caption)
+      : msg.content.todo ? buildSpiderTasksFromMessage(msg.content.todo) : undefined;
+    if (!board) return undefined;
+    packBody(board.fallbackText, [], undefined, board.extras);
+    return board;
+  } catch {
+    return undefined;
+  }
+}
+
+function isUnencryptableForwardContent(msg: ApiMessage, polls?: Record<string, ApiMessagePoll>): boolean {
+  if (msg.content.pollId || msg.content.todo) return !packForwardedBoard(msg, polls);
   return Boolean(
-    msg.content.pollId || msg.content.todo || msg.content.widget || msg.content.location || msg.content.game
+    msg.content.widget || msg.content.location || msg.content.game
     || msg.content.invoice || msg.content.storyData || msg.content.giveaway || msg.content.giveawayResults
     || msg.content.paidMedia || msg.content.dice,
   );
@@ -662,18 +682,8 @@ export class SpidergramDesktopRuntime {
   /** Supergroups known to be migrating from an encrypted basic group: block plaintext until migration settles. */
   private readonly encryptedSupergroupTargets = new Set<string>();
   private readonly pendingSupergroupMigrations = new Map<string, Promise<void>>();
-  /** Relay edits received before the original message arrived (keyed by "ownerUid:dialogId:replyWireHex"). */
   /** When the server was asked who is in a group: `owner:dialog` or `owner:dialog:user`. */
   private readonly membersAskedAtMs = new Map<string, number>();
-  private readonly pendingRelayEdits = new Map<string, Array<{
-    ownerUid: bigint;
-    dialogId: bigint;
-    replyWireHex: string;
-    newWire: string;
-    senderUid: bigint;
-    date: number;
-    heldAtMs: number;
-  }>>();
   /** Known Telegram Premium users (SpiderLook never overrides real Telegram Premium) */
   private readonly premiumUsers = new Set<string>();
   /** Ciphertext size threshold above which files split into SpiderParts (overridable in tests) */
@@ -758,8 +768,9 @@ export class SpidergramDesktopRuntime {
         await this.sendControlWire(ownerUid, dialogId, wire);
       },
       getGroupAdmins: async (_ownerUid, dialogId) => this.fetchGroupAdmins(dialogId),
-      onStateChanged: () => {
+      onStateChanged: (ownerUid, dialogId) => {
         this.later.onKeys();
+        if (ownerUid && dialogId) void this.relay.replayHeldItemsForChat(ownerUid, dialogId).catch(() => undefined);
         this.notifyUi();
       },
       onNewKeyReceived: (ownerUid, dialogId, key) => {
@@ -783,9 +794,9 @@ export class SpidergramDesktopRuntime {
       onRelayDelete: (ownerUid, dialogId, wireIds, senderUid, isContent) => {
         this.handleRelayDelete(ownerUid, dialogId, wireIds, senderUid, isContent);
       },
-      onRelayReaction: (ownerUid, dialogId, replyWireHex, senderUid, reactions) => {
-        this.handleRelayReaction(ownerUid, dialogId, replyWireHex, senderUid, reactions);
-      },
+      onRelayReaction: (ownerUid, dialogId, replyWireHex, senderUid, reactions) => (
+        this.handleRelayReaction(ownerUid, dialogId, replyWireHex, senderUid, reactions)
+      ),
       onRelayBoard: (ownerUid, dialogId, senderUid, date, envelope) => {
         this.handleRelayBoard(ownerUid, dialogId, senderUid, date, envelope);
       },
@@ -1855,6 +1866,7 @@ export class SpidergramDesktopRuntime {
     await this.relay.reload({ ownerUid }).catch(() => undefined);
     if (ownerUid !== this.currentUserId || this.forgottenAccounts.has(uidStr) || !this.v2.isLeader(ownerUid)) return;
     this.relay.start();
+    void this.relay.replayAllHeldItems(ownerUid).catch(() => undefined);
     this.circle.startPolling(ownerUid, false);
     this.scheduleArchiveBackfill(ownerUid);
     void this.probeSavedMessagesForBackup(ownerUid);
@@ -1943,12 +1955,12 @@ export class SpidergramDesktopRuntime {
         type: item.type ?? (isWebChannelChatId(item.chatId) ? 'chatTypeSuperGroup' : 'chatTypePrivate'),
       } as ApiChat);
       try {
-        await this.rawCallApi('deleteMessages', {
+        const isDone = await this.rawCallApi('deleteMessages', {
           chat: peer,
           messageIds: item.messageIds,
           shouldDeleteForAll: item.shouldDeleteForAll,
         } as MethodArgs<'deleteMessages'>[0]);
-        sentIds.add(item.id);
+        if (isDone) sentIds.add(item.id);
       } catch {
         // Keep for next reconnect
       }
@@ -2143,7 +2155,6 @@ export class SpidergramDesktopRuntime {
     this.inFlightRelayWires.clear();
     this.knownUsers.clear();
     this.knownUserFullInfo.clear();
-    this.pendingRelayEdits.clear();
     this.encryptedSupergroupTargets.clear();
     this.pendingSupergroupMigrations.clear();
     this.plainMessages.clear();
@@ -3897,6 +3908,7 @@ export class SpidergramDesktopRuntime {
         noAuthors?: boolean;
         noCaptions?: boolean;
         privateForwardName?: string;
+        polls?: Record<string, ApiMessagePoll>;
       }];
       if (params?.fromChat && this.isChatNoCopyProtected(params.fromChat.id)) {
         // Honor SpiderNoCopy: forbid forwarding from protected private chats
@@ -5153,9 +5165,10 @@ export class SpidergramDesktopRuntime {
     noAuthors?: boolean;
     noCaptions?: boolean;
     privateForwardName?: string;
+    polls?: Record<string, ApiMessagePoll>;
   }): Promise<void> {
     const {
-      fromChat, toChat, toThreadId, messages, isSilent, scheduledAt, noAuthors, noCaptions, privateForwardName,
+      fromChat, toChat, toThreadId, messages, isSilent, scheduledAt, noAuthors, noCaptions, privateForwardName, polls,
     } = params;
     if (!fromChat || !toChat || !messages || messages.length === 0 || this.currentUserId === 0n) return;
     if (!this.rawCallApi) {
@@ -5204,7 +5217,7 @@ export class SpidergramDesktopRuntime {
         if (isViewOnce) {
           throw new SpiderBlockedSendError('media', 'Spidergram: одноразовые сообщения нельзя пересылать');
         }
-        if (isUnencryptableForwardContent(msg)) {
+        if (isUnencryptableForwardContent(msg, polls)) {
           throw new SpiderBlockedSendError('media', 'Spidergram: этот тип сообщения нельзя переслать в зашифрованном виде');
         }
         analyzed.push({ msg, msgDisk, msgIsEncrypted: true, kind: 'encrypt' });
@@ -5213,9 +5226,9 @@ export class SpidergramDesktopRuntime {
           throw new SpiderBlockedSendError('media', 'Spidergram: одноразовые сообщения нельзя пересылать');
         }
         const unsupportedRich = Boolean(msg.content.richMessage && !encodeRichMessageSafe(msg.content.richMessage));
-        const hasAnyEncPayload = hasForwardableMedia(msg) || Boolean(msg.content.contact)
+        const hasAnyEncPayload = hasForwardableMedia(msg) || Boolean(msg.content.pollId || msg.content.todo) || Boolean(msg.content.contact)
           || Boolean(msg.content.text?.text) || Boolean(msg.content.richMessage && !unsupportedRich);
-        if (isUnencryptableForwardContent(msg) || unsupportedRich || !hasAnyEncPayload) {
+        if (isUnencryptableForwardContent(msg, polls) || unsupportedRich || !hasAnyEncPayload) {
           if (msgIsEncrypted) {
             throw new SpiderBlockedSendError('media', 'Spidergram: этот тип сообщения нельзя переслать в зашифрованном виде');
           }
@@ -5291,6 +5304,7 @@ export class SpidergramDesktopRuntime {
         }
         await this.rawCallApi('forwardMessages', {
           ...params,
+          polls: undefined,
           messages: runMsgs,
         } as never);
         continue;
@@ -5773,6 +5787,13 @@ export class SpidergramDesktopRuntime {
           plainText = richMessageToPlainFallback(msg.content.richMessage.blocks);
           tlEntities = [];
         }
+      }
+
+      const board = packForwardedBoard(noCaptions ? { ...msg, content: { ...msg.content, text: undefined } } : msg, polls);
+      if (board) {
+        Object.assign(extras, board.extras);
+        plainText = board.fallbackText;
+        tlEntities = [];
       }
 
       if (!plainText && !extras.richRaw) {
@@ -8166,6 +8187,10 @@ export class SpidergramDesktopRuntime {
           this.encryptedSupergroupTargets.delete(key);
           return;
         }
+        const isNew = !this.v2.isV2ChatSync(ownerUid, toDialogId) && !this.auto.isAutoEnabled(ownerUid, toDialogId);
+        if (isNew && this.v2.isLeader(ownerUid) && this.keyStore.isSendExplicitlyDisabled(ownerUid, fromDialogId)) {
+          await this.keyStore.setSendEnabled(ownerUid, toDialogId, false); // the user has turned it off
+        }
         if (nowV2) {
           await this.v2.migrateGroupToSupergroup(ownerUid, fromDialogId, toDialogId);
         }
@@ -8916,7 +8941,7 @@ export class SpidergramDesktopRuntime {
     }
     this.msgToWireId.set(messageKey(msg), wid);
     this.pendingUnknownMsgByWire.delete(wid);
-    if (!relayInfo && this.pendingRelayEdits.has(`${ownerUid}:${dialogId}:${wid}`)) {
+    if (!relayInfo && this.relay.isWaitedFor(ownerUid, dialogId, wid)) {
       void this.replayPendingRelayEdits(ownerUid, dialogId, wid).catch(() => undefined);
     }
 
@@ -9275,7 +9300,7 @@ export class SpidergramDesktopRuntime {
       }
     }
     this.msgToWireId.set(messageKey(msg), wid);
-    if (!relayInfo && this.pendingRelayEdits.has(`${ownerUid}:${dialogId}:${wid}`)) {
+    if (!relayInfo && this.relay.isWaitedFor(ownerUid, dialogId, wid)) {
       void this.replayPendingRelayEdits(ownerUid, dialogId, wid).catch(() => undefined);
     }
 
@@ -9623,18 +9648,10 @@ export class SpidergramDesktopRuntime {
     await this.replayPendingRelayEdits(delivered.ownerUid, delivered.dialogId, delivered.wireId);
   }
 
-  private async replayPendingRelayEdits(ownerUid: bigint, dialogId: bigint, replyWireHex: string): Promise<void> {
-    const key = `${ownerUid}:${dialogId}:${replyWireHex}`;
-    const pending = this.pendingRelayEdits.get(key);
-    if (!pending || pending.length === 0) return;
-    this.pendingRelayEdits.delete(key);
-    const nowMs = Date.now();
-    for (const item of pending) {
-      if (nowMs - item.heldAtMs > 24 * 3600_000) continue;
-      await this.handleRelayEdit(
-        item.ownerUid, item.dialogId, item.replyWireHex, item.newWire, item.senderUid, item.date,
-      );
-    }
+  /** Edits and reactions that came before their message. */
+  private async replayPendingRelayEdits(ownerUid: bigint, dialogId: bigint, wireHex: string): Promise<void> {
+    if (!this.relay.isWaitedFor(ownerUid, dialogId, wireHex)) return;
+    await this.relay.replayHeldItemsForChat(ownerUid, dialogId, wireHex);
   }
 
   private async handleRelayEdit(
@@ -9644,28 +9661,17 @@ export class SpidergramDesktopRuntime {
     newWire: string,
     senderUid: bigint,
     date: number,
-  ): Promise<void> {
+  ): Promise<RelayItemFate> {
     if (this.v2.isUserExcludedSync(ownerUid, dialogId, senderUid) !== undefined
       || this.auto.isUserExcluded(ownerUid, dialogId, senderUid) !== undefined) {
-      return;
+      return undefined;
     }
     const prev = this.archive.getSync(ownerUid, replyWireHex);
     const target = this.findMessageByWire(ownerUid, dialogId, replyWireHex);
-    // R5: Verify edit author BEFORE decrypting into UI or writing to archive!
-    if (!prev || prev.senderId <= 0n || !target) {
-      // Original message author is unknown yet -> hold edit until original arrives
-      const holdKey = `${ownerUid}:${dialogId}:${replyWireHex}`;
-      const nowMs = Date.now();
-      const list = (this.pendingRelayEdits.get(holdKey) ?? [])
-        .filter((it) => nowMs - it.heldAtMs <= 24 * 3600_000);
-      if (list.length < 64 && !list.some((it) => it.newWire === newWire && it.senderUid === senderUid)) {
-        list.push({ ownerUid, dialogId, replyWireHex, newWire, senderUid, date, heldAtMs: nowMs });
-      }
-      this.pendingRelayEdits.set(holdKey, list);
-      return;
-    }
+    // Who may change it is known only when the message itself is here
+    if (!prev || prev.senderId <= 0n || !target) return 'wait';
     if (prev.dialogId !== dialogId || prev.senderId !== senderUid) {
-      return;
+      return undefined;
     }
     const isRelayTarget = isRelayUiMessageId(target.msgId);
     const msg: ApiMessage = {
@@ -9683,7 +9689,7 @@ export class SpidergramDesktopRuntime {
     const ok = await this.decryptApiMessageAsync(msg, isRelayTarget
       ? { relayOnly: true, replacesWireHex: replyWireHex }
       : undefined);
-    if (!ok) return;
+    if (!ok) return undefined;
     if (isRelayTarget) {
       const newHex = wireIdHex(newWire);
       this.msgToWireId.set(`${target.chatId}:${target.msgId}`, newHex);
@@ -9702,6 +9708,7 @@ export class SpidergramDesktopRuntime {
         editDate: date,
       },
     });
+    return undefined;
   }
 
   /** `isContent`: whoever has sent it could not ask Telegram to delete its copies. */
@@ -10154,15 +10161,15 @@ export class SpidergramDesktopRuntime {
     replyWireHex: string,
     senderUid: bigint,
     reactions: RelayReaction[],
-  ): void {
+  ): RelayItemFate {
     // B24 (K21): Ignore relay reactions while Telegram is live; merge (do not overwrite) when offline!
-    if (this.telegramConnected) return;
+    if (this.telegramConnected) return undefined;
     if (senderUid > 0n && (this.v2.isUserExcludedSync(ownerUid, dialogId, senderUid) !== undefined
       || this.auto.isUserExcluded(ownerUid, dialogId, senderUid) !== undefined)) {
-      return;
+      return undefined;
     }
     const target = this.findMessageByWire(ownerUid, dialogId, replyWireHex);
-    if (!target) return;
+    if (!target) return 'wait';
     const cacheKey = `${target.chatId}:${target.msgId}`;
     const merged: ApiReactionCount[] = (this.messageReactionsCache.get(cacheKey) ?? [])
       .map((r) => ({ ...r, reaction: { ...r.reaction } }));
@@ -10197,6 +10204,7 @@ export class SpidergramDesktopRuntime {
         results: merged,
       },
     });
+    return undefined;
   }
 
   private handleRelayBoard(

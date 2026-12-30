@@ -20,13 +20,13 @@ import {
 import type {
   ApiChat, ApiChatFolder, ApiMessage, ApiUpdate,
 } from '../../api/types';
-import { toHex } from '../core/bytes';
+import { fromHex, toHex } from '../core/bytes';
 import {
-  CONTEXT_MESSAGE, looksEncrypted, parseEnvelope,
+  CONTEXT_MESSAGE, looksEncrypted, parseEnvelope, unwrapBytes,
 } from '../core/codec';
 import { packBody } from '../core/formats';
 import type { SecureStoreBackend } from '../core/keys';
-import { wireIdHex } from '../core/relayCodec';
+import { RELAY_FLAG_RELAY_ONLY, RELAY_TYPE_EDIT, RELAY_TYPE_MESSAGE, wireIdHex } from '../core/relayCodec';
 import {
   type ArchiveBackend,
   type BackfillDialogState,
@@ -823,7 +823,9 @@ describe('End-to-end Desktop runtime scenarios', () => {
     const carolState = () => (
       alice.win.v2.getDeviceTrustStateSync(ALICE, GROUP_ID, CAROL, carol.win.v2.deviceStateSync(CAROL)!.deviceId)
     );
-    return { alice, bob, carol, ALICE, CAROL, GROUP_ID, groupChat, carolDev, leaves, read, asked, carolState };
+    return {
+      mailbox, got, alice, bob, carol, ALICE, CAROL, GROUP_ID, groupChat, carolDev, leaves, read, asked, carolState,
+    };
   }
 
   it('5. a member who has left does not get the next epoch; the message waits for the answer of the server', async () => {
@@ -884,6 +886,159 @@ describe('End-to-end Desktop runtime scenarios', () => {
     await vi.advanceTimersByTimeAsync(40_000);
     expect(g.read(g.bob, 'Ждёт ответа')).toBe(true);
     expect(g.read(g.carol, 'Ждёт ответа')).toBe(true);
+  });
+
+  /** The same account after the app was closed and opened again. */
+  async function reopen(node: PeerNode, mailbox: Mailbox, chat: ApiChat, membership: PeerNode['membership'] = {}) {
+    node.win.relay.stop();
+    await node.win.v2.shutdownAll();
+    const next = createNode(node.uid, mailbox, () => undefined, { initialFiles: node.files, archive: node.archive });
+    next.membership = membership;
+    openNodes.push(next);
+    await bootNode(next, [chat]);
+    return next;
+  }
+
+  /** Puts something in the mailbox as the phone of `from` would. */
+  async function post(from: PeerNode, dialogId: bigint, type: number, wire: string, about?: string) {
+    const target = from.win.relay.activeSendTarget(from.uid, dialogId)!;
+    await from.win.relay.sendItem(target, {
+      type,
+      flags: RELAY_FLAG_RELAY_ONLY,
+      userId: from.uid,
+      deviceId: from.win.v2.deviceStateSync(from.uid)!.deviceId,
+      date: BigInt(now()),
+      topicId: 0n,
+      replyTo: 0,
+      replyWire: about ? fromHex(about) : undefined,
+      envelope: unwrapBytes(wire)!,
+    });
+  }
+
+  it('5d. an edit that comes before its message waits for it, after a restart too; only the author can edit', async () => {
+    const g = await openGroupOfThree();
+    const wires: string[] = [];
+    g.mailbox.isDown = true;
+    for (const [node, text] of [[g.alice, 'Первая'], [g.alice, 'Исправлено'], [g.carol, 'Чужое']] as const) {
+      await sendReal(node, { chat: g.groupChat, text }, (w) => { wires.push(w); });
+    }
+    await g.mailbox.settle();
+    g.mailbox.isDown = false;
+    const [original, edited, foreign] = wires;
+    await post(g.carol, g.GROUP_ID, RELAY_TYPE_EDIT, foreign, wireIdHex(original));
+    await post(g.alice, g.GROUP_ID, RELAY_TYPE_EDIT, edited, wireIdHex(original));
+    await g.bob.win.relay.pollDialogForKeys(g.bob.uid, g.GROUP_ID);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(g.bob.win.relay.isWaitedFor(g.bob.uid, g.GROUP_ID, wireIdHex(original))).toBe(true);
+    expect(await g.bob.archive.getRow(g.bob.uid, wireIdHex(foreign))).toBeUndefined();
+
+    const bob = await reopen(g.bob, g.mailbox, g.groupChat);
+    const message = {
+      id: 7_001, chatId: g.groupChat.id, senderId: g.ALICE.toString(), isOutgoing: false, date: now(),
+      content: { text: { text: original } },
+    } as ApiMessage;
+    bob.win.onWorkerUpdate({ '@type': 'newMessage', chatId: g.groupChat.id, id: message.id, message });
+    bob.inbox.set(`${g.groupChat.id}:${message.id}`, message);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(bob.inbox.get(`${g.groupChat.id}:${message.id}`)!.content.text?.text).toBe('Исправлено');
+    expect(await bob.archive.getRow(bob.uid, wireIdHex(foreign))).toBeUndefined();
+    expect(bob.win.relay.isWaitedFor(bob.uid, g.GROUP_ID, wireIdHex(original))).toBe(false);
+  });
+
+  it('5e. a letter of a member who is being asked about waits on disk and is shown after the answer', async () => {
+    const g = await openGroupOfThree();
+    let wire = '';
+    g.mailbox.isDown = true;
+    await sendReal(g.carol, { chat: g.groupChat, text: 'Я ещё здесь' }, (w) => { wire = w; });
+    await g.mailbox.settle();
+    g.mailbox.isDown = false;
+    g.leaves(now());
+    await vi.advanceTimersByTimeAsync(100);
+    await post(g.carol, g.GROUP_ID, RELAY_TYPE_MESSAGE, wire);
+    await g.alice.win.relay.pollDialogForKeys(g.ALICE, g.GROUP_ID);
+    await vi.advanceTimersByTimeAsync(100);
+    const isShown = (node: PeerNode) => (
+      Array.from(node.inbox.values()).some((m) => m.content.text?.text === 'Я ещё здесь')
+    );
+    expect(isShown(g.alice)).toBe(false);
+
+    const alice = await reopen(g.alice, g.mailbox, g.groupChat, { [g.CAROL.toString()]: 'present' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(isShown(alice)).toBe(true);
+  });
+
+  it('5f. a group where encryption is turned off becomes a supergroup and stays so', async () => {
+    const node = createNode(926_001n, new Mailbox(), () => undefined);
+    openNodes.push(node);
+    const oldChat = { id: '-777001', title: 'Группа', type: 'chatTypeBasicGroup' } as ApiChat;
+    await bootNode(node, [oldChat]);
+    await node.win.auto.enableChat(node.uid, -777_001n, true);
+    await node.win.keyStore.setSendEnabled(node.uid, -777_001n, false);
+    const id = '-1002000000001';
+    node.win.onWorkerUpdate({ '@type': 'updateChat', id, chat: makeSuperGroup(-2_000_000_001n, 'Группа') });
+    node.win.onWorkerUpdate({
+      '@type': 'updateChat', id: oldChat.id, chat: { ...oldChat, migratedTo: { chatId: id } } as ApiChat,
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(node.win.isExplicitlyPlain(node.uid, -2_000_000_001n)).toBe(true);
+  });
+
+  it('5g. a message to delete stays in the queue until Telegram answers', async () => {
+    const node = createNode(926_002n, new Mailbox(), () => undefined);
+    openNodes.push(node);
+    const chat = chatWith(926_003n);
+    await bootNode(node, [chat]);
+    let answer: true | undefined;
+    let asked = 0;
+    node.win.registerRawApiCaller((async (method: string) => {
+      if (method !== 'deleteMessages') return undefined;
+      asked++;
+      return answer;
+    }) as never);
+    const win = node.win as unknown as {
+      enqueuePendingTelegramDelete: (uid: bigint, to: ApiChat, ids: number[], forAll: boolean) => Promise<void>;
+      flushPendingTelegramDeletes: (uid: bigint) => Promise<void>;
+    };
+    await win.enqueuePendingTelegramDelete(node.uid, chat, [5], true);
+    await win.flushPendingTelegramDeletes(node.uid);
+    answer = true;
+    await win.flushPendingTelegramDeletes(node.uid);
+    await win.flushPendingTelegramDeletes(node.uid);
+    expect(asked).toBe(2);
+  });
+
+  it('5h. a poll and a checklist are sent on into an encrypted chat without a question', async () => {
+    const g = await openGroupOfThree();
+    const from = chatWith(926_004n);
+    g.alice.win.onWorkerUpdate({ '@type': 'updateChat', id: from.id, chat: from });
+    const text = (t: string) => ({ text: t });
+    const poll = {
+      mediaType: 'poll',
+      summary: {
+        id: '55', hash: '0', question: text('Когда?'),
+        answers: [{ text: text('Утром'), option: '1' }, { text: text('Вечером'), option: '2' }],
+      },
+      results: {},
+    };
+    const base = { chatId: from.id, senderId: from.id, isOutgoing: false, date: now() };
+    const messages = [
+      { ...base, id: 21, content: { pollId: '55' } },
+      { ...base, id: 22, content: { todo: { mediaType: 'todo', todo: { title: text('Дела'), items: [{ id: 1, title: text('Хлеб') }] } } } },
+    ] as unknown as ApiMessage[];
+    g.alice.sentRaw.length = 0;
+    const res = await g.alice.win.beforeCallApi('forwardMessages', [
+      { fromChat: from, toChat: g.groupChat, messages, polls: { 55: poll } },
+    ] as never);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(res.handled).toBe(true);
+    expect(g.alice.sentRaw.filter((x) => x.method === 'forwardMessages')).toHaveLength(0);
+    const sent = g.alice.sentRaw.filter((x) => x.method === 'sendMessage');
+    expect(sent).toHaveLength(2);
+    expect(sent.every((x) => looksEncrypted(x.params.text as string))).toBe(true);
+    const shown = g.got.filter(({ uid }) => uid === g.bob.uid).slice(-2).map(({ msg }) => msg.content);
+    expect(shown[0].pollId).toBeTruthy();
+    expect(shown[1].todo?.todo.title.text).toBe('Дела');
   });
 
   it('6. forum topics: encrypted topic stays sealed, plain sibling topic strips encrypted quotes, previews/bots stay blocked', async () => {

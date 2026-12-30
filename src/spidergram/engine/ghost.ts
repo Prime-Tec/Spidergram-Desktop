@@ -168,7 +168,9 @@ export class SpiderGhostEngine extends AccountSlotStore<AccountGhostState> {
         if (!k.startsWith(prefix) && typeof v === 'number' && v > 0) heldReads[k] = v;
       }
     }
-    if (openChats.length === 0 && Object.keys(heldReads).length === 0) {
+    // The mode of 0.1.0 was one for all accounts: it stays for those that have not taken it yet
+    if (openChats.length === 0 && Object.keys(heldReads).length === 0
+      && !parsed.enabled && parsed.parts === undefined && parsed.tellOnAnswer === undefined) {
       return undefined;
     }
     return {

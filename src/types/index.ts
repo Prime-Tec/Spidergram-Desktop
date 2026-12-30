@@ -23,6 +23,7 @@ import type {
   ApiMediaArea,
   ApiMediaFormat,
   ApiMessage,
+  ApiMessagePoll,
   ApiMessageEntity,
   ApiNewMediaTodo,
   ApiNewPoll,
@@ -1015,6 +1016,8 @@ export type ForwardedLocalMessagesSlice = {
 };
 
 export type ForwardMessagesParams = {
+  /** By id, for the chats where they are sent anew. */
+  polls?: Record<string, ApiMessagePoll>;
   fromChat: ApiChat;
   toChat: ApiChat;
   toThreadId?: ThreadId;

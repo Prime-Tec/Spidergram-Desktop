@@ -2300,7 +2300,7 @@ async function executeForwardMessages(global: GlobalState, sendParams: SendMessa
       };
 
       if (!messagePriceInStars) {
-        callApi('forwardMessages', forwardParams);
+        callApi('forwardMessages', { ...forwardParams, polls: collectPolls(global, slice) });
       } else {
         const forwardedLocalMessagesSlice = await callApi('forwardMessagesLocal', forwardParams);
         localMessages.push({
@@ -3822,7 +3822,7 @@ function forwardMessagesToChat({
           messagePriceInStars,
         };
 
-        callApi('forwardMessages', forwardParams);
+        callApi('forwardMessages', { ...forwardParams, polls: collectPolls(global, slice) });
       }
     }
   }
@@ -4557,4 +4557,9 @@ function getAttachmentType(attachment: ApiAttachment) {
   if (SUPPORTED_PHOTO_CONTENT_TYPES.has(mimeType) || SUPPORTED_VIDEO_CONTENT_TYPES.has(mimeType)) return 'media';
   if (attachment.voice) return 'voice';
   return 'file';
+}
+
+function collectPolls<T extends GlobalState>(global: T, messages: ApiMessage[]) {
+  const polls = messages.map((message) => selectPollFromMessage(global, message)).filter(Boolean);
+  return polls.length ? Object.fromEntries(polls.map((poll) => [poll.summary.id, poll])) : undefined;
 }
