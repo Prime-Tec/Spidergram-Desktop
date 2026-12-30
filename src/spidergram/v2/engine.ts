@@ -1635,6 +1635,12 @@ export class SpiderV2Engine {
     return this.saveChat(st, 'server_says', 'FULL') ? { ask: false, newKey, cleared: true } : ASK_ONLY;
   }
 
+  /** True if the server did not say whether they are in the group and nothing is known since. */
+  isUserUnsaid(chatId: bigint, userId: bigint): boolean {
+    const p = this.chat(chatId).presence.get(userId);
+    return Boolean(p && p.removedAt > 0n && p.joinedAt === p.removedAt + 1n);
+  }
+
   /** People the server has to be asked about. While there are any, nothing is sent and no key is made. */
   usersInDoubt(chatId: bigint): bigint[] {
     return usersInDoubt(this.chat(chatId));

@@ -1268,6 +1268,7 @@ export class SpiderV2Manager {
         state,
         verified: p.verified,
         firstSeen: p.firstSeenAt,
+        unsaid: state === DEVICE_STATE_PENDING && rt.engine.isUserUnsaid(cs.chatId, p.userId),
       });
     }
     return out;

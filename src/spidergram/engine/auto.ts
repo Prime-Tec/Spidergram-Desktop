@@ -111,6 +111,8 @@ export interface DeviceInfoView {
   approvedBy?: string;
   verified: boolean;
   firstSeen: bigint;
+  /** Telegram does not say whether its owner is in the group. */
+  unsaid?: boolean;
 }
 
 export interface AutoTransport {

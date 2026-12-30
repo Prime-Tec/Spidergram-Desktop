@@ -866,6 +866,7 @@ describe('End-to-end Desktop runtime scenarios', () => {
 
     expect(g.carolState()).toBe('pending');
     expect(g.alice.win.v2.hasSendableV2EpochSync(g.ALICE, g.GROUP_ID)).toBe(true);
+    expect(g.alice.win.v2.listDeviceViewsSync(g.ALICE, g.GROUP_ID).find((d) => d.userId === g.CAROL)?.unsaid).toBe(true); // the screen says why
     await g.alice.win.v2.approveDevice(g.ALICE, g.GROUP_ID, g.CAROL, g.carolDev.deviceId, g.carolDev.ed25519Pub);
     await vi.advanceTimersByTimeAsync(300);
     expect(g.carolState()).toBe('trusted');

@@ -374,6 +374,12 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
                   <span className="spider-device-badge pending">Ждёт</span>
                 </div>
                 <div className="spider-code-box">{dev.fullCode}</div>
+                {dev.unsaid && (
+                  <div className="spider-hint">
+                    Этот человек выходил из группы, а Telegram скрывает список участников и не говорит, вернулся ли он.
+                    Если вы знаете, что он сейчас в группе, подтвердите устройство.
+                  </div>
+                )}
                 <div className="spider-row" style="margin-top:0.45rem;justify-content:flex-end;margin-bottom:0;">
                   <button
                     type="button"
