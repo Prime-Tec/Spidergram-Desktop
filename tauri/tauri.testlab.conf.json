@@ -1,0 +1,11 @@
+{
+  "identifier": "app.spidergram.desktop.testlab",
+  "productName": "Spidergram TestLab",
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["tg-testlab"]
+      }
+    }
+  }
+}

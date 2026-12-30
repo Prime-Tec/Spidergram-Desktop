@@ -9,6 +9,10 @@ edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+# The test bench only (branch test-lab), see scripts/testlab/README.md.
+testlab = []
+
 [build-dependencies]
 tauri-build = { version = "2.8.1", features = [] }
 

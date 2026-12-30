@@ -244,21 +244,30 @@ export function compareSemver(remoteTag: string, localVersion: string): number {
   return r.prerelease.localeCompare(l.prerelease);
 }
 
+const RELEASES_URL = import.meta.env.TG_SPIDER_TESTLAB === '1'
+  ? ''
+  : 'https://github.com/Prime-Tec/Spidergram-Desktop/releases';
+
 export async function checkDesktopUpdate(): Promise<DesktopUpdateCheckResult> {
   const info = await getDesktopUpdaterInfo();
+  if (!RELEASES_URL) { // the test bench has no updates
+    return {
+      currentVersion: info.version, isPortable: info.isPortable, canSelfUpdate: false, hasUpdate: false,
+    };
+  }
   try {
     let res: RelayHttpResult;
     if (isTauriRuntime()) {
       res = await tauriInvoke<RelayHttpResult>('spider_check_update');
     } else {
-      const mResp = await fetch('https://github.com/Prime-Tec/Spidergram-Desktop/releases/latest/download/update.json', {
+      const mResp = await fetch(`${RELEASES_URL}/latest/download/update.json`, {
         headers: { Accept: 'application/json' },
       });
       if (mResp.status !== 200) {
         res = { status: mResp.status, body: '' };
       } else {
         const jsonBytes = new Uint8Array(await mResp.arrayBuffer());
-        const sResp = await fetch('https://github.com/Prime-Tec/Spidergram-Desktop/releases/latest/download/update.json.sig');
+        const sResp = await fetch(`${RELEASES_URL}/latest/download/update.json.sig`);
         const sigBytes = sResp.status === 200 ? new Uint8Array(await sResp.arrayBuffer()) : undefined;
         if (!sigBytes || !verifyUpdateSignature(jsonBytes, sigBytes, UPDATE_PLATFORM_DESKTOP)) {
           res = { status: 403, body: '{"error":"signature_invalid"}' };
@@ -308,14 +317,14 @@ export async function checkDesktopUpdate(): Promise<DesktopUpdateCheckResult> {
       .filter(([, meta]) => Boolean(meta?.sha256))
       .map(([name, meta]) => ({
         name,
-        downloadUrl: `https://github.com/Prime-Tec/Spidergram-Desktop/releases/download/${tagName}/${name}`,
+        downloadUrl: `${RELEASES_URL}/download/${tagName}/${name}`,
         size: meta.size || 0,
       }));
     const release: GithubReleaseInfo = {
       tagName,
       name: `Spidergram ${tagName}`,
       body: data.notes || '',
-      htmlUrl: data.html_url || `https://github.com/Prime-Tec/Spidergram-Desktop/releases/tag/${tagName}`,
+      htmlUrl: data.html_url || `${RELEASES_URL}/tag/${tagName}`,
       assets,
     };
     const hasUpdate = compareSemver(data.version, info.version) > 0;

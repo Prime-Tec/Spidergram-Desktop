@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "maxPartTimeoutMinutes": 45,
+  "profiles": {
+    "pc": [
+      "lab-pc-core",
+      "lab-pc-critical"
+    ],
+    "pc-full": [
+      "lab-pc-core",
+      "lab-pc-critical",
+      "lab-interop",
+      "lab-pc-win"
+    ],
+    "pc-repro": []
+  },
+  "parts": {
+    "lab-pc-core": {
+      "timeoutMinutes": 15,
+      "expectedMin": 140,
+      "description": "Existing Desktop vitest suite (core, engine, runtime, v2) + tsc"
+    },
+    "lab-pc-critical": {
+      "timeoutMinutes": 10,
+      "expectedMin": 9,
+      "description": "New real-path continuity, forum, clock skew and rollback checks"
+    },
+    "lab-interop": {
+      "timeoutMinutes": 15,
+      "expectedMin": 5,
+      "description": "Live Java <-> TypeScript v2 and backup interop vectors"
+    },
+    "lab-pc-win": {
+      "timeoutMinutes": 25,
+      "expectedMin": 2,
+      "description": "Rust cargo check + unit tests on Windows"
+    }
+  }
+}

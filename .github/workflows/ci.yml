@@ -5,6 +5,7 @@ on:
     branches:
       - master
       - 'spider-*'
+      - test-lab
   pull_request:
   workflow_dispatch:
 
@@ -81,7 +82,7 @@ jobs:
         working-directory: tauri
         run: |
           cargo check --all-targets
-          cargo test --lib dpapi::tests
+          cargo test --lib
 
       - name: Cache npm (only for full production .exe build)
         if: env.HAS_API_CREDS == 'true'
@@ -95,37 +96,55 @@ jobs:
         if: env.HAS_API_CREDS == 'true'
         run: npm ci --no-audit --no-fund
 
-      - name: Build Windows Installer & Portable EXE
+      # Branch test-lab: the build for the test bench. Nothing of it is uploaded, and it is never released.
+      - name: Build for the test bench
         if: env.HAS_API_CREDS == 'true'
         env:
+          SPIDER_TESTLAB: '1'
           NODE_OPTIONS: --max-old-space-size=6144
           APP_ENV: production
-          APP_TITLE: Spidergram
-          APP_NAME: Spidergram
+          APP_TITLE: Spidergram TestLab
+          APP_NAME: Spidergram TestLab
           VITE_DISABLE_SOURCEMAP: '1'
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-        run: npx tauri build
+        run: |
+          node scripts/testlab/guard.mjs --self-test
+          npx tauri build --no-bundle --features testlab --config tauri/tauri.testlab.conf.json
+          node scripts/testlab/guard.mjs --mode lab dist tauri/target/release/spidergram_desktop.exe
 
-      - name: Notice if API secrets are not yet configured
-        if: env.HAS_API_CREDS != 'true'
-        run: echo "Skipping production .exe bundle because TELEGRAM_API_ID / TELEGRAM_API_HASH secrets are not set yet."
-
-      - name: Collect Windows artifacts
+      - name: The window opens
         if: env.HAS_API_CREDS == 'true'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path release_out | Out-Null
-          Copy-Item "tauri/target/release/spidergram_desktop.exe" "release_out/Spidergram-portable.exe"
-          Get-ChildItem "tauri/target/release/bundle/nsis/*.exe" | ForEach-Object {
-            Copy-Item $_.FullName "release_out/Spidergram-Setup.exe"
-          }
-          Get-FileHash release_out/*.exe -Algorithm SHA256 | Format-Table -AutoSize
+          $p = Start-Process tauri/target/release/spidergram_desktop.exe -PassThru
+          Start-Sleep 25
+          $p.Refresh()
+          if ($p.HasExited) { Write-Error "it has ended, code $($p.ExitCode)"; exit 1 }
+          "window: '$($p.MainWindowTitle)', $([int]($p.WorkingSet64/1MB)) MB"
+          Stop-Process -Id $p.Id
 
-      - name: Upload Windows EXE artifacts
-        if: env.HAS_API_CREDS == 'true'
-        uses: actions/upload-artifact@v4
+      - name: Rust tests of the bench build
+        working-directory: tauri
+        run: cargo test --lib --features testlab relay::tests
+
+  ordinary-build:
+    name: An ordinary build has nothing of the bench
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          name: Spidergram-Windows-x64
-          path: release_out/*.exe
-          retention-days: 14
+          node-version: '24'
+      - run: |
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          npm ci --no-audit --no-fund
+      - env:
+          NODE_OPTIONS: --max-old-space-size=6144
+          VITE_DISABLE_SOURCEMAP: '1'
+          TELEGRAM_API_ID: '1'
+          TELEGRAM_API_HASH: nothing
+        run: |
+          npm run build:production
+          if node scripts/testlab/guard.mjs --mode lab dist > /dev/null 2>&1; then echo "the guard sees no difference"; exit 1; fi

@@ -16,14 +16,24 @@ use tauri::{AppHandle, Emitter};
 
 use crate::relay::RelayHttpResult;
 
-const GITHUB_RELEASE_BASE: &str =
-  "https://github.com/Prime-Tec/Spidergram-Desktop/releases";
-const GITHUB_DOWNLOAD_BASE: &str =
-  "https://github.com/Prime-Tec/Spidergram-Desktop/releases/download";
-const LATEST_MANIFEST_URL: &str =
-  "https://github.com/Prime-Tec/Spidergram-Desktop/releases/latest/download/update.json";
-const LATEST_SIG_URL: &str =
-  "https://github.com/Prime-Tec/Spidergram-Desktop/releases/latest/download/update.json.sig";
+/// The test bench has no updates: its addresses lead nowhere, and nothing is asked (see `spider_check_update`).
+#[cfg(not(feature = "testlab"))]
+macro_rules! releases {
+  ($path:literal) => {
+    concat!("https://github.com/Prime-Tec/Spidergram-Desktop/releases", $path)
+  };
+}
+#[cfg(feature = "testlab")]
+macro_rules! releases {
+  ($path:literal) => {
+    concat!("https://updates.invalid", $path)
+  };
+}
+
+const GITHUB_RELEASE_BASE: &str = releases!("");
+const GITHUB_DOWNLOAD_BASE: &str = releases!("/download");
+const LATEST_MANIFEST_URL: &str = releases!("/latest/download/update.json");
+const LATEST_SIG_URL: &str = releases!("/latest/download/update.json.sig");
 
 const UPDATE_DOMAIN_PREFIX: &[u8] = b"spidergram/update/1\0";
 const PLATFORM_DESKTOP: &str = "desktop";
@@ -454,6 +464,9 @@ pub fn spider_updater_info() -> UpdaterInfo {
 /// Ed25519 signature inside Rust via `ring` before returning anything to the frontend.
 #[tauri::command]
 pub async fn spider_check_update() -> Result<RelayHttpResult, String> {
+  if cfg!(feature = "testlab") {
+    return Ok(RelayHttpResult { status: 404, body: String::new(), date_unix: None });
+  }
   let (json_status, json_bytes) =
     fetch_bounded_https(LATEST_MANIFEST_URL, MAX_MANIFEST_BYTES, Some("application/json")).await?;
   if json_status == 404 {
@@ -510,6 +523,9 @@ pub async fn spider_install_update(
   tag: String,
   asset_name: String,
 ) -> Result<(), String> {
+  if cfg!(feature = "testlab") {
+    return Err("В тестовой сборке обновлений нет.".to_string());
+  }
   let _guard = UpdateGuard::acquire()?;
 
   if !cfg!(target_os = "windows") {

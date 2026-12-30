@@ -33,7 +33,9 @@ import {
   TYPE_VOUCH_V2,
 } from '../v2/codec';
 
-export const SPIDER_RELAY_URL = 'https://functions.yandexcloud.net/d4e91natrhc78fg4tu0p';
+export const SPIDER_RELAY_URL = import.meta.env.TG_SPIDER_TESTLAB === '1'
+  ? 'http://127.0.0.1:8099/'
+  : 'https://functions.yandexcloud.net/d4e91natrhc78fg4tu0p';
 
 // Polling intervals strictly >= Android SpiderRelay.java (808ec7f3)
 export const RELAY_DOWN_FAST_MS = 3_000;

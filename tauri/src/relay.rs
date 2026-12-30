@@ -6,8 +6,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Serialize;
 use url::Url;
 
-const RELAY_HOST: &str = "functions.yandexcloud.net";
-const RELAY_PATH: &str = "/d4e91natrhc78fg4tu0p";
+#[cfg(not(feature = "testlab"))]
+const RELAY: (&str, &str, Option<u16>, &str) =
+  ("https", "functions.yandexcloud.net", None, "/d4e91natrhc78fg4tu0p");
+/// The mailbox server of the test bench (e2e/server.py of the Android repository).
+#[cfg(feature = "testlab")]
+const RELAY: (&str, &str, Option<u16>, &str) = ("http", "127.0.0.1", Some(8099), "/");
 
 static DIRECT_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
   reqwest::Client::builder()
@@ -75,11 +79,11 @@ fn parse_http_date_unix(raw: &str) -> Option<i64> {
 
 fn validate_relay_url(raw: &str) -> Result<Url, String> {
   let url = Url::parse(raw).map_err(|e| format!("bad url: {e}"))?;
-  if url.scheme() != "https" {
-    return Err("https required".to_string());
+  let (scheme, host, port, path) = RELAY;
+  if url.scheme() != scheme {
+    return Err(format!("{scheme} required"));
   }
-  let host = url.host_str().unwrap_or("");
-  if host == RELAY_HOST && url.path() == RELAY_PATH {
+  if url.host_str() == Some(host) && url.path() == path && (port.is_none() || url.port() == port) {
     return Ok(url);
   }
   Err("disallowed relay url".to_string())
@@ -144,4 +148,23 @@ pub async fn spider_relay_get_bytes(url: String) -> Result<String, String> {
   }
   let bytes = resp.bytes().await.map_err(|e| format!("read bytes: {e}"))?;
   Ok(BASE64.encode(&bytes))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::validate_relay_url;
+
+  const REAL: &str = "https://functions.yandexcloud.net/d4e91natrhc78fg4tu0p";
+  const BENCH: &str = "http://127.0.0.1:8099/";
+
+  #[test]
+  fn only_its_own_server() {
+    let lab = cfg!(feature = "testlab");
+    assert_eq!(validate_relay_url(REAL).is_ok(), !lab);
+    assert_eq!(validate_relay_url(BENCH).is_ok(), lab);
+    assert_eq!(validate_relay_url("http://127.0.0.1:8099/?op=get&o=00&n=0").is_ok(), lab);
+    for bad in ["http://127.0.0.1:8098/", "http://127.0.0.1/", "http://functions.yandexcloud.net/d4e91natrhc78fg4tu0p", "https://example.org/"] {
+      assert!(validate_relay_url(bad).is_err(), "{bad}");
+    }
+  }
 }

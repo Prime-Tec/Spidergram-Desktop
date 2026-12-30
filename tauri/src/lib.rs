@@ -77,6 +77,12 @@ pub const DEFAULT_WINDOW_TITLE: &str = match std::option_env!("APP_TITLE") {
   None => "Spidergram",
 };
 
+#[cfg(feature = "testlab")]
+pub const BASE_URL: &str = "index.html?test=true";
+#[cfg(feature = "testlab")]
+pub const TESTLAB_MARK: &str = "spidergram-testlab-build";
+
+#[cfg(not(feature = "testlab"))]
 pub const BASE_URL: &str = match std::option_env!("BASE_URL") {
   Some(url) => url,
   None => "index.html",
@@ -182,6 +188,8 @@ pub fn run() {
   let app = app.setup(|app| {
     // Manage app state
     app.manage(AppState::new(AppStateStruct::default()));
+    #[cfg(feature = "testlab")]
+    log::info!("{TESTLAB_MARK}");
 
     let _main_window = open_new_window(app.handle().clone(), BASE_URL.to_string())
       .expect("Failed to open main window");

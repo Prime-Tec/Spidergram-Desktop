@@ -196,6 +196,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
     TG_TELEGRAM_API_HASH: telegramApiHash,
     TG_VAPID_KEY: env.VAPID_KEY || '',
     TG_TEST_SESSION: env.TEST_SESSION || '',
+    TG_SPIDER_TESTLAB: env.SPIDER_TESTLAB === '1' ? '1' : '0',
   });
 
   return {

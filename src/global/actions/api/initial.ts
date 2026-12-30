@@ -17,6 +17,7 @@ import {
 import * as cacheApi from '../../../util/cacheApi';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
 import { spidergramRuntime } from '../../../spidergram/runtime/spidergramRuntime';
+import { IS_TESTLAB, isTestlabPhone, TESTLAB_MARK } from '../../../spidergram/testlab';
 import {
   ACCOUNT_SLOT, getAccountsInfo, getAccountSlotUrl, getFirstLoggedInAccountSlot,
 } from '../../../util/multiaccount';
@@ -88,9 +89,9 @@ addActionHandler('initApi', async (global, actions): Promise<void> => {
       language,
     } = selectSharedSettings(global);
 
-    const hasTestParam = request ? request.isTest : window.location.search.includes('test');
+    const hasTestParam = IS_TESTLAB || (request ? request.isTest : window.location.search.includes('test'));
 
-    const isTestServer = request?.isTest ?? global.config?.isTestServer ?? hasTestParam;
+    const isTestServer = IS_TESTLAB || (request?.isTest ?? global.config?.isTestServer ?? hasTestParam);
     const accountsInfo = getAccountsInfo();
     const accountIds = Object.values(accountsInfo)
       .filter((info) => Boolean(info.isTest) === isTestServer)
@@ -129,6 +130,12 @@ addActionHandler('initApi', async (global, actions): Promise<void> => {
 
 addActionHandler('setAuthPhoneNumber', (global, actions, payload): ActionReturnType => {
   const { phoneNumber } = payload;
+
+  if (IS_TESTLAB && !isTestlabPhone(phoneNumber)) {
+    // eslint-disable-next-line no-console
+    console.info(`${TESTLAB_MARK}: only made-up numbers 99966XYYYY`);
+    return updateAuth(global, { isLoading: false, errorKey: { key: 'ErrorPhoneNumberInvalid' } });
+  }
 
   void callApi('provideAuthPhoneNumber', phoneNumber.replace(/[^\d]/g, ''));
 
