@@ -13,7 +13,7 @@ import { parseUid, quarantineCorruptSlot } from '../core/accountSlots';
 import { fromBase64, toBase64, toHex } from '../core/bytes';
 import { DESKTOP_CAPS_LEVEL, type SpiderCapsStore } from '../core/caps';
 import { SPIDER_CONTROL, unwrapBytes, wrapBytes } from '../core/codec';
-import { parseAnnounce } from '../core/control';
+import { TYPE_ANNOUNCE } from '../core/control';
 import { randomBytes, sha256 } from '../core/crypto';
 import {
   deriveRelayDeviceName, hideRelayItem, isHiddenRelayItem, LIVE_NO_TELEGRAM, LIVE_QUIET,
@@ -1443,10 +1443,11 @@ export class SpiderRelayEngine {
     const id = this.autoEngine.getIdentity(ownerUid);
     if (id && userId === ownerUid && deviceId === id.bundle.deviceId) return 'self';
     if (this.autoEngine.isUserExcluded(ownerUid, dialogId, userId) !== undefined) return 'excluded';
+    const isInDoubt = this.autoEngine.usersInDoubt(ownerUid, dialogId).includes(userId);
     const dk = `${userId}:${deviceId}`;
     const trust = this.autoEngine.computeChatTrust(ownerUid, dialogId);
     if (trust?.rejected.has(dk)) return 'rejected';
-    if (trust?.trusted.has(dk)) return 'trusted';
+    if (trust?.trusted.has(dk)) return isInDoubt ? 'pending' : 'trusted';
     if (this.autoEngine.getPinnedDevice(dk)) return 'pending';
     return 'unknown';
   }
@@ -1484,7 +1485,7 @@ export class SpiderRelayEngine {
     for (const entry of list) {
       if (nowMs - entry.heldAtMs > HELD_ITEM_TTL_MS) continue;
       const trust = this.resolveDeviceTrustState(ownerUid, dialogId, entry.userId, entry.deviceId);
-      if (trust === 'rejected' || trust === 'excluded') {
+      if (trust === 'rejected') {
         this.markHandled(entry.hKey);
       } else if (trust === 'self' || trust === 'trusted') {
         toProcess.push(entry);
@@ -1521,50 +1522,32 @@ export class SpiderRelayEngine {
     }
 
     const trust = this.resolveDeviceTrustState(key.ownerUid, key.dialogId, item.userId, item.deviceId);
-    if (trust === 'rejected' || trust === 'excluded') {
+    const isControl = item.type === RELAY_TYPE_CONTROL;
+    if (trust === 'rejected' || (trust === 'excluded' && !isControl)) {
       this.markHandled(hKey);
       return true;
     }
 
-    const isService = item.type === RELAY_TYPE_CONTROL || item.type === RELAY_TYPE_HELLO;
+    const isService = isControl || item.type === RELAY_TYPE_HELLO;
     const senderDk = `${item.userId}:${item.deviceId}`;
-    let pinnedEd = this.v2Bridge?.getPinnedEd25519(key.ownerUid, key.dialogId, item.userId, item.deviceId)
+    const pinnedEd = this.v2Bridge?.getPinnedEd25519(key.ownerUid, key.dialogId, item.userId, item.deviceId)
       ?? this.autoEngine.getPinnedDevice(senderDk)?.ed25519;
-
-    // Allow a brand-new unknown device to introduce itself via signed ANNOUNCE_V2 / v1 ANNOUNCE over relay
-    if (!pinnedEd && item.type === RELAY_TYPE_CONTROL && item.envelope.length >= 2 && item.envelope[0] === SPIDER_CONTROL) {
-      if (item.envelope[1] === TYPE_ANNOUNCE_V2) {
-        const ann = parseAnnounceV2(wrapBytes(item.envelope));
-        if (ann && ann.userId === item.userId && ann.deviceId === item.deviceId) {
-          pinnedEd = ann.ed25519Pub;
-        }
-      } else {
-        const annV1 = parseAnnounce(item.envelope);
-        if (annV1 && annV1.bundle.userId === item.userId && annV1.bundle.deviceId === item.deviceId) {
-          pinnedEd = annV1.bundle.ed25519;
-        }
-      }
+    if (pinnedEd && !verifyRelayItem(v2, key.relayKey, pinnedEd)) {
+      this.markHandled(hKey);
+      return true;
     }
-
-    if (trust === 'unknown' || trust === 'pending') {
-      if (!isService) {
-        // Hold non-service items from unknown/pending devices without marking handled (replayed after approval)
-        if (pinnedEd && !verifyRelayItem(v2, key.relayKey, pinnedEd)) {
-          this.markHandled(hKey);
-          return true;
-        }
-        this.holdItemForTrustDecision(hKey, key, seq, raw, item.userId, item.deviceId);
+    // A device becomes known only through Telegram, which says whose it is. Until then what it sends waits, and its
+    // announcement is not needed: Telegram brings the same.
+    if (isControl ? !pinnedEd : trust === 'unknown' || (trust === 'pending' && !isService)) {
+      const type = item.envelope.length >= 2 && item.envelope[0] === SPIDER_CONTROL ? item.envelope[1] : 0;
+      if (isControl && (type === TYPE_ANNOUNCE_V2 || type === TYPE_ANNOUNCE)) {
+        this.markHandled(hKey);
         return true;
       }
-      if (!pinnedEd || !verifyRelayItem(v2, key.relayKey, pinnedEd)) {
-        if (!pinnedEd && trust === 'unknown') {
-          this.holdItemForTrustDecision(hKey, key, seq, raw, item.userId, item.deviceId);
-        } else {
-          this.markHandled(hKey);
-        }
-        return true;
-      }
-    } else if (!pinnedEd || !verifyRelayItem(v2, key.relayKey, pinnedEd)) {
+      this.holdItemForTrustDecision(hKey, key, seq, raw, item.userId, item.deviceId);
+      return true;
+    }
+    if (!pinnedEd) {
       this.markHandled(hKey);
       return true;
     }
@@ -1589,7 +1572,9 @@ export class SpiderRelayEngine {
         ) {
           await this.v2Bridge.onControlV2(key.ownerUid, key.dialogId, item.userId, wire, Number(item.date), key.relayKey);
         } else {
-          await this.autoEngine.onControlMessage(key.ownerUid, key.dialogId, item.userId, wire, item.date);
+          await this.autoEngine.onControlMessage(
+            key.ownerUid, key.dialogId, item.userId, wire, item.date, 0n, true, key.relayKey,
+          );
         }
       } else if (item.type === RELAY_TYPE_MESSAGE) {
         const wire = wrapBytes(item.envelope);

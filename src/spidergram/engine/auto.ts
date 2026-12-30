@@ -4,7 +4,7 @@
  * weekly & leave-triggered rotation, persisted encrypted via Windows DPAPI (SecureStoreBackend).
  * Matches Android SpiderAuto.java (commit 808ec7f3).
  */
-import type { V2PeerDevice } from '../v2/engine';
+import type { V2PeerDevice, V2Presence, V2PresenceTodo, V2ServerAnswer } from '../v2/engine';
 import type { SpiderSecurityPrefsStore } from './securityPrefs';
 
 import {
@@ -92,8 +92,12 @@ interface ChatAutoState {
   plainOk: boolean;
   /** v2 epochSeq observed when plainOk was recorded (-1 = legacy state saved before Release B). */
   plainOkV2Seq: number;
-  /** Permanent exclusion traces for removed/left group participants (userId -> excludedAt). */
-  excludedUsers: Map<bigint, bigint>;
+  /** What Telegram said about people of the group, by the same rules as in `SpiderV2Engine`. */
+  presence: Map<bigint, V2Presence>;
+  /** Vouch id -> when it was sent, for those whose own clock says something else. */
+  vouchSentAt: Map<string, bigint>;
+  /** A new key is due as soon as the server has said who is in the group. */
+  rotationDue: boolean;
 }
 
 export interface DeviceInfoView {
@@ -114,7 +118,22 @@ export interface AutoTransport {
   getGroupAdmins?(ownerUid: bigint, dialogId: bigint): Promise<Set<bigint> | undefined>;
   onStateChanged?(ownerUid: bigint, dialogId: bigint): void;
   onNewKeyReceived?(ownerUid: bigint, dialogId: bigint, key: SpiderChatKey): void;
+  /** Writes down a packet that has to wait. False if it could not be. */
+  holdControl?(ownerUid: bigint, dialogId: bigint, held: HeldControl): Promise<boolean>;
+  /** Something has changed: what waits is looked at again. */
+  lookAgain?(ownerUid: bigint, dialogId: bigint): void;
 }
+
+export interface HeldControl {
+  readonly senderId: bigint;
+  readonly wire: string;
+  readonly messageDate: number;
+  readonly fromRelay: boolean;
+  readonly sourceRelayKey?: Uint8Array;
+}
+
+/** `wait`: on disk, for the word of the server or for the trust of its author. `shut`: nothing is to be done because of it. */
+type ControlGate = 'open' | 'wait' | 'shut';
 
 interface SerializedBundle {
   u: string;
@@ -153,6 +172,10 @@ interface SerializedChatAuto {
   pOk?: boolean;
   pOkSeq?: number;
   ex?: Record<string, string>;
+  /** userId -> [removedAt, joinedAt, doubtAt] */
+  pr?: Record<string, [string, string, string]>;
+  vs?: Record<string, string>;
+  rd?: boolean;
 }
 
 interface SerializedAutoStore {
@@ -216,7 +239,16 @@ function deserializeChatAuto(c: SerializedChatAuto): ChatAutoState {
     historyOffers: new Set(c.histOff || []),
     plainOk: Boolean(c.pOk),
     plainOkV2Seq: typeof c.pOkSeq === 'number' ? c.pOkSeq : (c.pOk ? -1 : 0),
-    excludedUsers: new Map(Object.entries(c.ex || {}).map(([k, v]) => [BigInt(k), BigInt(v)])),
+    presence: new Map([
+      ...Object.entries(c.ex || {}).map(([k, v]): [bigint, V2Presence] => (
+        [BigInt(k), { removedAt: BigInt(v), joinedAt: 0n, doubtAt: 0n }]
+      )),
+      ...Object.entries(c.pr || {}).map(([k, [r, j, q]]): [bigint, V2Presence] => (
+        [BigInt(k), { removedAt: BigInt(r), joinedAt: BigInt(j), doubtAt: BigInt(q) }]
+      )),
+    ]),
+    vouchSentAt: new Map(Object.entries(c.vs || {}).map(([k, v]) => [k, BigInt(v)])),
+    rotationDue: Boolean(c.rd),
     heldKeys: (c.hk || []).map((h) => ({
       senderKey: h.sk,
       senderUid: BigInt(h.su),
@@ -251,9 +283,15 @@ function serializeChatAuto(c: ChatAutoState): SerializedChatAuto {
     histOff: c.historyOffers.size > 0 ? Array.from(c.historyOffers) : undefined,
     pOk: c.plainOk || undefined,
     pOkSeq: c.plainOk ? c.plainOkV2Seq : undefined,
-    ex: c.excludedUsers.size > 0
-      ? Object.fromEntries(Array.from(c.excludedUsers.entries(), ([k, v]) => [k.toString(), v.toString()]))
+    pr: c.presence.size > 0
+      ? Object.fromEntries(Array.from(c.presence.entries(), ([k, p]) => (
+        [k.toString(), [p.removedAt.toString(), p.joinedAt.toString(), p.doubtAt.toString()]]
+      )))
       : undefined,
+    vs: c.vouchSentAt.size > 0
+      ? Object.fromEntries(Array.from(c.vouchSentAt.entries(), ([k, v]) => [k, v.toString()]))
+      : undefined,
+    rd: c.rotationDue || undefined,
     hk: c.heldKeys.map((h) => ({
       sk: h.senderKey,
       su: h.senderUid.toString(),
@@ -270,6 +308,31 @@ interface AutoAccount {
   devices: Map<string, DeviceBundle>;
   chats: Map<string, ChatAutoState>;
   optedOut: string[];
+}
+
+const NOTHING_TO_DO: V2PresenceTodo = { ask: false, newKey: false, cleared: false };
+
+function presenceOf(state: ChatAutoState, userId: bigint): V2Presence {
+  let p = state.presence.get(userId);
+  if (!p) {
+    p = { removedAt: 0n, joinedAt: 0n, doubtAt: 0n };
+    state.presence.set(userId, p);
+  }
+  return p;
+}
+
+function isOut(state: ChatAutoState, userId: bigint): boolean {
+  const p = state.presence.get(userId);
+  return p !== undefined && p.removedAt > 0n && p.removedAt >= p.joinedAt;
+}
+
+function isInDoubt(state: ChatAutoState, userId: bigint): boolean {
+  const p = state.presence.get(userId);
+  return p !== undefined && p.doubtAt > p.removedAt && p.doubtAt > p.joinedAt;
+}
+
+function anyInDoubt(state: ChatAutoState): boolean {
+  return Array.from(state.presence.keys()).some((uid) => isInDoubt(state, uid));
 }
 
 export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
@@ -524,7 +587,9 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         historyOffers: new Set(),
         plainOk: false,
         plainOkV2Seq: 0,
-        excludedUsers: new Map(),
+        presence: new Map(),
+        vouchSentAt: new Map(),
+        rotationDue: false,
       };
       this.chats.set(ck, state);
     }
@@ -562,11 +627,11 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       localRejected: state.localRejected,
       groupAdmins: admins,
     });
-    if (state.excludedUsers.size > 0) {
+    if (state.presence.size > 0) {
       const filteredTrusted = new Set<string>();
       for (const dk of res.trusted) {
         const uid = userOfDeviceKey(dk);
-        if (uid === undefined || !state.excludedUsers.has(uid)) {
+        if (uid === undefined || !isOut(state, uid)) {
           filteredTrusted.add(dk);
         }
       }
@@ -578,80 +643,214 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     return res;
   }
 
-  /** Records an exclusion trace for a removed/left group member, strips its devices and rotates v1 key if needed. */
-  async excludeUser(ownerUid: bigint, dialogId: bigint, userId: bigint, excludedAt?: bigint): Promise<void> {
-    if (ownerUid === 0n || dialogId >= 0n || userId <= 0n || userId === ownerUid || !this.canWrite(ownerUid)) return;
-    const outboundWires: string[] = [];
-    const changed = await this.enqueueWrite(ownerUid, false, async () => {
-      const state = this.getOrCreateChat(ownerUid, dialogId);
-      const at = excludedAt !== undefined && excludedAt > 0n ? excludedAt : this.nowFn();
-      const prev = state.excludedUsers.get(userId);
-      const nextAt = prev !== undefined && prev > at ? prev : at;
-      state.excludedUsers.set(userId, nextAt);
+  // ---- Who is in the group: the same rules as in SpiderV2Engine -------------------------------------------
 
-      const trustBefore = this.computeChatTrust(ownerUid, dialogId);
-      let removedTrusted = false;
+  /** Telegram says this person left the group or was taken out at that time; see `SpiderV2Engine.noteLeft`. */
+  noteLeft(ownerUid: bigint, dialogId: bigint, userId: bigint, at: bigint): Promise<V2PresenceTodo> {
+    return this.changePresence(ownerUid, dialogId, userId, at, (state) => {
+      const cur = state.presence.get(userId);
+      if (cur && (at < cur.joinedAt || at <= cur.removedAt || at <= cur.doubtAt)) {
+        return { ...NOTHING_TO_DO, ask: isInDoubt(state, userId) };
+      }
+      const p = presenceOf(state, userId);
+      if (at === p.joinedAt) { // which was first cannot be told
+        p.doubtAt = 0n;
+        return { ask: true, newKey: this.takeOut(ownerUid, dialogId, state, userId, at), cleared: false };
+      }
       const prefix = `${userId}:`;
-      for (const dk of Array.from(state.members)) {
-        if (dk.startsWith(prefix)) {
-          if (trustBefore?.trusted.has(dk)) removedTrusted = true;
-          state.members.delete(dk);
-        }
+      if (Array.from(state.members).some((dk) => dk.startsWith(prefix))
+        || Array.from(state.vouches.values()).some((v) => v.targetUserId === userId && v.verdict === VERDICT_APPROVE)) {
+        p.doubtAt = at;
+        return { ...NOTHING_TO_DO, ask: true };
       }
-      for (const dk of Array.from(state.localTrust)) {
-        if (dk.startsWith(prefix)) state.localTrust.delete(dk);
-      }
-      for (const dk of Array.from(state.verified)) {
-        if (dk.startsWith(prefix)) state.verified.delete(dk);
-      }
-      for (const dk of Array.from(state.verifiedKeys.keys())) {
-        if (dk.startsWith(prefix)) state.verifiedKeys.delete(dk);
-      }
-      for (const dk of Array.from(state.served.keys())) {
-        if (dk.startsWith(prefix)) state.served.delete(dk);
-      }
-      for (const dk of Array.from(state.historyOffers)) {
-        if (dk.startsWith(prefix)) state.historyOffers.delete(dk);
-      }
-      state.heldKeys = state.heldKeys.filter((h) => h.senderUid !== userId);
-      // Drop non-reject vouches about the excluded user made at or before exclusion; keep rejections
-      for (const [vid, v] of Array.from(state.vouches.entries())) {
-        if (v.targetUserId === userId && v.verdict !== VERDICT_REJECT && v.created <= nextAt) {
-          state.vouches.delete(vid);
-        }
-      }
-
-      if (removedTrusted && !this.isV2Chat(ownerUid, dialogId) && this.keyStore.keysForChat(ownerUid, dialogId).length > 0) {
-        await this.rotateKeyLocked(ownerUid, dialogId, outboundWires);
-      }
-      await this.persistAccountLocked(ownerUid);
-      return true;
+      this.takeOut(ownerUid, dialogId, state, userId, at); // there is nothing to lose
+      return NOTHING_TO_DO;
     });
-    if (!changed) return;
-    for (const w of outboundWires) {
-      await this.transport.sendControlMessage(ownerUid, dialogId, w);
-    }
-    this.transport.onStateChanged?.(ownerUid, dialogId);
   }
 
-  /** Clears a v1 exclusion trace only on a fresh rejoin strictly newer than the exclusion time. */
-  async onUserRejoined(ownerUid: bigint, dialogId: bigint, userId: bigint, joinedAt?: bigint): Promise<boolean> {
-    if (ownerUid === 0n || dialogId >= 0n || userId <= 0n || !this.canWrite(ownerUid)) return false;
-    return this.enqueueWrite(ownerUid, false, async () => {
-      const state = this.chats.get(chatMapKey(ownerUid, dialogId));
-      if (!state) return false;
-      const prev = state.excludedUsers.get(userId);
-      if (prev === undefined) return false;
-      const at = joinedAt !== undefined && joinedAt > 0n ? joinedAt : this.nowFn();
-      if (at <= prev) return false;
-      state.excludedUsers.delete(userId);
-      await this.persistAccountLocked(ownerUid);
-      return true;
+  /** Telegram says this person joined at that time. */
+  noteJoined(ownerUid: bigint, dialogId: bigint, userId: bigint, at: bigint): Promise<V2PresenceTodo> {
+    return this.changePresence(ownerUid, dialogId, userId, at, (state) => {
+      const p = presenceOf(state, userId);
+      if (at <= p.joinedAt) return NOTHING_TO_DO;
+      const stood = isOut(state, userId) || isInDoubt(state, userId);
+      p.joinedAt = at;
+      if (p.doubtAt === at) { // which was first cannot be told
+        p.doubtAt = 0n;
+        return { ask: true, newKey: this.takeOut(ownerUid, dialogId, state, userId, at), cleared: false };
+      }
+      if (p.doubtAt < at) p.doubtAt = 0n;
+      return { ...NOTHING_TO_DO, cleared: stood && !isOut(state, userId) && !isInDoubt(state, userId) };
     });
+  }
+
+  /** What the server says about a person, asked at that time; see `SpiderV2Engine.onServerSays`. */
+  onServerSays(
+    ownerUid: bigint, dialogId: bigint, userId: bigint, answer: V2ServerAnswer, askedAt: bigint,
+  ): Promise<V2PresenceTodo> {
+    return this.changePresence(ownerUid, dialogId, userId, askedAt, (state) => {
+      const p = state.presence.get(userId);
+      const doubt = isInDoubt(state, userId);
+      if (!p || (!doubt && !isOut(state, userId))) return NOTHING_TO_DO;
+      const out = p.doubtAt > p.removedAt ? p.doubtAt : p.removedAt;
+      if (askedAt <= out) return { ...NOTHING_TO_DO, ask: true };
+      let newKey = false;
+      if (answer === 'present') {
+        if (askedAt > p.joinedAt) p.joinedAt = askedAt;
+        p.doubtAt = 0n;
+      } else if (answer === 'nothing_but_wrote' || (answer === 'nothing' && doubt)) {
+        p.doubtAt = 0n;
+        p.removedAt = out;
+        p.joinedAt = out + 1n;
+        newKey = this.burnTrust(ownerUid, dialogId, state, userId, out);
+      } else if (doubt) {
+        p.doubtAt = 0n;
+        newKey = this.takeOut(ownerUid, dialogId, state, userId, out);
+      } else {
+        return NOTHING_TO_DO;
+      }
+      return { ask: false, newKey, cleared: true };
+    });
+  }
+
+  private async changePresence(
+    ownerUid: bigint, dialogId: bigint, userId: bigint, at: bigint, change: (state: ChatAutoState) => V2PresenceTodo,
+  ): Promise<V2PresenceTodo> {
+    if (ownerUid === 0n || dialogId >= 0n || userId <= 0n || userId === ownerUid || at <= 0n || !this.canWrite(ownerUid)) {
+      return NOTHING_TO_DO;
+    }
+    return this.enqueueWrite(ownerUid, NOTHING_TO_DO, async () => {
+      const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+      if (!state) return NOTHING_TO_DO;
+      const todo = change(state);
+      await this.persistAccountLocked(ownerUid);
+      return todo;
+    });
+  }
+
+  private takeOut(ownerUid: bigint, dialogId: bigint, state: ChatAutoState, userId: bigint, at: bigint): boolean {
+    const p = presenceOf(state, userId);
+    const newKey = this.burnTrust(ownerUid, dialogId, state, userId, at);
+    if (at > p.removedAt) p.removedAt = at;
+    const prefix = `${userId}:`;
+    for (const dk of Array.from(state.members)) {
+      if (dk.startsWith(prefix)) state.members.delete(dk);
+    }
+    state.heldKeys = state.heldKeys.filter((h) => h.senderUid !== userId);
+    return newKey;
+  }
+
+  /** Whatever made this person trusted until then does not hold any more, and the key they have goes. */
+  private burnTrust(ownerUid: bigint, dialogId: bigint, state: ChatAutoState, userId: bigint, until: bigint): boolean {
+    const prefix = `${userId}:`;
+    const hadTrust = Array.from(this.computeChatTrust(ownerUid, dialogId)?.trusted ?? []).some((dk) => dk.startsWith(prefix));
+    for (const set of [state.localTrust, state.verified, state.historyOffers]) {
+      for (const dk of Array.from(set)) if (dk.startsWith(prefix)) set.delete(dk);
+    }
+    for (const map of [state.verifiedKeys, state.served]) {
+      for (const dk of Array.from(map.keys())) if (dk.startsWith(prefix)) map.delete(dk);
+    }
+    for (const [vid, v] of Array.from(state.vouches.entries())) {
+      if (v.targetUserId === userId && v.verdict !== VERDICT_REJECT && (state.vouchSentAt.get(vid) ?? v.created) <= until) {
+        state.vouches.delete(vid);
+        state.vouchSentAt.delete(vid);
+      }
+    }
+    if (!hadTrust || this.isV2Chat(ownerUid, dialogId) || this.keyStore.keysForChat(ownerUid, dialogId).length === 0) {
+      return false;
+    }
+    state.rotationDue = true;
+    return true;
+  }
+
+  /** Makes the new key that had to wait until the server said who is in the group. */
+  async rotateIfWaiting(ownerUid: bigint, dialogId: bigint): Promise<void> {
+    const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+    if (!state?.rotationDue || anyInDoubt(state) || this.isV2Chat(ownerUid, dialogId)) return;
+    await this.rotateKey(ownerUid, dialogId);
   }
 
   isUserExcluded(ownerUid: bigint, dialogId: bigint, userId: bigint): bigint | undefined {
-    return this.chats.get(chatMapKey(ownerUid, dialogId))?.excludedUsers.get(userId);
+    const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+    return state && isOut(state, userId) ? state.presence.get(userId)!.removedAt : undefined;
+  }
+
+  /** When they were last said to have left, 0 if never. */
+  leftAt(ownerUid: bigint, dialogId: bigint, userId: bigint): bigint {
+    const p = this.chats.get(chatMapKey(ownerUid, dialogId))?.presence.get(userId);
+    if (!p) return 0n;
+    return p.doubtAt > p.removedAt ? p.doubtAt : p.removedAt;
+  }
+
+  /** People the server has to be asked about. While there are any, nothing is sent and no key is made. */
+  usersInDoubt(ownerUid: bigint, dialogId: bigint): bigint[] {
+    const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+    return state ? Array.from(state.presence.keys()).filter((uid) => isInDoubt(state, uid)) : [];
+  }
+
+  dialogsInDoubt(ownerUid: bigint): bigint[] {
+    const prefix = `${ownerUid}:`;
+    return Array.from(this.chats.entries())
+      .filter(([k, state]) => k.startsWith(prefix) && anyInDoubt(state))
+      .map(([k]) => BigInt(k.slice(prefix.length)));
+  }
+
+  /** Who may say something in this group now, and by which way; the same rules as in SpiderV2Engine. */
+  private gateFor(
+    ownerUid: bigint, dialogId: bigint, state: ChatAutoState, raw: Uint8Array, senderUid: bigint, fromRelay: boolean, date: bigint,
+  ): ControlGate {
+    const type = raw[1];
+    let dk: string;
+    let user: bigint;
+    let ed25519: Uint8Array;
+    let created = 0n;
+    let vouch: VouchPacket | undefined;
+    if (type === TYPE_ANNOUNCE) {
+      const ann = parseAnnounce(raw);
+      if (!ann) return 'open'; // whoever reads it says what is wrong
+      ({ userId: user, ed25519 } = ann.bundle);
+      dk = bundleKey(ann.bundle);
+      created = ann.created;
+    } else if (type === TYPE_KEYS) {
+      const keys = parseKeys(raw, this.identities.get(ownerUid));
+      if (!keys) return 'open';
+      ({ userId: user, ed25519 } = keys.sender);
+      dk = bundleKey(keys.sender);
+    } else if (type === TYPE_VOUCH) {
+      vouch = parseVouch(raw);
+      if (!vouch) return 'open';
+      ({ userId: user, ed25519, created } = vouch);
+      dk = vouchKey(vouch);
+    } else {
+      return 'open';
+    }
+    const id = this.identities.get(ownerUid);
+    const known = this.devices.get(dk);
+    if (user !== senderUid || (id && dk === bundleKey(id.bundle)) || (known && !constantTimeEquals(known.ed25519, ed25519))) {
+      return 'open';
+    }
+    const trust = this.computeChatTrust(ownerUid, dialogId);
+    if (trust?.rejected.has(dk)) return 'open';
+    const sentAt = this.sentAt(fromRelay, date, created);
+    if (isOut(state, user)) {
+      return type === TYPE_ANNOUNCE && sentAt > state.presence.get(user)!.removedAt ? 'wait' : 'shut';
+    }
+    if (isInDoubt(state, user)) return 'wait';
+    if (fromRelay && !trust?.trusted.has(dk)) {
+      // The mailbox does not say who it is from: a device becomes known and trusted only through Telegram
+      return type === TYPE_ANNOUNCE ? 'shut' : 'wait';
+    }
+    if (vouch?.verdict === VERDICT_APPROVE) {
+      if (sentAt <= (state.presence.get(vouch.targetUserId)?.removedAt ?? 0n)) return 'shut';
+      if (isOut(state, vouch.targetUserId) || isInDoubt(state, vouch.targetUserId)) return 'wait';
+    }
+    return 'open';
+  }
+
+  private sentAt(fromRelay: boolean, date: bigint, created: bigint): bigint {
+    const now = this.nowFn();
+    if (!fromRelay && date > 0n) return date;
+    return created > 0n && created < now ? created : now;
   }
 
   /**
@@ -773,6 +972,13 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     this.transport.onStateChanged?.(ownerUid, dialogId);
   }
 
+  /** For the others this device went with its owner: after a return it introduces itself again. */
+  async announceAfterReturn(ownerUid: bigint, dialogId: bigint, joinedAt: bigint): Promise<void> {
+    const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+    if (!state?.enabled || state.announcedAt === 0n || joinedAt <= state.announcedAt || this.isV2Chat(ownerUid, dialogId)) return;
+    await this.announceIfNeeded(ownerUid, dialogId, true);
+  }
+
   async announceIfNeeded(ownerUid: bigint, dialogId: bigint, force = false): Promise<void> {
     if (ownerUid === 0n || !this.canWrite(ownerUid)) return;
     const prepared = await this.enqueueWrite(ownerUid, undefined, async () => {
@@ -809,10 +1015,34 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     wire: string,
     msgDate: bigint,
     editDate = 0n,
+    fromRelay = false,
+    sourceRelayKey?: Uint8Array,
   ): Promise<boolean> {
-    if (ownerUid === 0n || !this.canWrite(ownerUid)) return false;
+    if (!this.canWrite(ownerUid) && fromRelay) throw new Error('this window cannot save key packets');
+    return !(await this.handleControl(ownerUid, dialogId, {
+      senderId: senderUid,
+      wire,
+      messageDate: Number(editDate > msgDate ? editDate : msgDate),
+      fromRelay,
+      sourceRelayKey,
+    }, false)).refused;
+  }
+
+  /** A packet that was held is looked at again. True if it does not wait any more. */
+  async onHeldControl(ownerUid: bigint, dialogId: bigint, held: HeldControl): Promise<boolean> {
+    return !(await this.handleControl(ownerUid, dialogId, held, true)).waits;
+  }
+
+  private async handleControl(
+    ownerUid: bigint,
+    dialogId: bigint,
+    packet: HeldControl,
+    isHeld: boolean,
+  ): Promise<{ refused: boolean; waits: boolean }> {
+    const { senderId: senderUid, wire, fromRelay } = packet;
+    if (ownerUid === 0n || !this.canWrite(ownerUid)) return { refused: true, waits: true };
     const raw = unwrapBytes(wire);
-    if (!raw || raw.length < 2) return false;
+    if (!raw || raw.length < 2) return { refused: true, waits: false };
     const type = raw[1];
     if (
       type === TYPE_KEYS && dialogId < 0n
@@ -825,14 +1055,28 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     const outboundWires: string[] = [];
     const newKeysToNotify: SpiderChatKey[] = [];
     let stateChanged = false;
+    let gate: ControlGate = 'open';
+    let trustGrew = false;
 
     const handled = await this.enqueueWrite(ownerUid, false, async () => {
       const expectedWireChat = wireChatId(ownerUid, dialogId);
-      const effectiveDate = editDate > msgDate ? editDate : msgDate;
+      const effectiveDate = BigInt(packet.messageDate);
       const state = this.getOrCreateChat(ownerUid, dialogId);
-      if (senderUid > 0n && state.excludedUsers.has(senderUid)) {
-        return false;
+      gate = this.gateFor(ownerUid, dialogId, state, raw, senderUid, fromRelay, effectiveDate);
+      if (gate !== 'open') {
+        const old = gate === 'shut' && !fromRelay && type === TYPE_VOUCH ? parseVouch(raw) : undefined;
+        if (old?.verdict === VERDICT_APPROVE && state.vouches.delete(vouchId(old))) {
+          // The mailbox had brought the same and could not tell how old it is
+          state.vouchSentAt.delete(vouchId(old));
+          if (!this.isV2Chat(ownerUid, dialogId) && this.keyStore.keysForChat(ownerUid, dialogId).length > 0) {
+            await this.rotateKeyLocked(ownerUid, dialogId, outboundWires);
+          }
+          await this.persistAccountLocked(ownerUid);
+          stateChanged = true;
+        }
+        return true;
       }
+      const trustedBefore = this.computeChatTrust(ownerUid, dialogId)?.trusted;
 
       if (type === TYPE_ANNOUNCE) {
         const ann = parseAnnounce(raw);
@@ -883,24 +1127,32 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         if (!vouch || vouch.chatId !== expectedWireChat || vouch.userId !== senderUid) {
           return false;
         }
-        if (vouch.verdict === VERDICT_APPROVE && state.excludedUsers.has(vouch.targetUserId)) {
-          return false;
-        }
         const authorKey = vouchKey(vouch);
         const pinnedAuthor = this.devices.get(authorKey);
         if (pinnedAuthor && !constantTimeEquals(pinnedAuthor.ed25519, vouch.ed25519)) {
           return false;
         }
         const vid = vouchId(vouch);
-        if (!state.vouches.has(vid)) {
+        const sentAt = this.sentAt(fromRelay, effectiveDate, vouch.created);
+        const isNew = !state.vouches.has(vid);
+        if (isNew || (!fromRelay && (state.vouchSentAt.get(vid) ?? vouch.created) !== sentAt)) {
+          if (sentAt === vouch.created) state.vouchSentAt.delete(vid);
+          else state.vouchSentAt.set(vid, sentAt);
+          if (!isNew) await this.persistAccountLocked(ownerUid);
+        }
+        if (isNew) {
           if (state.vouches.size >= MAX_VOUCHES) {
             const oldest = state.vouches.keys().next().value;
-            if (oldest) state.vouches.delete(oldest);
+            if (oldest) {
+              state.vouches.delete(oldest);
+              state.vouchSentAt.delete(oldest);
+            }
           }
           state.vouches.set(vid, vouch);
           await this.drainHeldKeysLocked(ownerUid, dialogId, outboundWires, newKeysToNotify);
           await this.persistAccountLocked(ownerUid);
           stateChanged = true;
+          trustGrew = Array.from(this.computeChatTrust(ownerUid, dialogId)?.trusted ?? []).some((dk) => !trustedBefore?.has(dk));
         }
         return true;
       }
@@ -938,11 +1190,17 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         }
         await this.persistAccountLocked(ownerUid);
         stateChanged = true;
+        trustGrew = Array.from(this.computeChatTrust(ownerUid, dialogId)?.trusted ?? []).some((dk) => !trustedBefore?.has(dk));
         return true;
       }
 
       return false;
     });
+
+    if (gate as ControlGate === 'wait' && !isHeld) {
+      const saved = await this.transport.holdControl?.(ownerUid, dialogId, packet);
+      if (!saved && fromRelay) throw new Error('a key packet could not be written down');
+    }
 
     for (const w of outboundWires) {
       await this.transport.sendControlMessage(ownerUid, dialogId, w);
@@ -953,7 +1211,10 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     if (stateChanged) {
       this.transport.onStateChanged?.(ownerUid, dialogId);
     }
-    return handled;
+    if (trustGrew || (gate as ControlGate === 'wait' && !isHeld)) {
+      this.transport.lookAgain?.(ownerUid, dialogId); // what these devices sent waits for that; the server is asked there too
+    }
+    return { refused: !handled, waits: gate as ControlGate === 'wait' };
   }
 
   private pinBundle(bundle: DeviceBundle): boolean {
@@ -994,6 +1255,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     newKeysOut?: SpiderChatKey[],
   ): Promise<boolean> {
     const state = this.getOrCreateChat(ownerUid, dialogId);
+    if (isOut(state, senderUid) || isInDoubt(state, senderUid)) return false;
     const isDm = dialogId > 0n;
     const hasExistingKeys = this.keyStore.keysForChat(ownerUid, dialogId).length > 0;
 
@@ -1114,7 +1376,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     }
 
     const trust = this.computeChatTrust(ownerUid, dialogId);
-    if (!trust || !trust.trusted.has(rk)) {
+    if (!trust || !trust.trusted.has(rk) || isInDoubt(state, recipient.userId)) {
       return; // Never hand out keys to untrusted devices
     }
 
@@ -1309,10 +1571,15 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     const id = await this.ensureIdentityLocked(ownerUid);
     const state = this.chats.get(chatMapKey(ownerUid, dialogId));
     if (!state || !state.enabled) return undefined;
+    if (anyInDoubt(state)) {
+      state.rotationDue = true;
+      return undefined;
+    }
 
     const trust = this.computeChatTrust(ownerUid, dialogId);
     if (!trust) return undefined;
 
+    state.rotationDue = false;
     const now = this.nowFn();
     const newKey = await this.keyStore.generate(ownerUid, dialogId, now);
     const self = bundleKey(id.bundle);
@@ -1332,9 +1599,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     const outboundWires: string[] = [];
     const newKey = await this.enqueueWrite(ownerUid, undefined, async () => {
       const generated = await this.rotateKeyLocked(ownerUid, dialogId, outboundWires);
-      if (generated) {
-        await this.persistAccountLocked(ownerUid);
-      }
+      await this.persistAccountLocked(ownerUid);
       return generated;
     });
     if (!newKey) return undefined;
@@ -1641,7 +1906,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       }
       // Never write rotating v2 X25519/ML-KEM into permanent v1 devices map
       const st = this.getOrCreateChat(ownerUid, dialogId);
-      if (st.excludedUsers.has(userId)) return;
+      if (isOut(st, userId)) return;
       if (existing) {
         st.members.add(dk);
         this.recordFirstSeen(st, dk, this.nowFn());

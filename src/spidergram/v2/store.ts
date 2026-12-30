@@ -97,6 +97,8 @@ export interface V2HeldAdminControl {
   readonly messageDate: number;
   readonly fromRelay: boolean;
   readonly sourceRelayKey?: Uint8Array;
+  /** Server time in seconds when it was put aside. */
+  readonly heldAt?: number;
 }
 
 export interface V2TgPendingKeyPacket {
@@ -1022,7 +1024,7 @@ export class SpiderV2Store implements V2Storage {
       const plain = openStoreBlob(key, 'held_admin', this.ownerUid, be64(dialogId), fromBase64(raw));
       if (!plain) return [];
       const parsed = JSON.parse(new TextDecoder().decode(plain)) as Array<{
-        s: string; w: string; d: number; r: boolean; k?: string;
+        s: string; w: string; d: number; r: boolean; k?: string; h?: number;
       }>;
       if (!Array.isArray(parsed)) return [];
       const out: V2HeldAdminControl[] = [];
@@ -1034,6 +1036,7 @@ export class SpiderV2Store implements V2Storage {
           messageDate: typeof item.d === 'number' ? item.d : 0,
           fromRelay: Boolean(item.r),
           sourceRelayKey: typeof item.k === 'string' && item.k.length > 0 ? fromBase64(item.k) : undefined,
+          heldAt: typeof item.h === 'number' ? item.h : undefined,
         });
       }
       return out;
@@ -1071,6 +1074,7 @@ export class SpiderV2Store implements V2Storage {
       d: it.messageDate,
       r: it.fromRelay,
       k: it.sourceRelayKey ? toBase64(it.sourceRelayKey) : undefined,
+      h: it.heldAt,
     }))));
     const blob = sealStoreBlob(key, 'held_admin', this.ownerUid, be64(dialogId), encoded);
     await this.putMeta(metaKey, toBase64(blob));

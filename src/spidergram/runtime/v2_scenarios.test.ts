@@ -212,6 +212,8 @@ interface PeerNode {
   inbox: Map<string, ApiMessage>;
   sentRaw: Array<{ method: string; params: Record<string, unknown> }>;
   isOnline: boolean;
+  /** What Telegram answers this account to the question who is in a group; no entry = no answer. */
+  membership: Record<string, 'present' | 'absent' | 'nothing'>;
 }
 
 function createNode(
@@ -238,6 +240,7 @@ function createNode(
     inbox: new Map(),
     sentRaw: [],
     isOnline: true,
+    membership: {},
   };
 
   win.registerUpdateEmitter((u: ApiUpdate) => {
@@ -254,6 +257,10 @@ function createNode(
     const params = (args[0] ?? {}) as Record<string, unknown>;
     node.sentRaw.push({ method, params: structuredClone(params) });
     deliverToPeers(node, method, params);
+    if (method === 'checkMembership') {
+      const people = params.people as { id: string }[];
+      return Object.fromEntries(people.filter(({ id }) => node.membership[id]).map(({ id }) => [id, node.membership[id]]));
+    }
     return { id: node.sentRaw.length + 1000 };
   }) as never);
 
@@ -746,16 +753,17 @@ describe('End-to-end Desktop runtime scenarios', () => {
     await sendReal(bob, { chat: aliceChat, text: 'После схождения Б' }, (w) => { nextBob = w; });
     expect(toHex(parseMessageV2(nextAlice)!.epochId)).toBe(toHex(parseMessageV2(nextBob)!.epochId));
   });
-  it('5. updateChatMembers removes kicked user from next v2 epoch so removed peer cannot read new messages', async () => {
+  async function openGroupOfThree() {
     const mailbox = new Mailbox();
     const ALICE = 924_001n;
     const BOB = 924_002n;
     const CAROL = 924_003n;
     const GROUP_ID = -550_002n;
-    const groupChat = makeSuperGroup(GROUP_ID, 'Group Kick Check');
+    const groupChat = makeSuperGroup(GROUP_ID, 'Group Of Three');
     let msgSeq = 500;
 
     const nodes: PeerNode[] = [];
+    const got: Array<{ uid: bigint; msg: ApiMessage }> = [];
     const deliver = (from: PeerNode, method: string, params: Record<string, unknown>) => {
       if (method !== 'sendMessage' || typeof params.text !== 'string') return;
       for (const peer of nodes) {
@@ -764,6 +772,7 @@ describe('End-to-end Desktop runtime scenarios', () => {
           id: ++msgSeq, chatId: groupChat.id, senderId: from.uid.toString(),
           isOutgoing: false, date: now(), content: { text: { text: params.text } },
         };
+        got.push({ uid: peer.uid, msg: incoming });
         peer.win.onWorkerUpdate({ '@type': 'newMessage', chatId: groupChat.id, id: incoming.id, message: incoming });
       }
     };
@@ -796,33 +805,87 @@ describe('End-to-end Desktop runtime scenarios', () => {
     expect(bob.win.v2.hasSendableV2EpochSync(BOB, GROUP_ID)).toBe(true);
     expect(carol.win.v2.hasSendableV2EpochSync(CAROL, GROUP_ID)).toBe(true);
 
-    // Carol is removed via real Telegram worker update
-    alice.win.onWorkerUpdate({
-      '@type': 'updateChatMembers',
-      id: groupChat.id,
-      deletedMemberId: CAROL.toString(),
-    });
-    await vi.advanceTimersByTimeAsync(300);
-
-    let afterKickWire = '';
-    await sendReal(alice, { chat: groupChat, text: 'Только для Алисы и Боба' }, (w) => { afterKickWire = w; });
-
-    // Bob decrypts it; Carol MUST NOT decrypt it
-    const bobMsg: ApiMessage = {
-      id: 5101, chatId: groupChat.id, senderId: ALICE.toString(), isOutgoing: false, date: now(),
-      content: { text: { text: afterKickWire } },
+    const leaves = (at: number) => {
+      alice.win.onWorkerUpdate({
+        '@type': 'newMessage',
+        chatId: groupChat.id,
+        id: ++msgSeq,
+        message: {
+          id: msgSeq, chatId: groupChat.id, senderId: CAROL.toString(), isOutgoing: false, date: at,
+          content: { action: { mediaType: 'action', type: 'chatDeleteUser', userId: CAROL.toString() } },
+        } as ApiMessage,
+      });
     };
-    const carolMsg: ApiMessage = {
-      id: 5101, chatId: groupChat.id, senderId: ALICE.toString(), isOutgoing: false, date: now(),
-      content: { text: { text: afterKickWire } },
-    };
-    bob.win.onWorkerUpdate({ '@type': 'newMessage', chatId: groupChat.id, id: bobMsg.id, message: bobMsg });
-    carol.win.onWorkerUpdate({ '@type': 'newMessage', chatId: groupChat.id, id: carolMsg.id, message: carolMsg });
-    await vi.advanceTimersByTimeAsync(150);
+    const read = (node: PeerNode, text: string) => (
+      got.some(({ uid, msg }) => uid === node.uid && msg.content.text?.text === text)
+    );
+    const asked = () => alice.sentRaw.filter((x) => x.method === 'checkMembership').length;
+    const carolState = () => (
+      alice.win.v2.getDeviceTrustStateSync(ALICE, GROUP_ID, CAROL, carol.win.v2.deviceStateSync(CAROL)!.deviceId)
+    );
+    return { alice, bob, carol, ALICE, CAROL, GROUP_ID, groupChat, carolDev, leaves, read, asked, carolState };
+  }
 
-    expect(bobMsg.content.text?.text).toBe('Только для Алисы и Боба');
-    expect(carolMsg.content.text?.text).not.toBe('Только для Алисы и Боба');
+  it('5. a member who has left does not get the next epoch; the message waits for the answer of the server', async () => {
+    const g = await openGroupOfThree();
+    g.alice.membership[g.CAROL.toString()] = 'absent';
+    g.leaves(now());
+    await vi.advanceTimersByTimeAsync(50);
+
+    const text = 'Только для Алисы и Боба';
+    await expect(sendReal(g.alice, { chat: g.groupChat, text }, () => undefined))
+      .rejects.toMatchObject({ code: 'member_check' });
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(g.carolState()).toBe('excluded');
+    expect(g.read(g.bob, text)).toBe(true);
+    expect(g.read(g.carol, text)).toBe(false);
   });
+
+  it('5a. an old departure in the history changes nothing for a member who is in the group', async () => {
+    const g = await openGroupOfThree();
+    const epoch = g.alice.win.v2.relayBoxesForDialogSync(g.ALICE, g.GROUP_ID)[0].epochHex;
+    g.alice.membership[g.CAROL.toString()] = 'present';
+    g.leaves(now() - 5 * DAY);
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(g.carolState()).toBe('trusted');
+    expect(g.alice.win.v2.relayBoxesForDialogSync(g.ALICE, g.GROUP_ID)[0].epochHex).toBe(epoch);
+    let wire = '';
+    await sendReal(g.alice, { chat: g.groupChat, text: 'Для всех троих' }, (w) => { wire = w; });
+    expect(looksEncrypted(wire)).toBe(true);
+  });
+
+  it('5b. if Telegram does not say who is in the group, the member waits for a new approval', async () => {
+    const g = await openGroupOfThree();
+    g.alice.membership[g.CAROL.toString()] = 'nothing';
+    g.leaves(now() - 5 * DAY);
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(g.carolState()).toBe('pending');
+    expect(g.alice.win.v2.hasSendableV2EpochSync(g.ALICE, g.GROUP_ID)).toBe(true);
+    await g.alice.win.v2.approveDevice(g.ALICE, g.GROUP_ID, g.CAROL, g.carolDev.deviceId, g.carolDev.ed25519Pub);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(g.carolState()).toBe('trusted');
+  });
+
+  it('5c. without an answer nothing is sent and the question is repeated', async () => {
+    const g = await openGroupOfThree();
+    g.leaves(now());
+    await vi.advanceTimersByTimeAsync(3_000);
+    await expect(sendReal(g.alice, { chat: g.groupChat, text: 'Ждёт ответа' }, () => undefined))
+      .rejects.toMatchObject({ code: 'member_check' });
+    const before = g.asked();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(g.asked()).toBeGreaterThan(before);
+    expect(g.read(g.bob, 'Ждёт ответа')).toBe(false);
+
+    g.alice.membership[g.CAROL.toString()] = 'present';
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(g.read(g.bob, 'Ждёт ответа')).toBe(true);
+    expect(g.read(g.carol, 'Ждёт ответа')).toBe(true);
+  });
+
   it('6. forum topics: encrypted topic stays sealed, plain sibling topic strips encrypted quotes, previews/bots stay blocked', async () => {
     const mailbox = new Mailbox();
     const ALICE = 925_001n;

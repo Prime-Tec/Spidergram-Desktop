@@ -85,6 +85,7 @@ import {
   buildInputThemeParams,
   buildInputUser,
   buildMtpMessageEntity,
+  buildMtpPeerId,
   DEFAULT_PRIMITIVES,
   getEntityTypeById,
 } from '../gramjsBuilders';
@@ -1683,6 +1684,82 @@ export async function fetchMember({
     member,
     userStatusesById,
   };
+}
+
+/** The server has understood the question and does not answer it. No connection, "too often" and its own faults are not that. */
+function isRefusal(err: unknown): boolean {
+  return err instanceof RPCError && (err.code === 400 || err.code === 403 || err.code === 406);
+}
+
+/**
+ * Whether these people are in the group now. `nothing`: Telegram does not say it. Those about whom nothing came back
+ * at all (no connection, too many requests) are left out and are to be asked about again.
+ */
+export async function checkMembership({
+  chat, isBasicGroup, people,
+}: {
+  chat: ApiChat;
+  isBasicGroup: boolean;
+  /** `messageId`: the service message about them, for those who are known from nowhere else. */
+  people: { id: string; accessHash?: string; messageId?: number }[];
+}): Promise<Record<string, 'present' | 'absent' | 'nothing'>> {
+  const answers: Record<string, 'present' | 'absent' | 'nothing'> = {};
+  if (isBasicGroup) {
+    try {
+      const result = await invokeRequest(new GramJs.messages.GetFullChat({
+        chatId: buildInputChat(chat.id),
+      }), { shouldThrow: true });
+      if (!result) return answers;
+      const { fullChat } = result;
+      const participants = fullChat instanceof GramJs.ChatFull ? fullChat.participants : undefined;
+      const members = participants instanceof GramJs.ChatParticipants && participants.participants.length
+        ? new Set(participants.participants.map((p) => buildApiPeerId(p.userId, 'user'))) : undefined;
+      people.forEach(({ id }) => {
+        answers[id] = !members ? 'nothing' : members.has(id) ? 'present' : 'absent';
+      });
+    } catch (err) {
+      if (isRefusal(err)) people.forEach(({ id }) => { answers[id] = 'nothing'; });
+    }
+    return answers;
+  }
+
+  const channel = buildInputChannel(chat.id, chat.accessHash);
+  const unsaid: string[] = [];
+  for (const { id, accessHash, messageId } of people) {
+    const participant = accessHash ? buildInputPeer(id, accessHash) : messageId ? new GramJs.InputPeerUserFromMessage({
+      peer: buildInputPeer(chat.id, chat.accessHash),
+      msgId: messageId,
+      userId: buildMtpPeerId(id, 'user'),
+    }) : undefined;
+    if (!participant) continue;
+    try {
+      const result = await invokeRequest(new GramJs.channels.GetParticipant({ channel, participant }), { shouldThrow: true });
+      if (!result) continue;
+      const p = result.participant;
+      // Whoever only may not write is in the group all the same
+      const isGone = p instanceof GramJs.ChannelParticipantLeft
+        || (p instanceof GramJs.ChannelParticipantBanned && (p.left || p.bannedRights.viewMessages));
+      answers[id] = isGone ? 'absent' : 'present';
+    } catch (err) {
+      if (err instanceof RPCError && err.errorMessage === 'USER_NOT_PARTICIPANT') answers[id] = 'absent';
+      else if (isRefusal(err)) unsaid.push(id);
+    }
+  }
+  if (!unsaid.length) return answers;
+
+  // The list of the group is hidden, but its admins are named to everybody
+  try {
+    const result = await invokeRequest(new GramJs.channels.GetParticipants({
+      channel, filter: new GramJs.ChannelParticipantsAdmins(), offset: 0, limit: 100, hash: DEFAULT_PRIMITIVES.BIGINT,
+    }), { shouldThrow: true });
+    if (!result) return answers;
+    const admins = new Set(result instanceof GramJs.channels.ChannelParticipants
+      ? result.participants.map((p) => ('userId' in p ? buildApiPeerId(p.userId, 'user') : '')) : []);
+    unsaid.forEach((id) => { answers[id] = admins.has(id) ? 'present' : 'nothing'; });
+  } catch (err) {
+    if (isRefusal(err)) unsaid.forEach((id) => { answers[id] = 'nothing'; });
+  }
+  return answers;
 }
 
 export async function fetchGroupsForDiscussion() {

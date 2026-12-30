@@ -290,7 +290,9 @@ import {
   type V2BatchRecvItem,
   type V2DecryptedPendingItem,
   type V2HistoryPageResult,
+  V2_MEMBER_CHECK,
   type V2RecvResult,
+  type V2ServerAnswer,
   type V2UpgradeStatus,
   v2FullSafetyCode24,
   v2SafetyCode16,
@@ -472,7 +474,9 @@ export const V2_TEXT_UNAVAILABLE = '🔒 Сообщение недоступно
 export const V2_TEXT_WAITING_KEY = '🔒 Ожидание ключа шифрования…';
 export const V2_TEXT_AUTHOR_UNVERIFIED = '⚠ Автор не подтверждён';
 export const V2_TEXT_KEYS_PENDING = 'Spidergram: обновляем ключ чата, сообщение отправится автоматически через пару секунд';
+export const V2_TEXT_MEMBER_CHECK = 'Spidergram: проверяем, кто сейчас в группе. Сообщение отправится само, как только Telegram ответит';
 export const V2_TEXT_SCHEDULED_TOO_FAR = 'Spidergram: отложенное сообщение дольше 25 дней может не открыться у получателей';
+const ASK_MEMBERS_AGAIN_MS = 20_000;
 /** Frequent changes in the main window are joined into one reread. */
 const STANDBY_RELOAD_DELAY_MS = 50;
 /** Methods that would send the text or other content of a chat to the server unencrypted. */
@@ -659,6 +663,8 @@ export class SpidergramDesktopRuntime {
   private readonly encryptedSupergroupTargets = new Set<string>();
   private readonly pendingSupergroupMigrations = new Map<string, Promise<void>>();
   /** Relay edits received before the original message arrived (keyed by "ownerUid:dialogId:replyWireHex"). */
+  /** When the server was asked who is in a group: `owner:dialog` or `owner:dialog:user`. */
+  private readonly membersAskedAtMs = new Map<string, number>();
   private readonly pendingRelayEdits = new Map<string, Array<{
     ownerUid: bigint;
     dialogId: bigint;
@@ -762,6 +768,10 @@ export class SpidergramDesktopRuntime {
         this.scheduleArchiveBackfill(ownerUid);
         this.notifyUi();
       },
+      holdControl: (ownerUid, dialogId, held) => this.v2.holdControl(ownerUid, dialogId, held),
+      lookAgain: (ownerUid, dialogId) => {
+        void this.v2.lookAgain(ownerUid, dialogId).catch(() => undefined);
+      },
     }, undefined, this.securityPrefs);
     this.auto.setOnMutated(onLocalStoreMutated);
 
@@ -819,6 +829,11 @@ export class SpidergramDesktopRuntime {
         isGroupAdmin: (ownerUid, dialogId, userId) => this.isKnownGroupAdmin(ownerUid, dialogId, userId),
         areGroupAdminsKnown: (ownerUid, dialogId) => this.areGroupAdminsKnown(ownerUid, dialogId),
         refreshGroupAdmins: (ownerUid, dialogId) => this.refreshGroupAdmins(ownerUid, dialogId),
+        askMembers: (ownerUid, dialogId, about) => this.askMembers(ownerUid, dialogId, about),
+        isDialogWaiting: (ownerUid, dialogId) => ownerUid === this.currentUserId && (
+          Boolean(this.pendingV2SendsByDialog.get(dialogId)?.length)
+          || Boolean(this.openWebChatId && safeToSpiderDialogId(this.openWebChatId) === dialogId)
+        ),
         isTelegramConnected: () => this.telegramConnected,
         onSendableEpochReady: (ownerUid, dialogId) => {
           this.later.onKeys();
@@ -4683,7 +4698,7 @@ export class SpidergramDesktopRuntime {
           pre.afterSend?.();
         }
       } catch (err) {
-        if (err instanceof SpiderBlockedSendError && err.code === 'keys_pending') {
+        if (err instanceof SpiderBlockedSendError && (err.code === 'keys_pending' || err.code === V2_MEMBER_CHECK)) {
           // Already re-queued by interceptSendMessage if retries < 3
           continue;
         }
@@ -4731,6 +4746,10 @@ export class SpidergramDesktopRuntime {
       if (ready === 'SENDABLE') {
         return { mode: 'v2', dialogId };
       }
+      if (ready === 'MEMBER_CHECK') {
+        if (argsForRetry) this.queuePendingV2Send(dialogId, argsForRetry, retryCount);
+        throw new SpiderBlockedSendError(V2_MEMBER_CHECK, V2_TEXT_MEMBER_CHECK);
+      }
       if (ready === 'KEYS_PENDING') {
         if (argsForRetry) {
           this.queuePendingV2Send(dialogId, argsForRetry, retryCount);
@@ -4743,6 +4762,10 @@ export class SpidergramDesktopRuntime {
       throw new SpiderBlockedSendError('no_key', 'Spidergram: ключ шифрования для этого чата ещё не получен');
     }
     const v1Key = this.getEffectiveSendingKey(ownerUid, dialogId, topicId);
+    if (v1Key && this.v2.isMemberCheck(ownerUid, dialogId)) {
+      if (argsForRetry) this.queuePendingV2Send(dialogId, argsForRetry, retryCount);
+      throw new SpiderBlockedSendError(V2_MEMBER_CHECK, V2_TEXT_MEMBER_CHECK);
+    }
     if (v1Key) {
       return { mode: 'v1', dialogId, key: v1Key };
     }
@@ -4781,6 +4804,7 @@ export class SpidergramDesktopRuntime {
         opts.isScheduled ? undefined : opts.arcCtx,
       );
       if (!res?.wire) {
+        if (res?.error === V2_MEMBER_CHECK) throw new SpiderBlockedSendError(V2_MEMBER_CHECK, V2_TEXT_MEMBER_CHECK);
         throw new SpiderBlockedSendError('keys_pending', V2_TEXT_KEYS_PENDING);
       }
       return {
@@ -5288,8 +5312,8 @@ export class SpidergramDesktopRuntime {
           const ready = await this.v2.ensureEpochForSend(this.currentUserId, fromDialogId);
           if (ready !== 'SENDABLE') {
             throw new SpiderBlockedSendError(
-              ready === 'KEYS_PENDING' ? 'keys_pending' : 'no_key',
-              ready === 'KEYS_PENDING' ? V2_TEXT_KEYS_PENDING : 'Spidergram: нет ключа исходного чата для защищённой пересылки',
+              ready === 'MEMBER_CHECK' ? V2_MEMBER_CHECK : ready === 'KEYS_PENDING' ? 'keys_pending' : 'no_key',
+              ready === 'MEMBER_CHECK' ? V2_TEXT_MEMBER_CHECK : ready === 'KEYS_PENDING' ? V2_TEXT_KEYS_PENDING : 'Spidergram: нет ключа исходного чата для защищённой пересылки',
             );
           }
           sendTarget = { mode: 'v2', dialogId: fromDialogId };
@@ -7075,8 +7099,8 @@ export class SpidergramDesktopRuntime {
         const ready = await this.v2.ensureEpochForSend(this.currentUserId, dialogId);
         if (ready !== 'SENDABLE') {
           throw new SpiderBlockedSendError(
-            ready === 'KEYS_PENDING' ? 'keys_pending' : 'no_key',
-            ready === 'KEYS_PENDING' ? V2_TEXT_KEYS_PENDING : 'Spidergram: нет ключа чата для правки зашифрованного сообщения',
+            ready === 'MEMBER_CHECK' ? V2_MEMBER_CHECK : ready === 'KEYS_PENDING' ? 'keys_pending' : 'no_key',
+            ready === 'MEMBER_CHECK' ? V2_TEXT_MEMBER_CHECK : ready === 'KEYS_PENDING' ? V2_TEXT_KEYS_PENDING : 'Spidergram: нет ключа чата для правки зашифрованного сообщения',
           );
         }
         sendMode = { mode: 'v2', dialogId };
@@ -7866,17 +7890,6 @@ export class SpidergramDesktopRuntime {
             if (admins) {
               this.recordGroupAdmins(this.currentUserId, dialogId, admins);
             }
-            if (Array.isArray(fullInfo.members) && fullInfo.members.length > 0 && this.v2.isLeader(this.currentUserId)) {
-              const nowSec = this.v2.serverNowSeconds();
-              for (const m of fullInfo.members) {
-                const uid = safeToSpiderDialogId(m.userId);
-                if (uid > 0n && (this.v2.isUserExcludedSync(this.currentUserId, dialogId, uid) !== undefined
-                  || this.auto.isUserExcluded(this.currentUserId, dialogId, uid) !== undefined)) {
-                  void this.v2.onUserRejoined(this.currentUserId, dialogId, uid, nowSec);
-                  void this.auto.onUserRejoined(this.currentUserId, dialogId, uid, BigInt(nowSec));
-                }
-              }
-            }
             if (fullInfo.migratedFrom?.chatId) {
               const fromDialogId = safeToSpiderDialogId(fullInfo.migratedFrom.chatId);
               if (fromDialogId < 0n && fromDialogId !== dialogId) {
@@ -7897,17 +7910,8 @@ export class SpidergramDesktopRuntime {
               if (removedUid > 0n) {
                 if (cached) cached.admins.delete(removedUid);
                 if (removedUid === this.currentUserId) this.knownAdminDialogs.delete(dialogId);
-                const eventSec = this.v2.serverNowSeconds();
-                void this.v2.excludeUser(this.currentUserId, dialogId, removedUid, eventSec);
-                void this.auto.excludeUser(this.currentUserId, dialogId, removedUid, BigInt(eventSec));
-              }
-            }
-            if (update.addedMember?.userId) {
-              const addedUid = safeToSpiderDialogId(update.addedMember.userId);
-              if (addedUid > 0n) {
-                const eventSec = this.v2.serverNowSeconds();
-                void this.v2.onUserRejoined(this.currentUserId, dialogId, addedUid, eventSec);
-                void this.auto.onUserRejoined(this.currentUserId, dialogId, addedUid, BigInt(eventSec));
+                // It has no date and may be old, so the server is asked; the service message says when it was
+                void this.v2.onUserMaybeLeft(this.currentUserId, dialogId, removedUid);
               }
             }
             if (Array.isArray(update.replacedMembers) && cached) {
@@ -8113,22 +8117,19 @@ export class SpidergramDesktopRuntime {
     if (action.type === 'chatDeleteUser' && 'userId' in action && action.userId) {
       const removedUid = safeToSpiderDialogId(action.userId);
       if (removedUid > 0n) {
-        void this.v2.excludeUser(this.currentUserId, dialogId, removedUid, eventSec);
-        void this.auto.excludeUser(this.currentUserId, dialogId, removedUid, BigInt(eventSec));
+        void this.v2.onUserLeft(this.currentUserId, dialogId, removedUid, eventSec, isChatMessageNumber(msg) ? msg.id : 0);
       }
     } else if (action.type === 'chatAddUser' && 'userIds' in action && Array.isArray(action.userIds)) {
       for (const uidStr of action.userIds) {
         const addedUid = safeToSpiderDialogId(uidStr);
         if (addedUid > 0n) {
-          void this.v2.onUserRejoined(this.currentUserId, dialogId, addedUid, eventSec);
-          void this.auto.onUserRejoined(this.currentUserId, dialogId, addedUid, BigInt(eventSec));
+          void this.v2.onUserJoined(this.currentUserId, dialogId, addedUid, eventSec);
         }
       }
     } else if (action.type === 'chatJoinedByLink' || action.type === 'chatJoinedByRequest' || action.type === 'chatJoinedViaCommunity') {
       const joinedUid = msg.senderId ? safeToSpiderDialogId(msg.senderId) : 0n;
       if (joinedUid > 0n) {
-        void this.v2.onUserRejoined(this.currentUserId, dialogId, joinedUid, eventSec);
-        void this.auto.onUserRejoined(this.currentUserId, dialogId, joinedUid, BigInt(eventSec));
+        void this.v2.onUserJoined(this.currentUserId, dialogId, joinedUid, eventSec);
       }
     } else if (action.type === 'chatMigrateTo' && 'channelId' in action && action.channelId) {
       const toDialogId = safeToSpiderDialogId(action.channelId);
@@ -10786,6 +10787,49 @@ export class SpidergramDesktopRuntime {
         }).catch(() => undefined);
       }
     }
+  }
+
+  /** The same question goes to the server at most once in 20 seconds, see `V2ManagerTransport.askMembers`. */
+  private async askMembers(
+    ownerUid: bigint, dialogId: bigint, about: ReadonlyMap<bigint, number>,
+  ): Promise<{ answers: ReadonlyMap<bigint, V2ServerAnswer>; againInMs: number }> {
+    const answers = new Map<bigint, V2ServerAnswer>();
+    const webChatId = this.resolveWebChatId(ownerUid, dialogId);
+    const chat = this.knownPeers.get(webChatId) as ApiChat | undefined;
+    if (ownerUid !== this.currentUserId || !this.rawCallApi || !this.telegramConnected || !chat) {
+      return { answers, againInMs: ASK_MEMBERS_AGAIN_MS };
+    }
+    const isBasicGroup = !isWebChannelChatId(webChatId);
+    let againInMs = 0;
+    const people: { id: string; accessHash?: string; messageId?: number }[] = [];
+    const nowMs = Date.now();
+    const groupWait = (this.membersAskedAtMs.get(`${ownerUid}:${dialogId}`) ?? 0) + ASK_MEMBERS_AGAIN_MS - nowMs;
+    for (const [userId, messageId] of about) {
+      const key = isBasicGroup ? `${ownerUid}:${dialogId}` : `${ownerUid}:${dialogId}:${userId}`;
+      const wait = isBasicGroup ? groupWait : (this.membersAskedAtMs.get(key) ?? 0) + ASK_MEMBERS_AGAIN_MS - nowMs;
+      if (wait > 0) {
+        againInMs = againInMs ? Math.min(againInMs, wait) : wait;
+        continue;
+      }
+      const id = userId.toString();
+      const accessHash = (this.knownPeers.get(id) as ApiUser | undefined)?.accessHash;
+      if (!isBasicGroup && !accessHash && !messageId) {
+        againInMs = againInMs || ASK_MEMBERS_AGAIN_MS;
+        continue;
+      }
+      this.membersAskedAtMs.set(key, nowMs);
+      people.push({ id, accessHash, messageId: messageId || undefined });
+    }
+    if (people.length > 0) {
+      const res = await this.rawCallApi('checkMembership', { chat, isBasicGroup, people }) as
+        Record<string, V2ServerAnswer> | undefined;
+      for (const { id } of people) {
+        const answer = res?.[id];
+        if (answer) answers.set(BigInt(id), answer);
+        else againInMs = againInMs || ASK_MEMBERS_AGAIN_MS;
+      }
+    }
+    return { answers, againInMs };
   }
 
   private async fetchGroupAdmins(dialogId: bigint): Promise<Set<bigint> | undefined> {

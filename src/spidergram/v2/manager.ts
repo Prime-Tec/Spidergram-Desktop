@@ -14,7 +14,9 @@
  */
 import { bytesEqual, fromBase64, fromHex, toBase64, toHex, utf8Encode } from '../core/bytes';
 import { CONTEXT_FORWARD, CONTEXT_MESSAGE, SPIDER_CONTROL, unwrapBytes, wireChatId } from '../core/codec';
-import type { DeviceBundle, DeviceIdentity } from '../core/control';
+import {
+  type DeviceBundle, type DeviceIdentity, parseAnnounce, parseVouch, TYPE_ANNOUNCE, TYPE_VOUCH,
+} from '../core/control';
 import { sha256 } from '../core/crypto';
 import { openHistoryTransfer, type OpenedHistoryTransfer } from '../core/historyTransfer';
 import type { SecureStoreBackend, SpiderKeyStore } from '../core/keys';
@@ -59,9 +61,13 @@ import {
   type V2EpochState,
   type V2PeerDevice,
   type V2RecvResult,
+  type V2PresenceTodo,
   type V2RotateResult,
   type V2SendResult,
+  type V2ServerAnswer,
+  V2_MEMBER_CHECK,
   V2_NOT_SAVED,
+  V2_UNPROVEN,
 } from './engine';
 import { AccountCoreLock, defaultAccountLockProvider, type AccountLockProvider } from './lock';
 import {
@@ -74,6 +80,12 @@ import {
 
 // ---- Protocol runtime bounds (matching Android SpiderV2Manager.java & v2-design.md) -----------
 
+const MAX_HELD_CONTROLS = 64;
+const HELD_CONTROL_KEEP_SEC = 7 * 86400;
+const ASK_WHO_IS_HERE_MS = 30_000;
+const ANNOUNCE_AGAIN_MS = 10 * 60_000;
+/** The service message about a departure, "dialogId:userId" -> its id. */
+const META_LEFT_IN_PREFIX = 'left_in:';
 const UNKNOWN_SEARCH_COOLDOWN_MS = 5 * 60_000;
 const NEED_EPOCH_COOLDOWN_SEC = 3600;
 const CATCHUP_OFFLINE_THRESHOLD_SEC = 3600;
@@ -105,7 +117,7 @@ const MIN_VALID_UNIX = 1_700_000_000;
 const META_CATCHUP_CURSOR_PREFIX = 'catchup_cur:';
 const META_SENDABLE_SEQ_PREFIX = 'v2_sendable_seq:';
 
-export type EpochSendReady = 'SENDABLE' | 'KEYS_PENDING' | 'NO_KEY';
+export type EpochSendReady = 'SENDABLE' | 'KEYS_PENDING' | 'MEMBER_CHECK' | 'NO_KEY';
 export type V2PeerResolveResult = 'OK' | 'TRANSIENT' | 'PERMANENT';
 
 export interface V2RelayBox {
@@ -191,6 +203,15 @@ export interface V2ManagerTransport {
   areGroupAdminsKnown?(ownerUid: bigint, dialogId: bigint): boolean;
   /** Fetches fresh group admin data from Telegram and triggers recheck of held control packets. */
   refreshGroupAdmins?(ownerUid: bigint, dialogId: bigint): Promise<boolean>;
+  /**
+   * Asks Telegram whether these people are in the group (user id -> the service message about them, 0 if unknown).
+   * Those without an answer are left out; `againInMs` tells when to ask about them once more.
+   */
+  askMembers?(
+    ownerUid: bigint, dialogId: bigint, about: ReadonlyMap<bigint, number>,
+  ): Promise<{ answers: ReadonlyMap<bigint, V2ServerAnswer>; againInMs: number }>;
+  /** True while this chat is on the screen or a message waits to be sent to it. */
+  isDialogWaiting?(ownerUid: bigint, dialogId: bigint): boolean;
   /** Checks if MTProto connection is currently ready/connected. */
   isTelegramConnected?(): boolean;
   /** Called whenever a chat gains/confirms a sendable v2 epoch (auto-retry keys_pending & UI refresh). */
@@ -285,6 +306,17 @@ function parseCatchupCursor(raw: string | undefined): CatchupCursor | undefined 
   return undefined;
 }
 
+/** Whom an announcement or an approval is about, 0 for other packets. */
+function subjectOfControl(wire: string): bigint {
+  const raw = unwrapBytes(wire);
+  if (!raw || raw.length < 2) return 0n;
+  if (raw[1] === TYPE_ANNOUNCE_V2) return parseAnnounceV2(wire)?.userId ?? 0n;
+  if (raw[1] === TYPE_VOUCH_V2) return parseVouchV2(wire)?.targetUserId ?? 0n;
+  if (raw[1] === TYPE_ANNOUNCE) return parseAnnounce(raw)?.bundle.userId ?? 0n;
+  if (raw[1] === TYPE_VOUCH) return parseVouch(raw)?.targetUserId ?? 0n;
+  return 0n;
+}
+
 class AccountRuntime {
   readonly store: SpiderV2Store;
   engine: SpiderV2Engine;
@@ -302,6 +334,9 @@ class AccountRuntime {
   /** Per-dialog Telegram channel outbox for key packets awaiting Telegram ack (independent of relay ack, R8). */
   readonly tgPendingKeyPackets = new Map<string, V2TgPendingKeyPacket[]>();
   readonly scheduledEpochRefresh = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Groups the server is asked about: the next time. */
+  readonly askTimers = new Map<bigint, ReturnType<typeof setTimeout>>();
+  readonly announcedAtMs = new Map<bigint, number>();
   readonly lastAutoEpochRefreshFailMs = new Map<string, number>();
   /** Tracks per-dialog syncGeneration for which Phase 1 top sweep has already completed. */
   readonly catchupTopSweptGen = new Map<string, number>();
@@ -992,7 +1027,7 @@ export class SpiderV2Manager {
     if (!rt || rt.forgotten || !rt.initialized) return false;
     const wCid = wireChatId(ownerUid, dialogId);
     const cs = rt.engine.chat(wCid);
-    if (cs.protocolVersion < 2) return false;
+    if (cs.protocolVersion < 2 || rt.engine.usersInDoubt(wCid).length > 0) return false;
     return rt.engine.activeSendEpoch(wCid) !== undefined;
   }
 
@@ -1249,13 +1284,14 @@ export class SpiderV2Manager {
     if (!rt || rt.forgotten || !rt.initialized) return 'unknown';
     const ds = rt.engine.deviceState();
     if (userId === ds.ownerUid && deviceId === ds.deviceId) return 'self';
-    const cs = rt.engine.chat(wireChatId(ownerUid, dialogId));
+    const wCid = wireChatId(ownerUid, dialogId);
+    const cs = rt.engine.chat(wCid);
     if (cs.excludedUsers.has(userId)) return 'excluded';
     const k = `${userId}:${deviceId}`;
     const peer = cs.knownDevices.get(k);
     if (peer) {
       if (peer.rejected) return 'rejected';
-      return peer.trusted ? 'trusted' : 'pending';
+      return peer.trusted && !rt.engine.usersInDoubt(wCid).includes(userId) ? 'trusted' : 'pending';
     }
     const dec = cs.decisions.get(k);
     if (dec && dec.verdict === VERDICT_REJECT) return 'rejected';
@@ -1502,6 +1538,10 @@ export class SpiderV2Manager {
         earlyResult = 'NO_KEY';
         return;
       }
+      if (rt.engine.usersInDoubt(wCid).length > 0) {
+        earlyResult = 'MEMBER_CHECK';
+        return;
+      }
       const active = rt.engine.activeSendEpoch(wCid);
       if (active) {
         earlyResult = 'SENDABLE';
@@ -1525,6 +1565,7 @@ export class SpiderV2Manager {
       }
     });
 
+    if (earlyResult === 'MEMBER_CHECK') void this.askWhoIsHere(rt, dialogId).catch(() => undefined);
     if (earlyResult) return earlyResult;
     if (sendableSeq > 0) {
       await this.notifySendableEpochReady(rt, dialogId, sendableSeq);
@@ -1595,14 +1636,18 @@ export class SpiderV2Manager {
       this.transport.wakeRelay();
     }
     await this.retryPendingOutboxAndMissingEpochs(rt);
-    if (rt.pendingAdminCheckControls.size > 0 && this.transport.refreshGroupAdmins) {
-      for (const dk of Array.from(rt.pendingAdminCheckControls.keys())) {
-        try {
-          void this.transport.refreshGroupAdmins(ownerUid, BigInt(dk)).catch(() => false);
-        } catch {
-          // Ignore malformed key
-        }
-      }
+    const toAsk = new Set<bigint>(this.autoEngine.dialogsInDoubt(ownerUid));
+    for (const wCid of rt.store.listChatIds()) {
+      if (rt.engine.usersInDoubt(wCid).length > 0) toAsk.add(rt.store.resolveDialogIdForWireChat(wCid));
+    }
+    for (const dk of Array.from(rt.pendingAdminCheckControls.keys())) {
+      const heldDialogId = BigInt(dk);
+      toAsk.add(heldDialogId);
+      void this.transport.refreshGroupAdmins?.(ownerUid, heldDialogId).catch(() => false);
+      await this.replayHeld(rt, heldDialogId);
+    }
+    for (const dialogId of toAsk) {
+      void this.askWhoIsHere(rt, dialogId).catch(() => undefined);
     }
     await this.onTelegramSynced(ownerUid);
   }
@@ -2231,7 +2276,9 @@ export class SpiderV2Manager {
       for (const ob of rt.engine.pendingEpochPackets(wCid)) {
         outbox.push({ dialogId, wireChatId: wCid, epochId: ob.epochId, packets: ob.packets });
       }
-      if (!rt.store.getMeta(`ann_v2:${wCid.toString()}`) && this.autoEngine.isAutoEnabled(ownerUid, dialogId)) {
+      const before = rt.announcedAtMs.get(dialogId); // done when Telegram has taken it, see sendAnnounceV2
+      if (!Number(rt.store.getMeta(`ann_v2:${wCid.toString()}`)) && this.autoEngine.isAutoEnabled(ownerUid, dialogId)
+        && (before === undefined || monotonicMs() - before > ANNOUNCE_AGAIN_MS)) {
         needInitialAnnounce = true;
       }
     });
@@ -2245,6 +2292,8 @@ export class SpiderV2Manager {
     if (needInitialAnnounce) {
       await this.sendAnnounceV2(ownerUid, dialogId, false);
     }
+    await this.replayHeld(rt, dialogId);
+    void this.askWhoIsHere(rt, dialogId).catch(() => undefined);
     if (justUpgraded || createdFirst) {
       this.transport.onV2StateChanged?.(ownerUid, dialogId);
     }
@@ -2256,21 +2305,23 @@ export class SpiderV2Manager {
     if (!rt || !rt.isActiveLeader()) return undefined;
     const wCid = wireChatId(ownerUid, dialogId);
     let wire: string | undefined;
-    let preKeyId = 0;
+    const sentAt = this.serverNowSeconds();
     await rt.enqueue(async () => {
       if (!rt.isActiveLeader()) return;
       await rt.store.rememberDialogMapping(wCid, dialogId);
       wire = rt.engine.buildAnnounce(wCid, needEpoch);
-      preKeyId = rt.engine.deviceState().currentPreKeyId;
     });
     if (wire) {
-      const tgSent = await this.transport.sendControlTelegram(ownerUid, dialogId, wire).catch(() => false);
-      const relaySent = Boolean(await this.transport.postControlRelay(ownerUid, dialogId, wire).catch(() => false));
-      if ((tgSent || relaySent) && !needEpoch && preKeyId > 0) {
+      rt.announcedAtMs.set(dialogId, monotonicMs());
+      void Promise.resolve(this.transport.postControlRelay(ownerUid, dialogId, wire)).catch(() => undefined);
+      // Only Telegram says whose device this is, so an announcement that is in the mailbox alone does not count
+      if (await this.transport.sendControlTelegram(ownerUid, dialogId, wire).catch(() => false)) {
         await rt.enqueue(async () => {
           if (!rt.isActiveLeader()) return;
-          await rt.store.putMeta(`ann_v2:${wCid.toString()}`, String(preKeyId));
+          await rt.store.putMeta(`ann_v2:${wCid.toString()}`, String(sentAt));
         });
+      } else {
+        rt.announcedAtMs.delete(dialogId);
       }
     }
     return wire;
@@ -2296,6 +2347,8 @@ export class SpiderV2Manager {
     messageDate: number,
     fromRelay: boolean,
     sourceRelayKey?: Uint8Array,
+    /** Set for a packet that is looked at again: called if it still has to wait. */
+    onWaits?: VoidFunction,
   ): Promise<string | undefined> {
     if (ownerUid === 0n || dialogId === 0n || !wire) return undefined;
     const raw = unwrapBytes(wire);
@@ -2306,6 +2359,7 @@ export class SpiderV2Manager {
     }
     const rt = await this.ensureAccountLoaded(ownerUid);
     if (!rt || !rt.isActiveLeader()) {
+      onWaits?.();
       if (fromRelay) {
         throw new Error('standby window cannot accept relay control');
       }
@@ -2330,14 +2384,17 @@ export class SpiderV2Manager {
     const immediateOutbox: PendingOutboxDispatch[] = [];
     let bufferedKeysToReplay: V2HeldAdminControl[] | undefined;
 
-    const holdForAdminCheck = async () => {
-      const dk = dialogId.toString();
-      const buf = rt.pendingAdminCheckControls.get(dk) ?? [];
-      if (buf.length < 32 && !buf.some((item) => item.wire === wire)) {
-        buf.push({ senderId, wire, messageDate, fromRelay, sourceRelayKey: sourceRelayKey?.slice() });
-        rt.pendingAdminCheckControls.set(dk, buf);
-        await rt.store.saveHeldAdminControls(dialogId, buf);
+    let needAsk = false;
+    let trustChanged = false;
+
+    const hold = async () => {
+      onWaits?.();
+      if (!onWaits && !await this.holdLocked(rt, dialogId, { senderId, wire, messageDate, fromRelay, sourceRelayKey })) {
+        notSaved = true;
       }
+    };
+    const holdForAdminCheck = async () => {
+      await hold();
       needAdminRefresh = true;
     };
 
@@ -2355,12 +2412,19 @@ export class SpiderV2Manager {
           return;
         }
         const epochsBefore = new Set(rt.engine.chat(wCid).epochs.keys());
-        const res = rt.engine.onAnnounceV2(wCid, wire, dm);
+        const res = rt.engine.onAnnounceV2(wCid, wire, dm, { transportSenderUid: senderId, fromRelay, messageDate: BigInt(messageDate) });
         if (res.reason === V2_NOT_SAVED) {
           notSaved = true;
           return;
         }
         await this.flushOrReload(rt);
+        if (res.hold) {
+          await hold();
+          needAsk = true;
+          shown = '🔑 Spidergram: проверяем, в группе ли этот участник';
+          return;
+        }
+        if (res.reason === V2_UNPROVEN) return; // Telegram brings the same and says who it is from
         if (!res.accepted) {
           if (res.reason === 'ed25519_pin_mismatch') {
             shown = '⚠️ Spidergram: у этого устройства сменились ключи, сообщение проигнорировано. Если участник не переустанавливал Spidergram, сверьте коды устройств.';
@@ -2371,6 +2435,7 @@ export class SpiderV2Manager {
           }
           return;
         }
+        trustChanged = true;
         if (this.applyRestoredVerifiedIfMatchedLocked(rt, dialogId, wCid)) {
           await this.flushOrReload(rt);
         }
@@ -2417,6 +2482,8 @@ export class SpiderV2Manager {
           adminsKnown,
           authorIsAdmin,
           targetIsAdmin,
+          fromRelay,
+          messageDate: BigInt(messageDate),
         });
         if (res.reason === V2_NOT_SAVED) {
           notSaved = true;
@@ -2428,6 +2495,12 @@ export class SpiderV2Manager {
           return;
         }
         await this.flushOrReload(rt);
+        if (res.hold) {
+          await hold();
+          needAsk = true;
+          shown = '🔑 Spidergram: служебное сообщение ждёт проверки участника';
+          return;
+        }
         if (!res.accepted) {
           shown = '⚠️ Spidergram: служебное сообщение не прошло проверку подписи и проигнорировано';
           return;
@@ -2439,6 +2512,7 @@ export class SpiderV2Manager {
             epochInstalled = true;
           }
         }
+        trustChanged = true;
         if (v.verdict === VERDICT_REJECT && !rt.engine.canSendV1(wCid)) {
           triggerRotate = true;
         } else {
@@ -2462,6 +2536,7 @@ export class SpiderV2Manager {
           adminsKnown,
           senderIsAdmin,
           hasExternalV1Keys,
+          fromRelay,
         });
         if (res.reason === V2_NOT_SAVED) {
           notSaved = true;
@@ -2473,6 +2548,12 @@ export class SpiderV2Manager {
           return;
         }
         await this.flushOrReload(rt);
+        if (res.hold) {
+          await hold();
+          needAsk = true;
+          shown = '🔑 Spidergram: служебное сообщение ждёт проверки участника';
+          return;
+        }
         if (!res.accepted) {
           shown = '⚠️ Spidergram: служебное сообщение не прошло проверку подписи и проигнорировано';
           return;
@@ -2491,6 +2572,7 @@ export class SpiderV2Manager {
           adminsKnown,
           senderIsAdmin,
           hasExternalV1Keys,
+          fromRelay,
         });
         if (res.reason === V2_NOT_SAVED) {
           notSaved = true;
@@ -2502,6 +2584,12 @@ export class SpiderV2Manager {
           return;
         }
         await this.flushOrReload(rt);
+        if (res.hold) {
+          await hold();
+          needAsk = true;
+          shown = '🔑 Spidergram: служебное сообщение ждёт проверки участника';
+          return;
+        }
         if (res.accepted) {
           this.applyRestoredVerifiedIfMatchedLocked(rt, dialogId, wCid);
           await this.flushOrReload(rt);
@@ -2546,6 +2634,7 @@ export class SpiderV2Manager {
     });
 
     if (notSaved) {
+      onWaits?.();
       if (fromRelay) {
         throw new Error('key packet could not be saved');
       }
@@ -2587,6 +2676,10 @@ export class SpiderV2Manager {
     if (needAdminRefresh && this.transport.refreshGroupAdmins) {
       void this.transport.refreshGroupAdmins(ownerUid, dialogId).catch(() => false);
     }
+    if (!onWaits) {
+      if (needAsk) void this.askWhoIsHere(rt, dialogId).catch(() => undefined);
+      if (trustChanged) await this.replayHeld(rt, dialogId);
+    }
     return shown;
   }
 
@@ -2596,19 +2689,269 @@ export class SpiderV2Manager {
     const rt = this.runtimes.get(ownerUid);
     if (!rt || rt.forgotten || !rt.isActiveLeader()) return;
     if (this.transport.areGroupAdminsKnown && !this.transport.areGroupAdminsKnown(ownerUid, dialogId)) return;
+    await this.replayHeld(rt, dialogId);
+  }
+
+  // ---- Packets that wait: for the admins, for the word of the server or for the trust of their author -----
+
+  /** Caller is in the queue of the account. False if it could not be written down. */
+  private async holdLocked(rt: AccountRuntime, dialogId: bigint, item: V2HeldAdminControl): Promise<boolean> {
     const dk = dialogId.toString();
-    const held = rt.pendingAdminCheckControls.get(dk);
-    if (!held || held.length === 0) return;
-    rt.pendingAdminCheckControls.delete(dk);
+    const now = this.serverNowSeconds();
+    let list = (rt.pendingAdminCheckControls.get(dk) ?? []).filter((x) => now - (x.heldAt ?? now) <= HELD_CONTROL_KEEP_SEC);
+    const same = list.find((x) => x.wire === item.wire);
+    if (same && (item.fromRelay || !same.fromRelay)) return true;
+    list = list.filter((x) => x !== same); // Telegram says more about it than the mailbox did
+    list.push({ ...item, sourceRelayKey: item.sourceRelayKey?.slice(), heldAt: now });
+    while (list.length > MAX_HELD_CONTROLS) {
+      // Whoever sends the most gives way first, so that one person cannot push out what others sent
+      const count = new Map<bigint, number>();
+      for (const x of list) count.set(x.senderId, (count.get(x.senderId) ?? 0) + 1);
+      const most = Array.from(count.entries()).reduce((a, b) => (b[1] > a[1] ? b : a))[0];
+      list.splice(list.findIndex((x) => x.senderId === most), 1);
+    }
+    try {
+      await rt.store.saveHeldAdminControls(dialogId, list);
+    } catch {
+      return false;
+    }
+    rt.pendingAdminCheckControls.set(dk, list);
+    return true;
+  }
+
+  /** A packet of the older key exchange that has to wait. */
+  async holdControl(ownerUid: bigint, dialogId: bigint, item: V2HeldAdminControl): Promise<boolean> {
+    const rt = await this.ensureAccountLoaded(ownerUid);
+    if (!rt || !rt.isActiveLeader()) return false;
+    let saved = false;
+    await rt.enqueue(async () => {
+      saved = rt.isActiveLeader() && await this.holdLocked(rt, dialogId, item);
+    });
+    return saved;
+  }
+
+  /** Something has changed in the older key exchange: what waits is looked at again. */
+  async lookAgain(ownerUid: bigint, dialogId: bigint): Promise<void> {
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || !rt.isActiveLeader()) return;
+    await this.replayHeld(rt, dialogId);
+    await this.askWhoIsHere(rt, dialogId);
+  }
+
+  /** Something has changed (a decision, the list of admins, who is in the group): the waiting packets are looked at again. */
+  private async replayHeld(rt: AccountRuntime, dialogId: bigint): Promise<void> {
+    const dk = dialogId.toString();
+    for (let pass = 0; pass < 4; pass++) {
+      const held = rt.pendingAdminCheckControls.get(dk);
+      if (!held?.length) return;
+      const done = new Set<string>();
+      for (const item of held) {
+        if (!rt.isActiveLeader()) return;
+        let waits = false;
+        const raw = unwrapBytes(item.wire);
+        try {
+          if (raw && raw.length >= 2 && raw[1] !== TYPE_ANNOUNCE_V2 && raw[1] !== TYPE_KEYS_V2 && raw[1] !== TYPE_VOUCH_V2
+            && raw[1] !== TYPE_MEMBERS_V2) {
+            waits = !await this.autoEngine.onHeldControl(rt.ownerUid, dialogId, item);
+          } else {
+            await this.onControlV2(
+              rt.ownerUid, dialogId, item.senderId, item.wire, item.messageDate, item.fromRelay, item.sourceRelayKey,
+              () => {
+                waits = true;
+              },
+            );
+          }
+        } catch {
+          waits = true;
+        }
+        if (!waits) done.add(item.wire);
+      }
+      if (done.size === 0) return;
+      await rt.enqueue(async () => {
+        if (!rt.isActiveLeader()) return;
+        const left = (rt.pendingAdminCheckControls.get(dk) ?? []).filter((x) => !done.has(x.wire));
+        if (left.length > 0) rt.pendingAdminCheckControls.set(dk, left);
+        else rt.pendingAdminCheckControls.delete(dk);
+        await rt.store.saveHeldAdminControls(dialogId, left);
+      });
+    }
+  }
+
+  // ---- Who is in the group --------------------------------------------------------------------
+
+  /** Telegram says that this person left the group or was taken out. */
+  async onUserLeft(ownerUid: bigint, dialogId: bigint, userId: bigint, at: number, msgId = 0): Promise<void> {
+    const rt = await this.presenceRuntime(ownerUid, dialogId, userId, at);
+    if (!rt || userId === ownerUid) return;
+    const v1 = await this.autoEngine.noteLeft(ownerUid, dialogId, userId, BigInt(at));
+    const v2 = await this.changePresence(rt, dialogId, (wCid) => rt.engine.noteLeft(wCid, userId, BigInt(at)));
+    if ((v1.ask || v2.ask) && msgId > 0) {
+      await rt.enqueue(() => rt.store.putMeta(`${META_LEFT_IN_PREFIX}${dialogId}:${userId}`, String(msgId)));
+    }
+    await this.onPresence(rt, dialogId, v1, v2);
+  }
+
+  /** Something other than a dated message says that they left: worth a question if they have anything here to lose. */
+  async onUserMaybeLeft(ownerUid: bigint, dialogId: bigint, userId: bigint): Promise<void> {
+    const now = this.serverNowSeconds();
+    const rt = await this.presenceRuntime(ownerUid, dialogId, userId, now);
+    if (!rt) return;
+    const cs = rt.engine.chat(wireChatId(ownerUid, dialogId));
+    if (Array.from(cs.knownDevices.values()).some((p) => p.userId === userId)
+      || this.autoEngine.listDevices(ownerUid, dialogId).some((d) => d.userId === userId)) {
+      await this.onUserLeft(ownerUid, dialogId, userId, now);
+    }
+  }
+
+  async onUserJoined(ownerUid: bigint, dialogId: bigint, userId: bigint, at: number): Promise<void> {
+    const rt = await this.presenceRuntime(ownerUid, dialogId, userId, at);
+    if (!rt) return;
+    const v1 = await this.autoEngine.noteJoined(ownerUid, dialogId, userId, BigInt(at));
+    const v2 = await this.changePresence(rt, dialogId, (wCid) => rt.engine.noteJoined(wCid, userId, BigInt(at)));
+    if (userId === ownerUid) {
+      // For the others this device went with its owner: it introduces itself again
+      const key = `ann_v2:${wireChatId(ownerUid, dialogId).toString()}`;
+      const told = rt.store.getMeta(key);
+      if (told !== undefined && at > Number(told)) {
+        await rt.enqueue(() => rt.store.putMeta(key, '0'));
+        await this.sendAnnounceV2(ownerUid, dialogId, false);
+      }
+      await this.autoEngine.announceAfterReturn(ownerUid, dialogId, BigInt(at));
+    }
+    await this.onPresence(rt, dialogId, v1, v2);
+  }
+
+  /** Nothing is written down about groups without encryption. */
+  private async presenceRuntime(
+    ownerUid: bigint, dialogId: bigint, userId: bigint, at: number,
+  ): Promise<AccountRuntime | undefined> {
+    if (ownerUid === 0n || dialogId >= 0n || userId <= 0n || at <= 0) return undefined;
+    const rt = await this.ensureAccountLoaded(ownerUid);
+    if (!rt || !rt.isActiveLeader()) return undefined;
+    return rt.store.listChatIds().includes(wireChatId(ownerUid, dialogId)) || this.autoEngine.isAutoEnabled(ownerUid, dialogId)
+      ? rt : undefined;
+  }
+
+  private async changePresence(
+    rt: AccountRuntime, dialogId: bigint, change: (wCid: bigint) => V2PresenceTodo,
+  ): Promise<V2PresenceTodo> {
+    let todo: V2PresenceTodo = { ask: false, newKey: false, cleared: false };
     await rt.enqueue(async () => {
       if (!rt.isActiveLeader()) return;
-      await rt.store.saveHeldAdminControls(dialogId, []);
+      const wCid = wireChatId(rt.ownerUid, dialogId);
+      await rt.store.rememberDialogMapping(wCid, dialogId);
+      todo = change(wCid);
+      await this.flushOrReload(rt);
     });
-    for (const item of held) {
-      await this.onControlV2(
-        ownerUid, dialogId, item.senderId, item.wire, item.messageDate, item.fromRelay, item.sourceRelayKey,
-      );
+    return todo;
+  }
+
+  /** What Telegram has said about a person has changed something. */
+  private async onPresence(rt: AccountRuntime, dialogId: bigint, v1: V2PresenceTodo, v2: V2PresenceTodo): Promise<void> {
+    if (!v1.ask && !v1.newKey && !v1.cleared && !v2.ask && !v2.newKey && !v2.cleared) return;
+    if (v1.cleared || v2.cleared) await this.replayHeld(rt, dialogId);
+    const wCid = wireChatId(rt.ownerUid, dialogId);
+    if (!rt.engine.canSendV1(wCid)) {
+      if (rt.engine.usersInDoubt(wCid).length === 0) {
+        const cs = rt.engine.chat(wCid);
+        const isDue = (v2.newKey || rt.engine.needsNewEpoch(wCid)) && this.hasTrustedV2PeerWithPreKey(cs, rt.ownerUid, false);
+        if (!isDue || !await this.rotateEpoch(rt.ownerUid, dialogId, true)) {
+          const active = rt.engine.activeSendEpoch(wCid);
+          if (active) await this.notifySendableEpochReady(rt, dialogId, active.epochSeq);
+        }
+      }
+    } else if (this.autoEngine.usersInDoubt(rt.ownerUid, dialogId).length === 0) {
+      await this.autoEngine.rotateIfWaiting(rt.ownerUid, dialogId);
+      this.transport.onSendableEpochReady?.(rt.ownerUid, dialogId, 0);
     }
+    this.transport.onV2StateChanged?.(rt.ownerUid, dialogId);
+    if (v1.ask || v2.ask) void this.askWhoIsHere(rt, dialogId).catch(() => undefined);
+  }
+
+  /** People whose departure is to be checked, and those who are out here but have sent something since. */
+  private peopleToAskAbout(rt: AccountRuntime, dialogId: bigint): Set<bigint> {
+    const wCid = wireChatId(rt.ownerUid, dialogId);
+    const out = new Set<bigint>([...this.autoEngine.usersInDoubt(rt.ownerUid, dialogId), ...rt.engine.usersInDoubt(wCid)]);
+    for (const item of rt.pendingAdminCheckControls.get(dialogId.toString()) ?? []) {
+      const userId = subjectOfControl(item.wire);
+      if (userId > 0n && (rt.engine.isUserExcluded(wCid, userId) !== undefined
+        || this.autoEngine.isUserExcluded(rt.ownerUid, dialogId, userId) !== undefined)) {
+        out.add(userId);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * True while nothing is sent to this group because the server has not said yet who is in it. Asks once more.
+   */
+  isMemberCheck(ownerUid: bigint, dialogId: bigint): boolean {
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || dialogId >= 0n) return false;
+    const wCid = wireChatId(ownerUid, dialogId);
+    const people = rt.engine.canSendV1(wCid) ? this.autoEngine.usersInDoubt(ownerUid, dialogId) : rt.engine.usersInDoubt(wCid);
+    if (people.length === 0) return false;
+    if (rt.isActiveLeader()) void this.askWhoIsHere(rt, dialogId).catch(() => undefined);
+    return true;
+  }
+
+  /**
+   * Asks the server about everybody of `peopleToAskAbout`. While somebody is in doubt this is done again and again as long
+   * as the chat is open or a message waits; otherwise when it is opened or Telegram is back.
+   */
+  private async askWhoIsHere(rt: AccountRuntime, dialogId: bigint): Promise<void> {
+    if (dialogId >= 0n || rt.forgotten || !rt.isActiveLeader() || !this.transport.askMembers) return;
+    clearTimeout(rt.askTimers.get(dialogId));
+    rt.askTimers.delete(dialogId);
+    const wCid = wireChatId(rt.ownerUid, dialogId);
+    const askedAt = this.serverNowSeconds();
+    const about = new Map<bigint, number>();
+    let delay = 0;
+    const askIn = (ms: number) => {
+      if (ms > 0 && (delay === 0 || ms < delay)) delay = ms;
+    };
+    for (const userId of this.peopleToAskAbout(rt, dialogId)) {
+      const p = rt.engine.chat(wCid).presence.get(userId);
+      const since = [this.autoEngine.leftAt(rt.ownerUid, dialogId, userId), p?.removedAt ?? 0n, p?.doubtAt ?? 0n]
+        .reduce((a, b) => (b > a ? b : a));
+      if (BigInt(askedAt) <= since) { // an answer of the same second would not tell what came first
+        askIn((Number(since) - askedAt + 1) * 1000);
+      } else {
+        about.set(userId, Number(rt.store.getMeta(`${META_LEFT_IN_PREFIX}${dialogId}:${userId}`)) || 0);
+      }
+    }
+    if (about.size === 0 && delay === 0) return;
+    if (about.size > 0) {
+      const res = await this.transport.askMembers(rt.ownerUid, dialogId, about)
+        .catch(() => ({ answers: new Map<bigint, V2ServerAnswer>(), againInMs: ASK_WHO_IS_HERE_MS }));
+      askIn(res.againInMs);
+      for (const [userId, answer] of res.answers) {
+        await this.onServerSays(rt, dialogId, userId, answer, askedAt);
+      }
+    }
+    if (rt.forgotten || !rt.isActiveLeader() || this.peopleToAskAbout(rt, dialogId).size === 0) return;
+    if (delay === 0) {
+      if (!this.transport.isDialogWaiting?.(rt.ownerUid, dialogId)) return;
+      delay = ASK_WHO_IS_HERE_MS;
+    }
+    clearTimeout(rt.askTimers.get(dialogId));
+    rt.askTimers.set(dialogId, setTimeout(() => {
+      void this.askWhoIsHere(rt, dialogId).catch(() => undefined);
+    }, delay));
+  }
+
+  private async onServerSays(
+    rt: AccountRuntime, dialogId: bigint, userId: bigint, said: V2ServerAnswer, askedAt: number,
+  ): Promise<void> {
+    if (rt.forgotten || !rt.isActiveLeader()) return;
+    const hasWritten = said === 'nothing' && (rt.pendingAdminCheckControls.get(dialogId.toString()) ?? [])
+      .some((x) => !x.fromRelay && x.senderId === userId && subjectOfControl(x.wire) === userId);
+    const answer = hasWritten ? 'nothing_but_wrote' : said;
+    const v1 = await this.autoEngine.onServerSays(rt.ownerUid, dialogId, userId, answer, BigInt(askedAt));
+    const v2 = await this.changePresence(
+      rt, dialogId, (wCid) => rt.engine.onServerSays(wCid, userId, answer, BigInt(askedAt)),
+    );
+    await this.onPresence(rt, dialogId, { ...v1, ask: false }, { ...v2, ask: false });
   }
 
   async rotateEpoch(
@@ -2683,20 +3026,27 @@ export class SpiderV2Manager {
       }
     });
 
-    for (const pkt of packets) {
-      if (!pkt || !rt.isActiveLeader()) continue;
-
-      // 1. Backup channel: returns true ONLY on real HTTP 200 (never on local queue write!)
-      const relayDelivered = await this.transport.postControlRelayDurable(
-        rt.ownerUid, dialogId, pkt, extraRelayKeys, epHex,
-      ).catch(() => false);
-      if (relayDelivered) {
-        await this.confirmSingleEpochPacket(rt, dialogId, wCid, epCopy, pkt);
+    // Neither channel waits for the other: one of them may hang for a long time
+    const overRelay = async () => {
+      for (const pkt of packets) {
+        if (!pkt || !rt.isActiveLeader()) continue;
+        // Returns true ONLY on real HTTP 200 (never on local queue write!)
+        const relayDelivered = await this.transport.postControlRelayDurable(
+          rt.ownerUid, dialogId, pkt, extraRelayKeys, epHex,
+        ).catch(() => false);
+        if (relayDelivered) {
+          await this.confirmSingleEpochPacket(rt, dialogId, wCid, epCopy, pkt);
+        }
       }
-
-      // 2. Telegram channel: tracked independently via tgPendingKeyPackets until real Telegram ack
-      await this.trySendSingleEpochPacketTelegram(rt, dialogId, wCid, epCopy, pkt);
-    }
+    };
+    const overTelegram = async () => {
+      for (const pkt of packets) {
+        if (!pkt || !rt.isActiveLeader()) continue;
+        // Tracked independently via tgPendingKeyPackets until real Telegram ack
+        await this.trySendSingleEpochPacketTelegram(rt, dialogId, wCid, epCopy, pkt);
+      }
+    };
+    await Promise.all([overRelay(), overTelegram()]);
   }
 
   private async trySendSingleEpochPacketTelegram(
@@ -2842,12 +3192,15 @@ export class SpiderV2Manager {
       await this.notifySendableEpochReady(rt, dialogId, sendableSeq);
     }
     if (vouchWire) {
-      await this.transport.sendControlTelegram(ownerUid, dialogId, vouchWire).catch(() => false);
-      await this.transport.postControlRelay(ownerUid, dialogId, vouchWire).catch(() => undefined);
+      await Promise.all([
+        this.transport.sendControlTelegram(ownerUid, dialogId, vouchWire).catch(() => false),
+        this.transport.postControlRelay(ownerUid, dialogId, vouchWire).catch(() => undefined),
+      ]);
     }
     if (onV2) {
       await this.rotateEpoch(ownerUid, dialogId, true);
     }
+    await this.replayHeld(rt, dialogId);
     return true;
   }
 
@@ -2899,8 +3252,10 @@ export class SpiderV2Manager {
 
     if (!saved) return false;
     if (vouchWire) {
-      await this.transport.sendControlTelegram(ownerUid, dialogId, vouchWire).catch(() => false);
-      await this.transport.postControlRelay(ownerUid, dialogId, vouchWire).catch(() => undefined);
+      await Promise.all([
+        this.transport.sendControlTelegram(ownerUid, dialogId, vouchWire).catch(() => false),
+        this.transport.postControlRelay(ownerUid, dialogId, vouchWire).catch(() => undefined),
+      ]);
     }
     if (immediateOutbox.length > 0) {
       for (const d of immediateOutbox) {
@@ -2918,53 +3273,6 @@ export class SpiderV2Manager {
     const ed = this.getPinnedEd25519Sync(ownerUid, dialogId, userId, deviceId);
     if (!ed) return false;
     return this.rejectDevice(ownerUid, dialogId, userId, deviceId, ed, false);
-  }
-
-  async removeUserDevices(ownerUid: bigint, dialogId: bigint, removedUserId: bigint, eventDateSec?: number): Promise<void> {
-    await this.excludeUser(ownerUid, dialogId, removedUserId, eventDateSec);
-  }
-
-  async excludeUser(ownerUid: bigint, dialogId: bigint, excludedUserId: bigint, eventDateSec?: number): Promise<void> {
-    if (ownerUid === 0n || dialogId >= 0n || excludedUserId <= 0n || excludedUserId === ownerUid) return;
-    const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || !rt.isActiveLeader()) return;
-    const wCid = wireChatId(ownerUid, dialogId);
-    let needRotate = false;
-    let onV2 = false;
-
-    await rt.enqueue(async () => {
-      if (!rt.isActiveLeader()) return;
-      await rt.store.rememberDialogMapping(wCid, dialogId);
-      const cs = rt.engine.chat(wCid);
-      const hadDevices = Array.from(cs.knownDevices.values()).some((p) => p.userId === excludedUserId);
-      const activeBefore = rt.engine.activeSendEpoch(wCid);
-      const inActive = Boolean(activeBefore?.members.some((m) => m.userId === excludedUserId));
-      const at = eventDateSec && eventDateSec > 0 ? BigInt(eventDateSec) : BigInt(this.serverNowSeconds());
-      if (rt.engine.excludeUser(wCid, excludedUserId, at)) {
-        await this.flushOrReload(rt);
-      }
-      onV2 = !rt.engine.canSendV1(wCid);
-      needRotate = onV2 && (hadDevices || inActive);
-    });
-
-    if (needRotate) {
-      await this.rotateEpoch(ownerUid, dialogId, true);
-    }
-    this.transport.onV2StateChanged?.(ownerUid, dialogId);
-  }
-
-  async onUserRejoined(ownerUid: bigint, dialogId: bigint, userId: bigint, eventDateSec?: number): Promise<void> {
-    if (ownerUid === 0n || dialogId >= 0n || userId <= 0n) return;
-    const rt = await this.ensureAccountLoaded(ownerUid);
-    if (!rt || !rt.isActiveLeader()) return;
-    const wCid = wireChatId(ownerUid, dialogId);
-    await rt.enqueue(async () => {
-      if (!rt.isActiveLeader()) return;
-      const at = eventDateSec && eventDateSec > 0 ? BigInt(eventDateSec) : BigInt(this.serverNowSeconds());
-      if (rt.engine.onUserRejoined(wCid, userId, at)) {
-        await this.flushOrReload(rt);
-      }
-    });
   }
 
   isUserExcludedSync(ownerUid: bigint, dialogId: bigint, userId: bigint): bigint | undefined {
@@ -3827,6 +4135,8 @@ export class SpiderV2Manager {
     rt.store.markForgotten();
     for (const timer of rt.scheduledEpochRefresh.values()) clearTimeout(timer);
     rt.scheduledEpochRefresh.clear();
+    for (const timer of rt.askTimers.values()) clearTimeout(timer);
+    rt.askTimers.clear();
     if (rt.catchupRetryTimer !== undefined) {
       clearTimeout(rt.catchupRetryTimer);
       rt.catchupRetryTimer = undefined;

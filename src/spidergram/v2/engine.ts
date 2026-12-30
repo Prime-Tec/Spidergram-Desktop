@@ -137,7 +137,9 @@ const KIND_DEVICE = 1;
 const KIND_CHAT = 2;
 const KIND_PREKEY = 3;
 const TAIL_MAGIC_0 = 0x54; // 'T'
-const TAIL_MAGIC_1 = 0x31; // '1'
+const TAIL_MAGIC_1 = 0x32; // '2'
+/** The same tail without `sentAt` of a decision and `doubtAt` of a person. */
+const TAIL_MAGIC_1_OLD = 0x31; // '1'
 
 // ---- Unified transactional storage & archive interfaces ---------------------------------------
 
@@ -281,9 +283,53 @@ export interface V2DeviceDecision {
   readonly deviceId: bigint;
   verdict: number;
   decidedAt: bigint;
+  /** When it was sent as far as this device can tell: that, and not the clock of its author, is compared with a departure. */
+  sentAt: bigint;
   local: boolean;
   targetIdentityHash: Uint8Array;
 }
+
+/**
+ * What Telegram has said about a person of a group: the last departure that is certain, the last time they were certainly
+ * in it, and a departure read somewhere (in old history, too) that the server has to be asked about. Server times, 0 if none.
+ */
+export interface V2Presence {
+  removedAt: bigint;
+  joinedAt: bigint;
+  doubtAt: bigint;
+}
+
+/** What `noteLeft`, `noteJoined` and `onServerSays` ask for. */
+export interface V2PresenceTodo {
+  /** The server has to be asked whether they are in the group. */
+  readonly ask: boolean;
+  /** Somebody who was in the group is out: the chat needs a new key. */
+  readonly newKey: boolean;
+  /** Nothing stands in the way of this person any more: what waited for that is looked at again. */
+  readonly cleared: boolean;
+}
+
+export interface V2AnnounceContext {
+  readonly transportSenderUid?: bigint;
+  /** It came through the mailbox: whoever has its keys can write any name there. */
+  readonly fromRelay?: boolean;
+  /** The date of the message in Telegram, 0 if there is none. */
+  readonly messageDate?: bigint;
+}
+
+/** The server is being asked whether somebody is still in the group. */
+export const V2_MEMBER_CHECK = 'member_check';
+/** A new device in the mailbox: only its copy in Telegram says whose it is. */
+export const V2_UNPROVEN = 'unproven';
+/**
+ * What the server says about a person. `nothing`: it does not tell (the list of the group is hidden), so they are trusted again
+ * only when somebody approves them. `nothing_but_wrote`: the same, but since the departure Telegram has brought an
+ * announcement of theirs.
+ */
+export type V2ServerAnswer = 'present' | 'absent' | 'nothing' | 'nothing_but_wrote';
+const MAX_JOINS_PER_CHAT = 256;
+const NOTHING_TO_DO: V2PresenceTodo = { ask: false, newKey: false, cleared: false };
+const ASK_ONLY: V2PresenceTodo = { ask: true, newKey: false, cleared: false };
 
 export interface V2HeldKeyEntry {
   readonly wire: string;
@@ -294,9 +340,12 @@ export interface V2HeldKeyEntry {
   readonly dmPeerUid: bigint;
   readonly senderIsAdmin: boolean;
   readonly members?: V2Member[];
+  readonly fromRelay?: boolean;
 }
 
 export interface V2VouchContext {
+  readonly fromRelay?: boolean;
+  readonly messageDate?: bigint;
   readonly transportSenderUid?: bigint;
   readonly isDm?: boolean;
   readonly dmPeerUid?: bigint;
@@ -306,6 +355,7 @@ export interface V2VouchContext {
 }
 
 export interface V2KeysContext {
+  readonly fromRelay?: boolean;
   readonly transportSenderUid?: bigint;
   readonly isDm?: boolean;
   readonly dmPeerUid?: bigint;
@@ -315,6 +365,7 @@ export interface V2KeysContext {
 }
 
 export interface V2MembersContext {
+  readonly fromRelay?: boolean;
   readonly transportSenderUid?: bigint;
   readonly isDm?: boolean;
   readonly dmPeerUid?: bigint;
@@ -337,9 +388,9 @@ export interface V2ChatState {
   rotationTimestamps: bigint[];
   readonly knownDevices: Map<string, V2PeerDevice>;
   readonly decisions: Map<string, V2DeviceDecision>;
+  readonly presence: Map<bigint, V2Presence>;
+  /** Who is out according to `presence`, with the time of the departure; kept in step by `refreshOut`. */
   readonly excludedUsers: Map<bigint, bigint>;
-  readonly lastRemovedAt: Map<bigint, bigint>;
-  readonly lastJoinedAt: Map<bigint, bigint>;
   readonly heldKeys: V2HeldKeyEntry[];
   readonly pendingMembers: Map<string, V2Member[]>;
   readonly pendingMembersAt: Map<string, bigint>;
@@ -354,6 +405,16 @@ export interface V2ControlResult {
   readonly needRotation: boolean;
   readonly preKeyExpired: boolean;
   readonly epochId?: Uint8Array;
+  /** Nothing is wrong with the packet, but it has to wait on disk: for the server, the list of admins or a decision. */
+  readonly hold?: boolean;
+}
+
+function controlRefused(reason: string, epochId?: Uint8Array): V2ControlResult {
+  return { accepted: false, reason, needRotation: false, preKeyExpired: false, epochId };
+}
+
+function controlWaits(reason: string, epochId?: Uint8Array): V2ControlResult {
+  return { accepted: false, reason, needRotation: false, preKeyExpired: false, epochId, hold: true };
 }
 
 export interface V2RotateResult {
@@ -877,8 +938,7 @@ export class SpiderV2Engine {
       knownDevices: new Map(),
       decisions: new Map(),
       excludedUsers: new Map(),
-      lastRemovedAt: new Map(),
-      lastJoinedAt: new Map(),
+      presence: new Map(),
       heldKeys: [],
       pendingMembers: new Map(),
       pendingMembersAt: new Map(),
@@ -912,6 +972,7 @@ export class SpiderV2Engine {
           deviceId: p.deviceId,
           verdict: VERDICT_REJECT,
           decidedAt: p.rejectedAt,
+          sentAt: p.rejectedAt,
           local: true,
           targetIdentityHash: v2IdentityHash(p.userId, p.deviceId, p.ed25519Pub),
         });
@@ -949,6 +1010,7 @@ export class SpiderV2Engine {
     }
     if (existingPeers) {
       for (const p of existingPeers) {
+        if (st.excludedUsers.has(p.userId)) continue;
         const pk = `${p.userId}:${p.deviceId}`;
         const cur = st.knownDevices.get(pk);
         if (!cur) {
@@ -1012,12 +1074,12 @@ export class SpiderV2Engine {
       }
       return;
     }
-    if (!ed25519Pub || ed25519Pub.length !== ED25519_PUBLIC_BYTES) return;
+    if (!ed25519Pub || ed25519Pub.length !== ED25519_PUBLIC_BYTES || st.excludedUsers.has(userId)) return;
     st.knownDevices.set(k, {
       userId,
       deviceId,
       ed25519Pub: ed25519Pub.slice(),
-      trusted: trusted && !st.confirmNewDevices,
+      trusted: trusted && !st.confirmNewDevices && st.protocolVersion < 2,
       rejected: false,
       rejectedAt: 0n,
       verified: false,
@@ -1098,7 +1160,7 @@ export class SpiderV2Engine {
 
   // ---- Control handlers -----------------------------------------------------------------------
 
-  onAnnounceV2(chatId: bigint, wire: string, autoTrust: boolean): V2ControlResult {
+  onAnnounceV2(chatId: bigint, wire: string, isDm: boolean, ctx: V2AnnounceContext = {}): V2ControlResult {
     const d = this.ensureInitialized();
     const ann = parseAnnounceV2(wire);
     if (!ann || ann.chatId !== chatId) {
@@ -1108,15 +1170,20 @@ export class SpiderV2Engine {
       return { accepted: true, reason: 'self', needRotation: false, preKeyExpired: false };
     }
     const st = this.chat(chatId);
-    const exAt = st.excludedUsers.get(ann.userId);
-    if (exAt !== undefined) {
-      if (ann.created > exAt) {
-        return { accepted: false, reason: 'held_excluded_newer', needRotation: false, preKeyExpired: false };
-      }
-      return { accepted: false, reason: 'sender_excluded', needRotation: false, preKeyExpired: false };
-    }
     const now = this.clock();
     const k = `${ann.userId}:${ann.deviceId}`;
+    const exAt = st.excludedUsers.get(ann.userId);
+    if (exAt !== undefined) {
+      // Telegram's word that they are back may still be on its way.
+      return sentAtOf(ctx, ann.created, now) > exAt ? controlWaits('sender_excluded') : controlRefused('sender_excluded');
+    }
+    const seen = st.knownDevices.get(k);
+    if (inDoubt(st, ann.userId) && !seen?.rejected) return controlWaits(V2_MEMBER_CHECK);
+    if (ctx.fromRelay && !seen?.trusted && !seen?.rejected) {
+      // Nothing is changed by it, or its copy in Telegram could not say who the device is any more.
+      return controlRefused(V2_UNPROVEN);
+    }
+    const autoTrust = isDm && provenBy(ctx, ann.userId);
     const annIdHash = v2IdentityHash(ann.userId, ann.deviceId, ann.ed25519Pub);
     const dec = st.decisions.get(k);
     const decMatches = Boolean(dec && bytesEqual(dec.targetIdentityHash, annIdHash));
@@ -1259,18 +1326,12 @@ export class SpiderV2Engine {
     if (st.excludedUsers.has(v.userId)) {
       return { accepted: false, reason: 'author_excluded', needRotation: false, preKeyExpired: false };
     }
-    // Excluded target cannot be approved (reject is still recorded so returning user keeps rejection)
-    if (st.excludedUsers.has(v.targetUserId) && v.verdict === VERDICT_APPROVE) {
-      return { accepted: false, reason: 'target_excluded', needRotation: false, preKeyExpired: false };
-    }
-    // Approvals created at or before a prior removal of the target expire permanently
-    const targetLastRemoved = st.lastRemovedAt.get(v.targetUserId);
-    if (targetLastRemoved !== undefined && v.verdict === VERDICT_APPROVE && v.created <= targetLastRemoved) {
-      return { accepted: false, reason: 'stale_pre_removal_approval', needRotation: false, preKeyExpired: false };
-    }
 
     // 3. Author MUST be a known, trusted, non-rejected device with matching pinned Ed25519 key (no exceptions)
     const sender = st.knownDevices.get(`${v.userId}:${v.deviceId}`);
+    if (sender?.rejected) return controlRefused('untrusted_voucher');
+    if (inDoubt(st, v.userId)) return controlWaits(V2_MEMBER_CHECK);
+    if (ctx.fromRelay && !sender?.trusted) return controlWaits('held_untrusted_sender');
     if (!sender || !bytesEqual(sender.ed25519Pub, v.ed25519Pub) || !sender.trusted || sender.rejected) {
       return { accepted: false, reason: 'untrusted_voucher', needRotation: false, preKeyExpired: false };
     }
@@ -1289,7 +1350,7 @@ export class SpiderV2Engine {
     if (!isDm && ctx.adminsKnown === false) {
       const needsAdminRole = v.verdict === VERDICT_APPROVE || v.targetUserId !== v.userId;
       if (needsAdminRole) {
-        return { accepted: false, reason: 'need_admin_role', needRotation: false, preKeyExpired: false };
+        return controlWaits('need_admin_role');
       }
     }
     const notOlderThanAuthor = !target || target.firstSeenAt >= sender.firstSeenAt;
@@ -1329,6 +1390,25 @@ export class SpiderV2Engine {
     }
 
     const prev = st.decisions.get(tk);
+    const approves = v.verdict === VERDICT_APPROVE;
+    const sentAt = sentAtOf(ctx, v.created, now);
+    const sameAgain = Boolean(prev && !ctx.fromRelay && !prev.local && prev.decidedAt === v.created && prev.verdict === v.verdict
+      && bytesEqual(prev.targetIdentityHash, v.targetIdentityHash));
+    if (approves && sentAt <= (st.presence.get(v.targetUserId)?.removedAt ?? 0n)) {
+      if (!sameAgain) return controlRefused('stale_pre_removal_approval');
+      // The mailbox could not tell how old it is
+      st.decisions.delete(tk);
+      const lost = Boolean(target?.trusted);
+      if (target) target.trusted = false;
+      if (!this.saveChat(st, 'vouch_burnt', 'FULL')) return controlRefused(V2_NOT_SAVED);
+      return { accepted: true, reason: 'stale_pre_removal_approval', needRotation: lost, preKeyExpired: false };
+    }
+    if (approves && st.excludedUsers.has(v.targetUserId)) return controlWaits('target_excluded');
+    if (approves && inDoubt(st, v.targetUserId)) return controlWaits(V2_MEMBER_CHECK);
+    if (sameAgain && prev!.sentAt !== sentAt) {
+      prev!.sentAt = sentAt;
+      if (!this.saveChat(st, 'vouch_date', 'NORMAL')) return controlRefused(V2_NOT_SAVED);
+    }
     if (prev && prev.local && prev.verdict === VERDICT_REJECT && v.verdict === VERDICT_APPROVE) {
       return { accepted: false, reason: 'local_reject_overrides', needRotation: false, preKeyExpired: false };
     }
@@ -1349,6 +1429,7 @@ export class SpiderV2Engine {
       deviceId: v.targetDeviceId,
       verdict: v.verdict,
       decidedAt: v.created,
+      sentAt,
       local: keepLocalReject,
       targetIdentityHash: v.targetIdentityHash.slice(),
     });
@@ -1408,6 +1489,7 @@ export class SpiderV2Engine {
       deviceId,
       verdict: VERDICT_APPROVE,
       decidedAt: now,
+      sentAt: now,
       local: true,
       targetIdentityHash: v2IdentityHash(userId, deviceId, p.ed25519Pub),
     });
@@ -1451,6 +1533,7 @@ export class SpiderV2Engine {
       deviceId,
       verdict: VERDICT_REJECT,
       decidedAt: now,
+      sentAt: now,
       local: true,
       targetIdentityHash: v2IdentityHash(userId, deviceId, p.ed25519Pub),
     });
@@ -1471,64 +1554,111 @@ export class SpiderV2Engine {
     ]);
   }
 
-  /** Records a permanent exclusion trace for a removed/left group participant and drops its devices. */
-  excludeUser(chatId: bigint, userId: bigint, excludedAt?: bigint): boolean {
+  /**
+   * Telegram says this person left the group or was taken out at that time. The message may be old and the one about their
+   * return not read yet, so nothing is taken from them before the server has answered, see `onServerSays`.
+   */
+  noteLeft(chatId: bigint, userId: bigint, at: bigint): V2PresenceTodo {
     const d = this.ensureInitialized();
-    if (userId <= 0n || userId === d.ownerUid) return false;
+    if (userId <= 0n || userId === d.ownerUid || at <= 0n) return NOTHING_TO_DO;
     const st = this.chat(chatId);
-    const at = excludedAt !== undefined && excludedAt > 0n ? excludedAt : this.clock();
-    const prevRem = st.lastRemovedAt.get(userId);
-    const nextRem = prevRem !== undefined && prevRem > at ? prevRem : at;
-    st.lastRemovedAt.set(userId, nextRem);
-
-    // If a strictly newer rejoin event was already processed, this older historical removal does not exclude the user
-    const prevJoin = st.lastJoinedAt.get(userId);
-    if (prevJoin !== undefined && prevJoin >= at) {
-      return this.commitOrClearChat(chatId, 'exclude_user_historical', 'NORMAL', [
-        { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
-      ]);
+    const cur = st.presence.get(userId);
+    if (cur && (at < cur.joinedAt || at <= cur.removedAt || at <= cur.doubtAt)) return isDoubtful(cur) ? ASK_ONLY : NOTHING_TO_DO;
+    const p = presenceOf(st, userId);
+    let todo: V2PresenceTodo;
+    if (at === p.joinedAt) { // which was first cannot be told
+      p.doubtAt = 0n;
+      todo = { ask: true, newKey: takeOut(st, userId, p, at), cleared: false };
+    } else if (hasSomethingOf(st, userId)) {
+      p.doubtAt = at;
+      todo = ASK_ONLY;
+    } else {
+      takeOut(st, userId, p, at); // there is nothing to lose
+      todo = NOTHING_TO_DO;
     }
-
-    const prev = st.excludedUsers.get(userId);
-    const nextAt = prev !== undefined && prev > at ? prev : at;
-    st.excludedUsers.set(userId, nextAt);
-
-    for (const [k, p] of Array.from(st.knownDevices.entries())) {
-      if (p.userId === userId) st.knownDevices.delete(k);
-    }
-    for (let i = st.heldKeys.length - 1; i >= 0; i--) {
-      if (st.heldKeys[i].senderUserId === userId) st.heldKeys.splice(i, 1);
-    }
-    // Non-reject decisions made before or at exclusion expire with the removed device; rejections stay
-    for (const [k, dec] of Array.from(st.decisions.entries())) {
-      if (dec.userId === userId && dec.verdict !== VERDICT_REJECT && dec.decidedAt <= nextAt) {
-        st.decisions.delete(k);
-      }
-    }
-    return this.commitOrClearChat(chatId, 'exclude_user', 'NORMAL', [
-      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
-    ]);
+    return this.saveChat(st, 'user_left', 'FULL') ? todo : ASK_ONLY;
   }
 
-  /** Clears an exclusion trace ONLY on a fresh rejoin event strictly newer than the exclusion timestamp. */
-  onUserRejoined(chatId: bigint, userId: bigint, joinedAt?: bigint): boolean {
+  /** Telegram says this person joined at that time. */
+  noteJoined(chatId: bigint, userId: bigint, at: bigint): V2PresenceTodo {
+    if (userId <= 0n || at <= 0n) return NOTHING_TO_DO;
     const st = this.chat(chatId);
-    const at = joinedAt !== undefined && joinedAt > 0n ? joinedAt : this.clock();
-    const prevJoin = st.lastJoinedAt.get(userId);
-    let changed = false;
-    if (prevJoin === undefined || at > prevJoin) {
-      st.lastJoinedAt.set(userId, at);
-      changed = true;
+    const p = presenceOf(st, userId);
+    if (at <= p.joinedAt) return NOTHING_TO_DO;
+    const stood = isOut(p) || isDoubtful(p);
+    p.joinedAt = at;
+    let ask = false;
+    let newKey = false;
+    if (p.doubtAt === at) { // which was first cannot be told
+      p.doubtAt = 0n;
+      newKey = takeOut(st, userId, p, at);
+      ask = true;
+    } else if (p.doubtAt < at) {
+      p.doubtAt = 0n;
     }
-    const prev = st.excludedUsers.get(userId);
-    if (prev !== undefined) {
-      if (at <= prev) return false;
-      st.excludedUsers.delete(userId);
-      changed = true;
+    refreshOut(st, userId);
+    trimJoins(st, userId);
+    const saved = this.saveChat(st, 'user_joined', 'NORMAL');
+    return { ask, newKey, cleared: saved && stood && !isOut(p) && !isDoubtful(p) };
+  }
+
+  /**
+   * The answer of the server to the question whether this person is in the group. What counts is when it was asked: an
+   * answer that was on its way when they left says nothing.
+   */
+  onServerSays(chatId: bigint, userId: bigint, answer: V2ServerAnswer, askedAt: bigint): V2PresenceTodo {
+    const d = this.ensureInitialized();
+    if (userId <= 0n || userId === d.ownerUid || askedAt <= 0n) return NOTHING_TO_DO;
+    const st = this.chat(chatId);
+    const p = st.presence.get(userId);
+    if (!p || (!isOut(p) && !isDoubtful(p))) return NOTHING_TO_DO;
+    if (askedAt <= p.removedAt || askedAt <= p.doubtAt) return ASK_ONLY;
+    let newKey = false;
+    if (answer === 'present') {
+      if (askedAt > p.joinedAt) p.joinedAt = askedAt;
+      p.doubtAt = 0n;
+      refreshOut(st, userId);
+    } else if (answer === 'nothing_but_wrote' || (answer === 'nothing' && isDoubtful(p))) {
+      const at = p.doubtAt > p.removedAt ? p.doubtAt : p.removedAt;
+      p.removedAt = at;
+      p.joinedAt = at + 1n;
+      p.doubtAt = 0n;
+      refreshOut(st, userId);
+      newKey = dropTrust(st, userId, at);
+    } else if (isDoubtful(p)) {
+      const at = p.doubtAt;
+      p.doubtAt = 0n;
+      newKey = takeOut(st, userId, p, at);
+    } else {
+      return NOTHING_TO_DO;
     }
-    if (!changed) return false;
-    return this.commitOrClearChat(chatId, 'user_rejoined', 'NORMAL', [
-      { type: 'saveChatMeta', chatId, data: encodeChatState(st) },
+    return this.saveChat(st, 'server_says', 'FULL') ? { ask: false, newKey, cleared: true } : ASK_ONLY;
+  }
+
+  /** People the server has to be asked about. While there are any, nothing is sent and no key is made. */
+  usersInDoubt(chatId: bigint): bigint[] {
+    return usersInDoubt(this.chat(chatId));
+  }
+
+  /** True if somebody who may read this chat has no key for sending: a new one is due. */
+  needsNewEpoch(chatId: bigint): boolean {
+    const d = this.ensureInitialized();
+    const st = this.chat(chatId);
+    if (st.protocolVersion < 2) return false;
+    const now = this.clock();
+    let others = false;
+    let missing = false;
+    for (const p of st.knownDevices.values()) {
+      if (!p.trusted || p.rejected || p.highestPreKeyId <= 0 || !p.x25519Pub) continue;
+      if (p.userId !== d.ownerUid) others = true;
+      if (!this.isInActiveEpoch(st, p.userId, p.deviceId, now)) missing = true;
+    }
+    return others && missing;
+  }
+
+  private saveChat(st: V2ChatState, label: string, durability: 'NORMAL' | 'FULL'): boolean {
+    return this.commitOrClearChat(st.chatId, label, durability, [
+      { type: 'saveChatMeta', chatId: st.chatId, data: encodeChatState(st) },
     ]);
   }
 
@@ -1552,23 +1682,15 @@ export class SpiderV2Engine {
     if (newCs.v2UpgradedAt === 0n) newCs.v2UpgradedAt = now;
     newCs.confirmNewDevices = newCs.confirmNewDevices || oldCs.confirmNewDevices;
 
-    // 1. Merge exclusion traces (strictest)
-    for (const [uid, exAt] of oldCs.excludedUsers.entries()) {
-      const curEx = newCs.excludedUsers.get(uid);
-      if (curEx === undefined || exAt > curEx) {
-        newCs.excludedUsers.set(uid, exAt);
-      }
-      for (const [k, p] of Array.from(newCs.knownDevices.entries())) {
-        if (p.userId === uid) newCs.knownDevices.delete(k);
-      }
-    }
-    for (const [uid, remAt] of oldCs.lastRemovedAt.entries()) {
-      const curRem = newCs.lastRemovedAt.get(uid);
-      if (curRem === undefined || remAt > curRem) newCs.lastRemovedAt.set(uid, remAt);
-    }
-    for (const [uid, joinAt] of oldCs.lastJoinedAt.entries()) {
-      const curJoin = newCs.lastJoinedAt.get(uid);
-      if (curJoin === undefined || joinAt > curJoin) newCs.lastJoinedAt.set(uid, joinAt);
+    // 1. Merge what Telegram said about people: the later of each
+    for (const [uid, old] of oldCs.presence.entries()) {
+      const p = presenceOf(newCs, uid);
+      if (old.joinedAt > p.joinedAt) p.joinedAt = old.joinedAt;
+      if (old.removedAt > p.removedAt) p.removedAt = old.removedAt;
+      if (old.doubtAt > p.doubtAt) p.doubtAt = old.doubtAt;
+      if (!isDoubtful(p)) p.doubtAt = 0n;
+      if (isOut(p)) takeOut(newCs, uid, p, p.removedAt);
+      else refreshOut(newCs, uid);
     }
 
     // 2. Merge decisions (stricter / local reject wins)
@@ -1581,6 +1703,7 @@ export class SpiderV2Engine {
           deviceId: dec.deviceId,
           verdict: dec.verdict,
           decidedAt: dec.decidedAt,
+          sentAt: dec.sentAt,
           local: dec.local,
           targetIdentityHash: dec.targetIdentityHash.slice(),
         });
@@ -1592,6 +1715,7 @@ export class SpiderV2Engine {
           deviceId: dec.deviceId,
           verdict: dec.verdict,
           decidedAt: dec.decidedAt > cur.decidedAt ? dec.decidedAt : cur.decidedAt,
+          sentAt: dec.sentAt > cur.sentAt ? dec.sentAt : cur.sentAt,
           local: cur.local || dec.local,
           targetIdentityHash: dec.targetIdentityHash.slice(),
         });
@@ -1601,6 +1725,7 @@ export class SpiderV2Engine {
           deviceId: dec.deviceId,
           verdict: dec.verdict,
           decidedAt: dec.decidedAt,
+          sentAt: dec.sentAt > cur.sentAt ? dec.sentAt : cur.sentAt,
           local: cur.local || dec.local,
           targetIdentityHash: dec.targetIdentityHash.slice(),
         });
@@ -1649,6 +1774,16 @@ export class SpiderV2Engine {
           cur.mlkemPub = oldP.mlkemPub.slice();
         }
       }
+    }
+
+    // A rejection holds for the device whichever of the two groups it was known in
+    for (const [k, p] of newCs.knownDevices.entries()) {
+      const dec = newCs.decisions.get(k);
+      if (p.rejected || !dec || dec.verdict !== VERDICT_REJECT) continue;
+      if (!bytesEqual(dec.targetIdentityHash, v2IdentityHash(p.userId, p.deviceId, p.ed25519Pub))) continue;
+      p.trusted = false;
+      p.rejected = true;
+      p.rejectedAt = dec.decidedAt;
     }
 
     // 4. Write migratedTo marker and copied new group state in ONE atomic transaction
@@ -1702,7 +1837,9 @@ export class SpiderV2Engine {
       if ((sender && sender.rejected) || (decMatches && dec!.verdict === VERDICT_REJECT)) {
         return { accepted: false, reason: 'sender_rejected', needRotation: false, preKeyExpired: false };
       }
+      if (inDoubt(st, pkt.senderUserId)) return controlWaits(V2_MEMBER_CHECK, pkt.epochId);
       const isTrusted = Boolean((sender && sender.trusted && !sender.rejected) || (decMatches && dec!.verdict === VERDICT_APPROVE));
+      if (ctx?.fromRelay && !sender?.trusted) return controlWaits('held_untrusted_sender', pkt.epochId);
       if (!isTrusted) {
         const hasAnyChatKey = st.legacyV1Keys.size > 0 || Boolean(ctx?.hasExternalV1Keys)
           || st.epochs.size > 0 || st.seenEpochIds.size > 0 || st.maxEpochSeq > 0;
@@ -1714,7 +1851,7 @@ export class SpiderV2Engine {
           }
         } else {
           if (ctx?.adminsKnown === false && !hasAnyChatKey && !st.confirmNewDevices) {
-            return { accepted: false, reason: 'need_admin_role', needRotation: false, preKeyExpired: false };
+            return controlWaits('need_admin_role');
           }
           const allowedFirstAdmin = Boolean(ctx?.senderIsAdmin) && !hasAnyChatKey && !st.confirmNewDevices;
           if (!allowedFirstAdmin) {
@@ -1767,6 +1904,9 @@ export class SpiderV2Engine {
     }
     const now = this.clock();
     st.rotationTimestamps = st.rotationTimestamps.filter((ts) => now - ts <= 86400n);
+    if (usersInDoubt(st).length > 0) {
+      return { ok: false, reason: V2_MEMBER_CHECK, epochSeq: 0, packets: [], skippedDevicesWithoutPreKey: [] };
+    }
     if (!bypassRateLimit && st.rotationTimestamps.length >= MAX_ROTATIONS_PER_DAY) {
       return { ok: false, reason: 'rate_limited', epochSeq: 0, packets: [], skippedDevicesWithoutPreKey: [] };
     }
@@ -1934,6 +2074,10 @@ export class SpiderV2Engine {
         pkt.epochSecretForMe?.fill(0);
         return { accepted: false, reason: 'sender_rejected', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
       }
+      if (inDoubt(st, pkt.senderUserId)) {
+        pkt.epochSecretForMe?.fill(0);
+        return controlWaits(V2_MEMBER_CHECK, pkt.epochId);
+      }
     }
 
     const epHex = toHex(pkt.epochId);
@@ -2004,7 +2148,8 @@ export class SpiderV2Engine {
 
     const creatorWasPreviouslyTrusted = isSelfSender
       || Boolean(senderPeer && senderPeer.trusted && !senderPeer.rejected);
-    const hasApprovedDecision = Boolean(senderDecMatches && senderDec!.verdict === VERDICT_APPROVE);
+    // The mailbox does not say who a packet is from: a device that is not trusted yet does not become trusted by it
+    const hasApprovedDecision = !ctx.fromRelay && Boolean(senderDecMatches && senderDec!.verdict === VERDICT_APPROVE);
     const hadLegacyV1 = st.legacyV1Keys.size > 0 || Boolean(ctx.hasExternalV1Keys);
     const hasAnyChatKey = hadLegacyV1 || st.epochs.size > 0 || st.seenEpochIds.size > 0 || st.maxEpochSeq > 0;
     let hadOtherTrustedBefore = false;
@@ -2016,7 +2161,7 @@ export class SpiderV2Engine {
     }
 
     // Decide whether admin role is required before accepting/holding in a group
-    if (!isDm && ctx.adminsKnown === false) {
+    if (!isDm && ctx.adminsKnown === false && (creatorWasPreviouslyTrusted || !ctx.fromRelay)) {
       const needsFirstJoinAdminCheck = !creatorWasPreviouslyTrusted && !hasApprovedDecision
         && !hasAnyChatKey && !st.confirmNewDevices;
       let hasUnknownForeignMember = false;
@@ -2035,17 +2180,17 @@ export class SpiderV2Engine {
       }
       if (needsFirstJoinAdminCheck || hasUnknownForeignMember) {
         pkt.epochSecretForMe.fill(0);
-        return { accepted: false, reason: 'need_admin_role', needRotation: false, preKeyExpired: false, epochId: pkt.epochId };
+        return controlWaits('need_admin_role', pkt.epochId);
       }
     }
 
     // Decide whether the sender is trusted to install this epoch immediately, or must be held pending approval
     let creatorAutoTrusted = false;
-    if (!creatorWasPreviouslyTrusted) {
+    if (!creatorWasPreviouslyTrusted && !ctx.fromRelay) {
       if (hasApprovedDecision) {
         creatorAutoTrusted = true;
       } else if (isDm) {
-        creatorAutoTrusted = !st.confirmNewDevices;
+        creatorAutoTrusted = !st.confirmNewDevices && provenBy(ctx, pkt.senderUserId);
       } else {
         // Group: unknown/pending admin device accepted without prompt ONLY on first join (no v1/v2 keys yet)
         creatorAutoTrusted = Boolean(ctx.senderIsAdmin) && !hasAnyChatKey && !st.confirmNewDevices;
@@ -2055,7 +2200,9 @@ export class SpiderV2Engine {
     if (!creatorWasPreviouslyTrusted && !creatorAutoTrusted) {
       // Register sender as pending (if not already known) and hold the KEYS_V2 packet until approved
       pkt.epochSecretForMe.fill(0);
-      if (!senderPeer) {
+      if (ctx.fromRelay) {
+        // Nothing is changed by it: the device itself is known only from Telegram
+      } else if (!senderPeer) {
         st.knownDevices.set(sk, {
           userId: pkt.senderUserId,
           deviceId: pkt.senderDeviceId,
@@ -2093,6 +2240,7 @@ export class SpiderV2Engine {
           isDm,
           dmPeerUid: ctx.dmPeerUid ?? 0n,
           senderIsAdmin: Boolean(ctx.senderIsAdmin),
+          fromRelay: Boolean(ctx.fromRelay),
           members: pkt.inlineMembers ? undefined : members.map((m) => ({
             userId: m.userId,
             deviceId: m.deviceId,
@@ -2278,6 +2426,7 @@ export class SpiderV2Engine {
           isDm: h.isDm,
           dmPeerUid: h.dmPeerUid > 0n ? h.dmPeerUid : undefined,
           senderIsAdmin: h.senderIsAdmin,
+          fromRelay: h.fromRelay,
         },
         h.members,
         false,
@@ -2308,6 +2457,7 @@ export class SpiderV2Engine {
     if (st.protocolVersion < 2) {
       return sendFail('chat_not_on_v2', false);
     }
+    if (usersInDoubt(st).length > 0) return sendFail(V2_MEMBER_CHECK, false);
     const now = this.clock();
     scrubExpiredServiceKeys(st, now);
     let ep = this.selectSendEpoch(st, now, true);
@@ -3523,6 +3673,124 @@ function scrubExpiredServiceKeys(st: V2ChatState, now: bigint): boolean {
   return changed;
 }
 
+function isOut(p: V2Presence): boolean {
+  return p.removedAt > 0n && p.removedAt >= p.joinedAt;
+}
+
+function isDoubtful(p: V2Presence): boolean {
+  return p.doubtAt > p.removedAt && p.doubtAt > p.joinedAt;
+}
+
+function inDoubt(st: V2ChatState, userId: bigint): boolean {
+  const p = st.presence.get(userId);
+  return Boolean(p && isDoubtful(p));
+}
+
+function usersInDoubt(st: V2ChatState): bigint[] {
+  const out: bigint[] = [];
+  for (const [uid, p] of st.presence.entries()) {
+    if (isDoubtful(p)) out.push(uid);
+  }
+  return out;
+}
+
+function presenceOf(st: V2ChatState, userId: bigint): V2Presence {
+  let p = st.presence.get(userId);
+  if (!p) {
+    p = { removedAt: 0n, joinedAt: 0n, doubtAt: 0n };
+    st.presence.set(userId, p);
+  }
+  return p;
+}
+
+function refreshOut(st: V2ChatState, userId: bigint): void {
+  const p = st.presence.get(userId);
+  if (p && isOut(p)) st.excludedUsers.set(userId, p.removedAt);
+  else st.excludedUsers.delete(userId);
+}
+
+function hasSomethingOf(st: V2ChatState, userId: bigint): boolean {
+  for (const p of st.knownDevices.values()) {
+    if (p.userId === userId) return true;
+  }
+  for (const d of st.decisions.values()) {
+    if (d.userId === userId && d.verdict !== VERDICT_REJECT) return true;
+  }
+  return false;
+}
+
+/** Their devices go, and nothing of theirs is accepted until they join again. True if a device went. */
+function takeOut(st: V2ChatState, userId: bigint, p: V2Presence, at: bigint): boolean {
+  if (at > p.removedAt) p.removedAt = at;
+  refreshOut(st, userId);
+  if (!isOut(p)) return false;
+  let gone = false;
+  for (const [k, dev] of Array.from(st.knownDevices.entries())) {
+    if (dev.userId !== userId) continue;
+    const dec = st.decisions.get(k);
+    if (dev.rejected && dec?.verdict !== VERDICT_REJECT) {
+      st.decisions.set(k, {
+        userId,
+        deviceId: dev.deviceId,
+        verdict: VERDICT_REJECT,
+        decidedAt: dev.rejectedAt,
+        sentAt: dev.rejectedAt,
+        local: false,
+        targetIdentityHash: v2IdentityHash(dev.userId, dev.deviceId, dev.ed25519Pub),
+      });
+    }
+    st.knownDevices.delete(k);
+    gone = true;
+  }
+  for (let i = st.heldKeys.length - 1; i >= 0; i--) {
+    if (st.heldKeys[i].senderUserId === userId) st.heldKeys.splice(i, 1);
+  }
+  burnApprovals(st, userId, p.removedAt);
+  return gone;
+}
+
+/** Whatever made this person trusted until then does not hold any more; the devices stay and wait. True if one was trusted. */
+function dropTrust(st: V2ChatState, userId: bigint, at: bigint): boolean {
+  let lost = false;
+  for (const p of st.knownDevices.values()) {
+    if (p.userId !== userId) continue;
+    if (p.trusted) lost = true;
+    p.trusted = false;
+    p.verified = false;
+  }
+  burnApprovals(st, userId, at);
+  return lost;
+}
+
+function burnApprovals(st: V2ChatState, userId: bigint, at: bigint): void {
+  for (const [k, dec] of Array.from(st.decisions.entries())) {
+    if (dec.userId === userId && dec.verdict !== VERDICT_REJECT && dec.sentAt <= at) st.decisions.delete(k);
+  }
+}
+
+/** Who only joined and never left is of no use for long; what is known of a departure is never forgotten. */
+function trimJoins(st: V2ChatState, keep: bigint): void {
+  let n = 0;
+  let oldest: bigint | undefined;
+  for (const [uid, p] of st.presence.entries()) {
+    if (p.removedAt !== 0n || p.doubtAt !== 0n || hasSomethingOf(st, uid)) continue;
+    n++;
+    if (uid !== keep && (oldest === undefined || p.joinedAt < st.presence.get(oldest)!.joinedAt)) oldest = uid;
+  }
+  if (n > MAX_JOINS_PER_CHAT && oldest !== undefined) st.presence.delete(oldest);
+}
+
+/** When a packet was sent: the date of Telegram, or what its author says, but not later than now. */
+function sentAtOf(ctx: V2AnnounceContext, created: bigint, now: bigint): bigint {
+  if (!ctx.fromRelay && ctx.messageDate !== undefined && ctx.messageDate > 0n) return ctx.messageDate;
+  return created < now ? created : now;
+}
+
+/** Telegram itself says that this person has sent it. */
+function provenBy(ctx: V2AnnounceContext, userId: bigint): boolean {
+  return !ctx.fromRelay && (ctx.transportSenderUid === undefined || ctx.transportSenderUid === userId);
+}
+
 function isEpochSendable(
   st: V2ChatState,
   ep: V2EpochState,
@@ -3848,16 +4116,12 @@ export function encodeChatState(st: V2ChatState): Uint8Array {
   const decs = Array.from(st.decisions.values()).sort((a, b) => (
     toHex(a.targetIdentityHash).localeCompare(toHex(b.targetIdentityHash))
   ));
-  const presenceUids = new Set<bigint>();
-  for (const uid of st.excludedUsers.keys()) presenceUids.add(uid);
-  for (const uid of st.lastRemovedAt.keys()) presenceUids.add(uid);
-  for (const uid of st.lastJoinedAt.keys()) presenceUids.add(uid);
-  const people = Array.from(presenceUids).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const people = Array.from(st.presence.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const pms = Array.from(st.pendingMembersAt.entries()).sort((a, b) => a[0].localeCompare(b[0]));
 
   const wTail = new BeWriter(
-    2 + 4 + decs.length * (32 + 8 + 8 + 1 + 1 + 8)
-    + 4 + people.length * 24
+    2 + 4 + decs.length * (32 + 8 + 8 + 1 + 1 + 8 + 8)
+    + 4 + people.length * 32
     + 8
     + 4 + pms.length * (MEMBERS_HASH_BYTES + 8),
   );
@@ -3867,15 +4131,12 @@ export function encodeChatState(st: V2ChatState): Uint8Array {
     wTail.putBytes(dec.targetIdentityHash)
       .putInt64(dec.userId).putInt64(dec.deviceId)
       .putByte(dec.verdict).putByte(dec.local ? 1 : 0)
-      .putInt64(dec.decidedAt);
+      .putInt64(dec.decidedAt).putInt64(dec.sentAt);
   }
   wTail.putInt32(people.length);
   for (const uid of people) {
-    const exAt = st.excludedUsers.get(uid) ?? 0n;
-    const remAt = st.lastRemovedAt.get(uid) ?? 0n;
-    const removedAt = exAt > remAt ? exAt : remAt;
-    const joinedAt = st.lastJoinedAt.get(uid) ?? 0n;
-    wTail.putInt64(uid).putInt64(removedAt).putInt64(joinedAt);
+    const p = st.presence.get(uid)!;
+    wTail.putInt64(uid).putInt64(p.removedAt).putInt64(p.joinedAt).putInt64(p.doubtAt);
   }
   wTail.putInt64(st.migratedToChatId);
   wTail.putInt32(pms.length);
@@ -3892,7 +4153,7 @@ export function encodeChatState(st: V2ChatState): Uint8Array {
       const hw = new BeWriter(4 + wb.length + 8 + 8 + 8 + 1 + 8 + 2 + mc * (16 + ED25519_PUBLIC_BYTES));
       hw.putInt32(wb.length).putBytes(wb)
         .putInt64(hk.senderUserId).putInt64(hk.senderDeviceId).putInt64(hk.receivedAt)
-        .putByte((hk.isDm ? 1 : 0) | (hk.senderIsAdmin ? 2 : 0))
+        .putByte((hk.isDm ? 1 : 0) | (hk.senderIsAdmin ? 2 : 0) | (hk.fromRelay ? 4 : 0))
         .putInt64(hk.dmPeerUid)
         .putByte((mc >>> 8) & 0xff).putByte(mc & 0xff);
       if (hk.members) {
@@ -3940,8 +4201,7 @@ export function decodeChatState(raw: Uint8Array): V2ChatState | undefined {
     knownDevices: new Map(),
     decisions: new Map(),
     excludedUsers: new Map(),
-    lastRemovedAt: new Map(),
-    lastJoinedAt: new Map(),
+    presence: new Map(),
     heldKeys: [],
     pendingMembers: new Map(),
     pendingMembersAt: new Map(),
@@ -4071,7 +4331,8 @@ export function decodeChatState(raw: Uint8Array): V2ChatState | undefined {
   if (r.remaining >= 2) {
     const t0 = r.getByte();
     const t1 = r.getByte();
-    if (t0 === TAIL_MAGIC_0 && t1 === TAIL_MAGIC_1) {
+    if (t0 === TAIL_MAGIC_0 && (t1 === TAIL_MAGIC_1 || t1 === TAIL_MAGIC_1_OLD)) {
+      const older = t1 === TAIL_MAGIC_1_OLD;
       st.hasTrustTail = true;
       try {
         if (r.remaining >= 4) {
@@ -4083,11 +4344,13 @@ export function decodeChatState(raw: Uint8Array): V2ChatState | undefined {
             const verdict = r.getByte();
             const flags = r.getByte();
             const decidedAt = r.getInt64();
+            const sentAt = older ? decidedAt : r.getInt64();
             st.decisions.set(`${uid}:${did}`, {
               userId: uid,
               deviceId: did,
               verdict,
               decidedAt,
+              sentAt,
               local: (flags & 1) !== 0,
               targetIdentityHash: hash,
             });
@@ -4099,9 +4362,9 @@ export function decodeChatState(raw: Uint8Array): V2ChatState | undefined {
             const uid = r.getInt64();
             const removedAt = r.getInt64();
             const joinedAt = r.getInt64();
-            if (removedAt > 0n) st.lastRemovedAt.set(uid, removedAt);
-            if (joinedAt > 0n) st.lastJoinedAt.set(uid, joinedAt);
-            if (removedAt > 0n && removedAt > joinedAt) st.excludedUsers.set(uid, removedAt);
+            const doubtAt = older ? 0n : r.getInt64();
+            st.presence.set(uid, { removedAt, joinedAt, doubtAt });
+            refreshOut(st, uid);
           }
         }
         if (r.remaining >= 8) {
@@ -4139,6 +4402,7 @@ export function decodeChatState(raw: Uint8Array): V2ChatState | undefined {
                 receivedAt: recvAt,
                 isDm: (hFlags & 1) !== 0,
                 senderIsAdmin: (hFlags & 2) !== 0,
+                fromRelay: (hFlags & 4) !== 0,
                 dmPeerUid,
                 members: hMembers,
               });
