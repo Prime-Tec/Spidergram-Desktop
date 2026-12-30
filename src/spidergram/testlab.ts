@@ -1,5 +1,5 @@
 /**
- * The build for the test bench (SPIDER_TESTLAB=1, branch test-lab only): Telegram's test servers, the mailbox
+ * The build for the test bench (SPIDER_TESTLAB=1, branch test-lab-2 only): Telegram's test servers, the mailbox
  * server of the bench, no updates. The places that hold an address compare the variable themselves, so that
  * the bundler drops the branch that is not used; scripts/testlab/guard.mjs looks whether it did.
  */

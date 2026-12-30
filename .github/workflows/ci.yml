@@ -5,7 +5,7 @@ on:
     branches:
       - master
       - 'spider-*'
-      - test-lab
+      - test-lab-2
   pull_request:
   workflow_dispatch:
 
@@ -96,7 +96,7 @@ jobs:
         if: env.HAS_API_CREDS == 'true'
         run: npm ci --no-audit --no-fund
 
-      # Branch test-lab: the build for the test bench. Nothing of it is uploaded, and it is never released.
+      # Branch test-lab-2: the build for the test bench. Nothing of it is uploaded, and it is never released.
       - name: Build for the test bench
         if: env.HAS_API_CREDS == 'true'
         env:
