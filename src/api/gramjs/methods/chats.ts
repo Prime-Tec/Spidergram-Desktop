@@ -1740,7 +1740,30 @@ export async function checkMembership({
       const isGone = p instanceof GramJs.ChannelParticipantLeft
         || (p instanceof GramJs.ChannelParticipantBanned && (p.left || p.bannedRights.viewMessages));
       answers[id] = isGone ? 'absent' : 'present';
+      if (import.meta.env.TG_SPIDER_TESTLAB === '1') {
+        const pRec = p as unknown as Record<string, unknown>;
+        const rights = pRec.bannedRights as { viewMessages?: boolean } | undefined;
+        // eslint-disable-next-line no-console
+        console.info('[SpiderLab] channels.GetParticipant OK', JSON.stringify({
+          chatId: chat.id,
+          userId: id,
+          className: p?.className,
+          left: 'left' in pRec ? pRec.left : undefined,
+          viewMessages: rights?.viewMessages,
+          answer: answers[id],
+        }));
+      }
     } catch (err) {
+      if (import.meta.env.TG_SPIDER_TESTLAB === '1') {
+        // eslint-disable-next-line no-console
+        console.info('[SpiderLab] channels.GetParticipant ERR', JSON.stringify({
+          chatId: chat.id,
+          userId: id,
+          code: err instanceof RPCError ? err.code : undefined,
+          errorMessage: err instanceof RPCError ? err.errorMessage : String(err),
+          isRefusal: isRefusal(err),
+        }));
+      }
       if (err instanceof RPCError && err.errorMessage === 'USER_NOT_PARTICIPANT') answers[id] = 'absent';
       else if (isRefusal(err)) unsaid.push(id);
     }
@@ -1756,6 +1779,12 @@ export async function checkMembership({
     const admins = new Set(result instanceof GramJs.channels.ChannelParticipants
       ? result.participants.map((p) => ('userId' in p ? buildApiPeerId(p.userId, 'user') : '')) : []);
     unsaid.forEach((id) => { answers[id] = admins.has(id) ? 'present' : 'nothing'; });
+    if (import.meta.env.TG_SPIDER_TESTLAB === '1') {
+      // eslint-disable-next-line no-console
+      console.info('[SpiderLab] channels.GetParticipant admins-fallback', JSON.stringify({
+        chatId: chat.id, unsaid, answers,
+      }));
+    }
   } catch (err) {
     if (isRefusal(err)) unsaid.forEach((id) => { answers[id] = 'nothing'; });
   }

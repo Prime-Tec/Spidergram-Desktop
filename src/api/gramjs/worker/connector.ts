@@ -288,7 +288,7 @@ export function callApiLocal<T extends keyof Methods>(
   return promise as EnsurePromise<MethodResponse<T>>;
 }
 
-function callApiDirect<T extends keyof Methods>(
+export function callApiDirect<T extends keyof Methods>(
   fnName: T, ...args: MethodArgs<T>
 ): EnsurePromise<MethodResponse<T>> {
   const promise = isMasterTab ? makeRequest({

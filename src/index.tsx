@@ -34,7 +34,8 @@ import { checkSessionLocked, hasStoredSession } from './util/sessions';
 import initTauriApi from './util/tauri/initTauriApi';
 import setupTauriListeners from './util/tauri/setupTauriListeners';
 import updateWebmanifest from './util/updateWebmanifest';
-import { prepareApiWorker } from './api/gramjs';
+import { callApi, callApiDirect, prepareApiWorker } from './api/gramjs';
+import { spidergramRuntime } from './spidergram/runtime/spidergramRuntime';
 
 import App from './components/App';
 
@@ -48,6 +49,16 @@ if (STRICTERDOM_ENABLED) {
 if (IS_TAURI) {
   initTauriApi();
   setupTauriListeners();
+}
+
+if (import.meta.env.TG_SPIDER_TESTLAB === '1') {
+  (window as unknown as Record<string, unknown>).__spiderLab = {
+    callApi,
+    callApiDirect,
+    runtime: spidergramRuntime,
+    getGlobal,
+    getActions,
+  };
 }
 
 const initializationPromise = init();
