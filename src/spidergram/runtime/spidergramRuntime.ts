@@ -4089,14 +4089,13 @@ export class SpidergramDesktopRuntime {
   }
 
   /** The rules of a chat belong to an account, so what the user writes waits until the account is known. */
-  private async isAccountReady(fnName: keyof Methods, params: unknown): Promise<boolean> {
-    if (this.currentUserId !== 0n || (!SENDING_METHODS.has(fnName) && !ASSISTING_METHODS.has(fnName))) return true;
-    if (fnName === 'saveDraft' && !(params as MethodArgs<'saveDraft'>[0]).draft) return true;
-    if (fnName === 'searchMessagesInChat' && !(params as MethodArgs<'searchMessagesInChat'>[0]).query) return true;
+  private needsAccount(fnName: keyof Methods, params: unknown): boolean {
+    if (!SENDING_METHODS.has(fnName) && !ASSISTING_METHODS.has(fnName)) return false;
+    if (fnName === 'saveDraft') return Boolean((params as MethodArgs<'saveDraft'>[0]).draft);
+    if (fnName === 'searchMessagesInChat') return Boolean((params as MethodArgs<'searchMessagesInChat'>[0]).query);
     // Only a topic that is made for a message is named after its text
-    if (fnName === 'createTopic' && !(params as MethodArgs<'createTopic'>[0]).isTitleMissing) return true;
-    await this.waitForAccount();
-    return this.currentUserId !== 0n;
+    if (fnName === 'createTopic') return Boolean((params as MethodArgs<'createTopic'>[0]).isTitleMissing);
+    return true;
   }
 
   private async interceptCallApi<T extends keyof Methods>(
@@ -4105,11 +4104,27 @@ export class SpidergramDesktopRuntime {
   ): ReturnType<typeof this.beforeCallApi<T>> {
     this.adoptAccount();
     await this.ensureStoresLoaded();
-    if (!await this.isAccountReady(fnName, args[0])) {
-      if (SENDING_METHODS.has(fnName)) throw new SpiderBlockedSendError('no_account', TEXT_ACCOUNT_LOADING);
-      const isComposing = fnName === 'composeMessageWithAI' || fnName === 'composeRichMessageWithAI';
-      return { handled: true, response: isComposing ? { error: 'generic' } : undefined };
-    }
+    if (!this.needsAccount(fnName, args[0])) return this.applyChatRules(fnName, args);
+
+    if (this.currentUserId === 0n) await this.waitForAccount();
+    const ownerUid = this.currentUserId;
+    if (ownerUid === 0n) return this.refuseWithoutAccount(fnName);
+    const result = await this.applyChatRules(fnName, args);
+    // The rules that were just applied belong to an account that has been signed out meanwhile
+    if (!result.handled && ownerUid !== this.currentUserId) return this.refuseWithoutAccount(fnName);
+    return result;
+  }
+
+  private refuseWithoutAccount(fnName: keyof Methods): { handled: true; response: unknown } {
+    if (SENDING_METHODS.has(fnName)) throw new SpiderBlockedSendError('no_account', TEXT_ACCOUNT_LOADING);
+    const isComposing = fnName === 'composeMessageWithAI' || fnName === 'composeRichMessageWithAI';
+    return { handled: true, response: isComposing ? { error: 'generic' } : undefined };
+  }
+
+  private async applyChatRules<T extends keyof Methods>(
+    fnName: T,
+    args: MethodArgs<T>,
+  ): ReturnType<typeof this.beforeCallApi<T>> {
     if (PLAINTEXT_CHECKED_METHODS.has(fnName)) await this.refreshBeforePlaintextCheck();
 
     // ---- v2.2 Ghost Mode gate (SpiderGhost) ----
@@ -5204,6 +5219,9 @@ export class SpidergramDesktopRuntime {
       await this.reloadSharedStoresFromDisk(ownerUid).catch(() => undefined);
     }
     await this.waitForSavedState(ownerUid);
+    if (ownerUid === 0n || ownerUid !== this.currentUserId) {
+      throw new SpiderBlockedSendError('no_account', TEXT_ACCOUNT_LOADING);
+    }
     if (this.isExplicitlyPlain(ownerUid, dialogId, topicId)) {
       return { mode: 'plain' };
     }
@@ -6340,9 +6358,8 @@ export class SpidergramDesktopRuntime {
   > {
     const [params, ...rest] = args;
     const chat = params?.chat;
-    if (!chat || this.currentUserId === 0n) {
-      return { handled: false as const, args };
-    }
+    if (!chat) return { handled: false as const, args };
+    if (this.currentUserId === 0n) throw new SpiderBlockedSendError('no_account', TEXT_ACCOUNT_LOADING);
     this.putKnownPeer(chat.id, chat);
     const dialogId = safeToSpiderDialogId(chat.id);
     this.dialogToWebChat.set(`${this.currentUserId}:${dialogId}`, chat.id);
@@ -7544,9 +7561,8 @@ export class SpidergramDesktopRuntime {
   private async interceptEditMessage(args: MethodArgs<'editMessage'>) {
     const [params, ...rest] = args;
     const chat = params?.chat;
-    if (!chat || this.currentUserId === 0n) {
-      return { handled: false as const, args };
-    }
+    if (!chat) return { handled: false as const, args };
+    if (this.currentUserId === 0n) throw new SpiderBlockedSendError('no_account', TEXT_ACCOUNT_LOADING);
     await this.ensureLoaded();
     await this.v2.ensureAccountLoaded(this.currentUserId);
     const dialogId = safeToSpiderDialogId(chat.id);

@@ -195,6 +195,22 @@ describe('Signing out and in with several windows', () => {
     expect(second.runtime.getCurrentUserId()).toBe(FIRST);
     expect(await sentByAll(second)).toEqual([]);
   });
+
+  it.each(Object.keys(CALLS))('%s keeps the rules of the chat when the user signs out meanwhile', async (call) => {
+    for (let step = 0; step < 60; step += step < 20 ? 1 : 5) {
+      const app = createApp();
+      const win = app.openWindow();
+      await win.signIn(FIRST);
+      await encryptChat(win, FIRST);
+      win.runtime.setOpenChat(peerChat.id);
+      const sending = win.sentBy(call);
+      for (let i = 0; i < step; i++) await Promise.resolve();
+      const leaving = win.runtime.forgetAccount();
+      const sent = await sending;
+      await leaving;
+      expect(sent, `step ${step}`).not.toContain(WORDS.slice(0, 8));
+    }
+  });
 });
 
 describe('A topic that is made for a message', () => {
