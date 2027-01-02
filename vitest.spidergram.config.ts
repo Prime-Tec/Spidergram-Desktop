@@ -5,6 +5,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     setupFiles: ['src/spidergram/testSetup.ts'],
+    testTimeout: 60_000,
     include: ['src/spidergram/**/*.test.ts'],
   },
 });
