@@ -212,7 +212,7 @@ pub fn spider_store_list_prefix(app: AppHandle, prefix: String) -> Result<Vec<St
 }
 
 #[cfg(target_os = "windows")]
-fn open_exclusive_lock_file(path: &PathBuf) -> Result<File, String> {
+fn open_exclusive_lock_file(path: &PathBuf) -> std::io::Result<File> {
   use std::os::windows::fs::OpenOptionsExt;
   OpenOptions::new()
     .read(true)
@@ -220,17 +220,15 @@ fn open_exclusive_lock_file(path: &PathBuf) -> Result<File, String> {
     .create(true)
     .share_mode(0)
     .open(path)
-    .map_err(|e| format!("lock busy: {e}"))
 }
 
 #[cfg(not(target_os = "windows"))]
-fn open_exclusive_lock_file(path: &PathBuf) -> Result<File, String> {
+fn open_exclusive_lock_file(path: &PathBuf) -> std::io::Result<File> {
   OpenOptions::new()
     .read(true)
     .write(true)
     .create(true)
     .open(path)
-    .map_err(|e| format!("lock open failed: {e}"))
 }
 
 fn acquire_account_lock_in_dir(
@@ -266,7 +264,9 @@ fn acquire_account_lock_in_dir(
       );
       Ok(true)
     }
-    Err(_) => Ok(false),
+    // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION: another process has the file
+    Err(e) if cfg!(target_os = "windows") && matches!(e.raw_os_error(), Some(32 | 33)) => Ok(false),
+    Err(e) => Err(format!("lock open failed: {e}")),
   }
 }
 
