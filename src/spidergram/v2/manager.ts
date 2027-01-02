@@ -459,7 +459,9 @@ export class SpiderV2Manager {
   ) {
     this.lockProvider = lockProvider;
     this.autoEngine.setV2HasSomethingOf((ownerUid, dialogId, userId) => this.hasSomethingOfSync(ownerUid, dialogId, userId));
-    this.autoEngine.setV2HasLiveEpochs((ownerUid, dialogId) => this.hasLiveV2EpochsSync(ownerUid, dialogId));
+    this.autoEngine.setV2LegacyPeerWarnCheck(
+      (ownerUid, dialogId, senderUid, msgDateSec) => this.shouldWarnLegacyV1PeerSync(ownerUid, dialogId, senderUid, msgDateSec),
+    );
   }
 
   // ---- Lifecycle & sleep/wake monitoring (Step 1.6) -------------------------------------------
@@ -1021,6 +1023,28 @@ export class SpiderV2Manager {
     if (!rt || rt.forgotten || !rt.initialized) return false;
     const cs = rt.engine.chat(wireChatId(ownerUid, dialogId));
     return cs.protocolVersion >= 2 && cs.epochs.size > 0;
+  }
+
+  /**
+   * True when an incoming v1 control packet from `senderUid` genuinely indicates the peer
+   * still runs an older build after our static v1 KEM pair was erased.
+   */
+  shouldWarnLegacyV1PeerSync(ownerUid: bigint, dialogId: bigint, senderUid: bigint, msgDateSec: number): boolean {
+    if (ownerUid === 0n || dialogId === 0n || senderUid <= 0n || senderUid === ownerUid) return false;
+    if (!this.isAccountLoadedSync(ownerUid)) return false;
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt) return false;
+    const cs = rt.engine.chat(wireChatId(ownerUid, dialogId));
+    if (cs.epochs.size > 0 || cs.maxEpochSeq > 0) return false;
+    for (const p of cs.knownDevices.values()) {
+      if (p.userId === senderUid && p.capsLevel >= CAPS_LEVEL_V2) {
+        return false;
+      }
+    }
+    if (cs.knownDevices.size > 0 && cs.v2UpgradedAt > 0n && msgDateSec > 0 && BigInt(msgDateSec) < cs.v2UpgradedAt) {
+      return false;
+    }
+    return true;
   }
 
   hasSendableV2EpochSync(ownerUid: bigint, dialogId: bigint): boolean {
@@ -2233,30 +2257,25 @@ export class SpiderV2Manager {
   }
 
   private async maybePruneLegacyIdentityLocked(rt: AccountRuntime, now: number): Promise<void> {
+    const enabledDialogs = this.autoEngine.listEnabledDialogs(rt.ownerUid);
+    const enabledWireChats = new Set<bigint>(enabledDialogs.map((d) => wireChatId(rt.ownerUid, d)));
     const upgradedV2Chats = new Set<bigint>();
     let anyV1Left = false;
     let latestUpgradeAt = 0;
     for (const wCid of rt.store.listChatIds()) {
       const cs = rt.engine.chat(wCid);
-      if (cs.protocolVersion < 2 || cs.legacyV1Keys.size > 0) {
+      if (cs.protocolVersion >= 2 && cs.legacyV1Keys.size === 0) {
+        upgradedV2Chats.add(wCid);
+        if (Number(cs.v2UpgradedAt) > latestUpgradeAt) {
+          latestUpgradeAt = Number(cs.v2UpgradedAt);
+        }
+      } else if (enabledWireChats.has(wCid) || (cs.protocolVersion >= 2 && cs.legacyV1Keys.size > 0)) {
         anyV1Left = true;
         break;
       }
-      upgradedV2Chats.add(wCid);
-      if (Number(cs.v2UpgradedAt) > latestUpgradeAt) {
-        latestUpgradeAt = Number(cs.v2UpgradedAt);
-      }
     }
     if (!anyV1Left) {
-      for (const dialogId of this.autoEngine.listEnabledDialogs(rt.ownerUid)) {
-        if (!upgradedV2Chats.has(wireChatId(rt.ownerUid, dialogId))) {
-          anyV1Left = true;
-          break;
-        }
-      }
-    }
-    if (!anyV1Left) {
-      for (const dialogId of this.keyStore.listChats(rt.ownerUid)) {
+      for (const dialogId of enabledDialogs) {
         if (!upgradedV2Chats.has(wireChatId(rt.ownerUid, dialogId))) {
           anyV1Left = true;
           break;
@@ -2931,34 +2950,38 @@ export class SpiderV2Manager {
     const wCid = wireChatId(rt.ownerUid, dialogId);
     const askedAt = this.serverNowSeconds();
     const about = new Map<bigint, number>();
-    let delay = 0;
-    const askIn = (ms: number) => {
-      if (ms > 0 && (delay === 0 || ms < delay)) delay = ms;
+    let clockDelay = 0;
+    const waitClock = (ms: number) => {
+      if (ms > 0 && (clockDelay === 0 || ms < clockDelay)) clockDelay = ms;
     };
     for (const userId of this.peopleToAskAbout(rt, dialogId)) {
       const p = rt.engine.chat(wCid).presence.get(userId);
       const since = [this.autoEngine.leftAt(rt.ownerUid, dialogId, userId), p?.removedAt ?? 0n, p?.doubtAt ?? 0n]
         .reduce((a, b) => (b > a ? b : a));
       if (BigInt(askedAt) <= since) { // an answer of the same second would not tell what came first
-        askIn((Number(since) - askedAt + 1) * 1000);
+        waitClock((Number(since) - askedAt + 1) * 1000);
       } else {
         about.set(userId, Number(rt.store.getMeta(`${META_LEFT_IN_PREFIX}${dialogId}:${userId}`)) || 0);
       }
     }
-    if (about.size === 0 && delay === 0) return;
+    if (about.size === 0 && clockDelay === 0) return;
+    let retryDelay = 0;
     if (about.size > 0) {
       const res = await this.transport.askMembers(rt.ownerUid, dialogId, about)
         .catch(() => ({ answers: new Map<bigint, V2ServerAnswer>(), againInMs: ASK_WHO_IS_HERE_MS }));
-      askIn(res.againInMs);
+      retryDelay = res.againInMs;
       for (const [userId, answer] of res.answers) {
         await this.onServerSays(rt, dialogId, userId, answer, askedAt);
       }
     }
     if (rt.forgotten || !rt.isActiveLeader() || this.peopleToAskAbout(rt, dialogId).size === 0) return;
-    if (delay === 0) {
-      if (!this.transport.isDialogWaiting?.(rt.ownerUid, dialogId)) return;
-      delay = ASK_WHO_IS_HERE_MS;
+    const waits = Boolean(this.transport.isDialogWaiting?.(rt.ownerUid, dialogId));
+    let delay = clockDelay;
+    if (waits) {
+      const nextWait = retryDelay > 0 ? retryDelay : ASK_WHO_IS_HERE_MS;
+      delay = delay === 0 ? nextWait : Math.min(delay, nextWait);
     }
+    if (delay === 0) return;
     clearTimeout(rt.askTimers.get(dialogId));
     rt.askTimers.set(dialogId, setTimeout(() => {
       void this.askWhoIsHere(rt, dialogId).catch(() => undefined);

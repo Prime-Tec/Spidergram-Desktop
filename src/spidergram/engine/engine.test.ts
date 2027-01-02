@@ -375,4 +375,73 @@ describe('SpiderAutoEngine & SpiderRelayEngine', () => {
       vi.useRealTimers();
     }
   });
+
+  it('retries after remaining min gap on 1ms-early timer fire and handles backward clock jump', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-20T12:00:00.000Z'));
+      const store = createMemorySecureStore();
+      const ownerUid = 91_002n;
+      const groupId = -501_002n;
+      const now = 1_797_768_000n;
+      const keys = new SpiderKeyStore(store, () => now);
+      const caps = new SpiderCapsStore(store, () => now);
+      const auto = new SpiderAutoEngine(store, keys, caps, {
+        sendControlMessage: async () => undefined,
+      }, () => now);
+      await keys.generate(ownerUid, groupId, now);
+
+      let pollCount = 0;
+      let releaseFirst: (() => void) | undefined;
+      const http: RelayHttpClient = {
+        async post(_url: string, bodyJson: string) {
+          const req = JSON.parse(bodyJson) as Record<string, unknown>;
+          if (req.op === 'poll') {
+            pollCount++;
+            if (pollCount === 1) {
+              await new Promise<void>((resolve) => { releaseFirst = resolve; });
+            }
+            return { status: 200, body: JSON.stringify({ boxes: [], more: false }) };
+          }
+          return { status: 200, body: JSON.stringify({ ok: true }) };
+        },
+        async putBytes() { return 200; },
+        async getBytes() { return new Uint8Array(0); },
+      };
+
+      const relay = new SpiderRelayEngine(store, keys, auto, caps, {}, http);
+      relay.setContext({ ownerUid, openDialogId: 0n, telegramConnected: true, windowFocused: true });
+      relay.start();
+
+      // Poll #1 starts at t = 1500ms; wake() arrives while poll #1 is in flight
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(pollCount).toBe(1);
+      relay.wake();
+      releaseFirst!();
+      // Let finally run: wakePending is now false and rescheduleSoon() scheduled timer at +1500ms
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Simulate Chromium/WebView2 timer firing 1ms early relative to wall clock (since === 1499 < 1500)
+      await vi.advanceTimersByTimeAsync(1_499);
+      await relay.pollTick();
+      expect(pollCount).toBe(1);
+
+      // Must reschedule for the remaining 1ms, NOT sleep 60s
+      await vi.advanceTimersByTimeAsync(100);
+      expect(pollCount).toBe(2);
+
+      // Backward system clock jump by 1 hour: wake() must NOT stall for 1 hour
+      const beforeJump = Date.now();
+      vi.setSystemTime(new Date(beforeJump - 3_600_000));
+      relay.wake();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(pollCount).toBe(3);
+
+      relay.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

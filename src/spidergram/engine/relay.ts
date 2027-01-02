@@ -780,9 +780,12 @@ export class SpiderRelayEngine {
 
   private rescheduleSoon(): void {
     if (!this.running) return;
+    const since = Date.now() - this.lastPollMs;
     const delay = this.lastPollMs === 0
       ? RELAY_MIN_GAP_MS
-      : Math.max(0, RELAY_MIN_GAP_MS - (Date.now() - this.lastPollMs));
+      : since < 0
+        ? 0
+        : Math.max(0, RELAY_MIN_GAP_MS - since);
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       void this.pollTick();
@@ -1290,11 +1293,13 @@ export class SpiderRelayEngine {
     }
     if (this.activeOwnerUid !== 0n && !this.canPollAccount(this.activeOwnerUid)) return;
     const nowMs = Date.now();
-    if (!forceFullSweep && nowMs - this.lastPollMs < RELAY_MIN_GAP_MS) {
-      if (this.wakePending) {
-        this.rescheduleSoon();
-      } else {
-        this.schedule(this.computeNextDelayMs(nowMs));
+    const since = nowMs - this.lastPollMs;
+    if (!forceFullSweep && this.lastPollMs > 0 && since >= 0 && since < RELAY_MIN_GAP_MS) {
+      if (this.running) {
+        if (this.timer) clearTimeout(this.timer);
+        this.timer = setTimeout(() => {
+          void this.pollTick();
+        }, RELAY_MIN_GAP_MS - since);
       }
       return;
     }

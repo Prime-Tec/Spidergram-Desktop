@@ -361,7 +361,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
   private readonly cachedAdmins = new Map<string, Set<bigint>>();
   private v2ChatGuard?: (ownerUid: bigint, dialogId: bigint) => boolean;
   private v2HasSomethingOf?: (ownerUid: bigint, dialogId: bigint, userId: bigint) => boolean;
-  private v2HasLiveEpochs?: (ownerUid: bigint, dialogId: bigint) => boolean;
+  private v2LegacyPeerWarnCheck?: (ownerUid: bigint, dialogId: bigint, senderUid: bigint, msgDateSec: number) => boolean;
 
   constructor(
     backend: SecureStoreBackend,
@@ -387,8 +387,10 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     this.v2HasSomethingOf = checker;
   }
 
-  setV2HasLiveEpochs(checker?: (ownerUid: bigint, dialogId: bigint) => boolean): void {
-    this.v2HasLiveEpochs = checker;
+  setV2LegacyPeerWarnCheck(
+    checker?: (ownerUid: bigint, dialogId: bigint, senderUid: bigint, msgDateSec: number) => boolean,
+  ): void {
+    this.v2LegacyPeerWarnCheck = checker;
   }
 
   isLegacyV1StaticKemErased(ownerUid: bigint): boolean {
@@ -827,8 +829,8 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     if (removedAt === undefined) return;
     await this.changePresence(ownerUid, dialogId, userId, removedAt + 1n, (state) => {
       const p = state.presence.get(userId);
-      if (!p || !isOut(state, userId)) return NOTHING_TO_DO;
-      const at = p.removedAt + 1n;
+      if (!p || !isOut(state, userId) || p.removedAt > removedAt) return NOTHING_TO_DO;
+      const at = removedAt + 1n;
       if (at > p.joinedAt) p.joinedAt = at;
       if (p.doubtAt > 0n && p.doubtAt <= p.joinedAt) p.doubtAt = 0n;
       return { ...NOTHING_TO_DO, cleared: !isOut(state, userId) };
@@ -1084,14 +1086,34 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     fromRelay = false,
     sourceRelayKey?: Uint8Array,
   ): Promise<boolean> {
+    return (await this.onControlMessageDetailed(
+      ownerUid, dialogId, senderUid, wire, msgDate, editDate, fromRelay, sourceRelayKey,
+    )).accepted;
+  }
+
+  async onControlMessageDetailed(
+    ownerUid: bigint,
+    dialogId: bigint,
+    senderUid: bigint,
+    wire: string,
+    msgDate: bigint,
+    editDate = 0n,
+    fromRelay = false,
+    sourceRelayKey?: Uint8Array,
+  ): Promise<{ accepted: boolean; legacyV1NeedsUpdate: boolean; initFreshV2AfterLegacyAnnounce: boolean }> {
     if (!this.canWrite(ownerUid) && fromRelay) throw new Error('this window cannot save key packets');
-    return !(await this.handleControl(ownerUid, dialogId, {
+    const res = await this.handleControl(ownerUid, dialogId, {
       senderId: senderUid,
       wire,
       messageDate: Number(editDate > msgDate ? editDate : msgDate),
       fromRelay,
       sourceRelayKey,
-    }, false)).refused;
+    }, false);
+    return {
+      accepted: !res.refused,
+      legacyV1NeedsUpdate: res.legacyV1NeedsUpdate,
+      initFreshV2AfterLegacyAnnounce: res.initFreshV2AfterLegacyAnnounce,
+    };
   }
 
   /** A packet that was held is looked at again. True if it does not wait any more. */
@@ -1104,14 +1126,18 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     dialogId: bigint,
     packet: HeldControl,
     isHeld: boolean,
-  ): Promise<{ refused: boolean; waits: boolean }> {
+  ): Promise<{ refused: boolean; waits: boolean; legacyV1NeedsUpdate: boolean; initFreshV2AfterLegacyAnnounce: boolean }> {
     const { senderId: senderUid, wire, fromRelay } = packet;
-    if (ownerUid === 0n || !this.canWrite(ownerUid)) return { refused: true, waits: true };
+    if (ownerUid === 0n || !this.canWrite(ownerUid)) {
+      return { refused: true, waits: true, legacyV1NeedsUpdate: false, initFreshV2AfterLegacyAnnounce: false };
+    }
     const raw = unwrapBytes(wire);
-    if (!raw || raw.length < 2) return { refused: true, waits: false };
+    if (!raw || raw.length < 2) {
+      return { refused: true, waits: false, legacyV1NeedsUpdate: false, initFreshV2AfterLegacyAnnounce: false };
+    }
     const type = raw[1];
     if (
-      type === TYPE_KEYS && dialogId < 0n
+      (type === TYPE_KEYS || type === TYPE_ANNOUNCE) && dialogId < 0n
       && !this.cachedAdmins.has(chatMapKey(ownerUid, dialogId)) && this.transport.getGroupAdmins
     ) {
       const fetched = await this.transport.getGroupAdmins(ownerUid, dialogId);
@@ -1123,11 +1149,21 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     let stateChanged = false;
     let gate: ControlGate = 'open';
     let trustGrew = false;
+    let legacyV1NeedsUpdate = false;
+    let initFreshV2AfterLegacyAnnounce = false;
 
     const handled = await this.enqueueWrite(ownerUid, false, async () => {
       const expectedWireChat = wireChatId(ownerUid, dialogId);
       const effectiveDate = BigInt(packet.messageDate);
+      const ck = chatMapKey(ownerUid, dialogId);
+      const existedBefore = this.chats.has(ck);
       const state = this.getOrCreateChat(ownerUid, dialogId);
+      const rejectAndCleanup = (): boolean => {
+        if (!existedBefore && !state.enabled) {
+          this.chats.delete(ck);
+        }
+        return false;
+      };
       gate = this.gateFor(ownerUid, dialogId, state, raw, senderUid, fromRelay, effectiveDate);
       if (gate !== 'open') {
         const old = gate === 'shut' && !fromRelay && type === TYPE_VOUCH ? parseVouch(raw) : undefined;
@@ -1147,12 +1183,26 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       if (type === TYPE_ANNOUNCE) {
         const ann = parseAnnounce(raw);
         if (!ann || ann.chatId !== expectedWireChat || ann.bundle.userId !== senderUid) {
-          return false;
+          return rejectAndCleanup();
         }
         const dk = bundleKey(ann.bundle);
         if (!this.pinBundle(ann.bundle)) {
-          return false; // key substitution attempt!
+          return rejectAndCleanup(); // key substitution attempt!
         }
+
+        const existingId = this.identities.get(ownerUid);
+        const legacyErasedNow = isLegacyKemErased(existingId);
+        const isOptedOut = this.optedOut.has(ck);
+        const isGroup = dialogId < 0n;
+        const senderIsAdmin = !isGroup || Boolean(this.cachedAdmins.get(ck)?.has(senderUid));
+
+        if (!state.enabled && legacyErasedNow) {
+          // After static v1 KEM pruning, never auto-enable opted-out chats or non-admin group announces
+          if (isOptedOut || (isGroup && !senderIsAdmin)) {
+            return rejectAndCleanup();
+          }
+        }
+
         state.members.add(dk);
         this.recordFirstSeen(state, dk, effectiveDate);
         const prevAnn = state.lastAnnounce.get(dk) ?? 0n;
@@ -1161,14 +1211,16 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         }
 
         // Auto-join if another device in this chat speaks Spidergram and we haven't opted out
-        if (!state.enabled && !this.optedOut.has(chatMapKey(ownerUid, dialogId))) {
+        if (!state.enabled && !isOptedOut) {
           const id = await this.ensureIdentityLocked(ownerUid);
           const now = this.nowFn();
-          this.optedOut.delete(chatMapKey(ownerUid, dialogId));
+          this.optedOut.delete(ck);
           state.enabled = true;
           if (state.enabledAt === 0n) state.enabledAt = now;
           state.members.add(bundleKey(id.bundle));
-          if (!isLegacyKemErased(id)) {
+          if (isLegacyKemErased(id)) {
+            initFreshV2AfterLegacyAnnounce = true;
+          } else {
             state.announcedAt = now;
             outboundWires.push(createAnnounce(id, expectedWireChat, now));
           }
@@ -1177,8 +1229,13 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         const id = this.identities.get(ownerUid);
         if (id && dk !== bundleKey(id.bundle)) {
           if (isLegacyKemErased(id)) {
-            if (!this.v2HasLiveEpochs?.(ownerUid, dialogId)) {
+            if (state.enabled && !isOptedOut && ann.bundle.userId !== ownerUid
+              && this.v2LegacyPeerWarnCheck?.(ownerUid, dialogId, ann.bundle.userId, Number(effectiveDate))) {
               state.peerLegacyV1Incompatible = true;
+              legacyV1NeedsUpdate = true;
+              if (!this.isV2Chat(ownerUid, dialogId)) {
+                initFreshV2AfterLegacyAnnounce = true;
+              }
             }
           } else {
             const now = this.nowFn();
@@ -1199,12 +1256,12 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       if (type === TYPE_VOUCH) {
         const vouch = parseVouch(raw);
         if (!vouch || vouch.chatId !== expectedWireChat || vouch.userId !== senderUid) {
-          return false;
+          return rejectAndCleanup();
         }
         const authorKey = vouchKey(vouch);
         const pinnedAuthor = this.devices.get(authorKey);
         if (pinnedAuthor && !constantTimeEquals(pinnedAuthor.ed25519, vouch.ed25519)) {
-          return false;
+          return rejectAndCleanup();
         }
         const vid = vouchId(vouch);
         const sentAt = this.sentAt(fromRelay, effectiveDate, vouch.created);
@@ -1235,20 +1292,29 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         const id = this.identities.get(ownerUid);
         const keys = parseKeys(raw, id);
         if (!keys || keys.chatId !== expectedWireChat || keys.sender.userId !== senderUid) {
-          return false;
+          return rejectAndCleanup();
         }
         const senderKey = bundleKey(keys.sender);
         if (!this.pinBundle(keys.sender)) {
-          return false;
+          return rejectAndCleanup();
+        }
+        if (id && isLegacyKemErased(id)) {
+          if (!state.enabled || this.optedOut.has(ck)) {
+            return rejectAndCleanup();
+          }
+          if (senderKey !== bundleKey(id.bundle) && keys.sender.userId !== ownerUid
+            && this.v2LegacyPeerWarnCheck?.(ownerUid, dialogId, keys.sender.userId, Number(effectiveDate))) {
+            state.peerLegacyV1Incompatible = true;
+            legacyV1NeedsUpdate = true;
+            await this.persistAccountLocked(ownerUid);
+            stateChanged = true;
+          }
+          return true;
         }
         state.members.add(senderKey);
         this.recordFirstSeen(state, senderKey, effectiveDate);
 
-        if (id && isLegacyKemErased(id)) {
-          if (senderKey !== bundleKey(id.bundle) && !this.v2HasLiveEpochs?.(ownerUid, dialogId)) {
-            state.peerLegacyV1Incompatible = true;
-          }
-        } else if (id && keys.secretForMe) {
+        if (id && keys.secretForMe) {
           const now = this.nowFn();
           const safeCreated = keys.epochCreated > now + CLOCK_SKEW_SECONDS ? now : keys.epochCreated;
           const accepted = await this.tryAcceptKeyLocked(
@@ -1272,7 +1338,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         return true;
       }
 
-      return false;
+      return rejectAndCleanup();
     });
 
     if (gate as ControlGate === 'wait' && !isHeld) {
@@ -1292,7 +1358,12 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     if (trustGrew || (gate as ControlGate === 'wait' && !isHeld)) {
       this.transport.lookAgain?.(ownerUid, dialogId); // what these devices sent waits for that; the server is asked there too
     }
-    return { refused: !handled, waits: gate as ControlGate === 'wait' };
+    return {
+      refused: !handled,
+      waits: gate as ControlGate === 'wait',
+      legacyV1NeedsUpdate,
+      initFreshV2AfterLegacyAnnounce,
+    };
   }
 
   private pinBundle(bundle: DeviceBundle): boolean {

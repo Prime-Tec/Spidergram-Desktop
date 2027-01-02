@@ -27,11 +27,12 @@ vi.mock('../../api/gramjs/updates/updateManager', () => ({
 import { checkMembership, fetchChats } from '../../api/gramjs/methods/chats';
 import { fetchMessages } from '../../api/gramjs/methods/messages';
 import { utf8Decode, utf8Encode } from '../core/bytes';
-import { CONTEXT_MESSAGE, SPIDER_CONTROL, unwrapBytes, wireChatId } from '../core/codec';
+import { CONTEXT_MESSAGE, sealEnvelope, SPIDER_CONTROL, unwrapBytes, wireChatId, wrapBytes } from '../core/codec';
 import { createAnnounce, createKeysMessages, generateIdentity, TYPE_ANNOUNCE } from '../core/control';
 import { randomBytes } from '../core/crypto';
+import { packBody } from '../core/formats';
 import { createMemorySecureStore, type SecureStoreBackend } from '../core/keys';
-import { TYPE_ANNOUNCE_V2 } from './codec';
+import { ANNOUNCE_FLAG_NEED_EPOCH, parseAnnounceV2, TYPE_ANNOUNCE_V2 } from './codec';
 import { MemoryWalArchiveBackend } from '../engine/archive';
 import type { RelayHttpClient } from '../engine/relay';
 import { SpiderBlockedSendError, SpidergramDesktopRuntime } from '../runtime/spidergramRuntime';
@@ -1019,6 +1020,152 @@ describe('channels.getParticipant min-user peer resolution', () => {
 
     await rt.v2.shutdownAll();
   });
+
+  it('tracks group lastMsgId for min users, avoids background loop in closed chats, falls back to admins after retries, and preserves full peer accessHash', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(BASE_TIME * 1000));
+      const uid = 708_201n;
+      const channelNum = 222_444_555n;
+      const dialogId = -channelNum;
+      const supergroupWebId = `-1000${channelNum.toString()}`;
+      const minWithHistoryUid = 708_202n;
+      const minNeverSpokeUid = 708_203n;
+      const minAdminNoMsgUid = 708_204n;
+
+      const supergroupChat: ApiChat = {
+        id: supergroupWebId,
+        title: 'Supergroup Test',
+        type: 'chatTypeSuperGroup',
+        accessHash: '555666777',
+        isMin: false,
+      } as ApiChat;
+
+      const rt = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+        store: createMemorySecureStore(),
+        archiveBackend: new MemoryWalArchiveBackend(),
+        relayHttpClient: OFFLINE_RELAY_HTTP,
+      });
+      bindRealGramJsHistory(rt, async () => ({ id: 1 }));
+      rt.setCurrentUser(uid.toString());
+      (rt as unknown as { telegramConnected: boolean }).telegramConnected = true;
+      await rt.ensureLoaded();
+      await rt.v2.ensureAccountLoaded(uid);
+      rt.v2.noteServerTime(BASE_TIME);
+
+      rt.onWorkerUpdate({ '@type': 'updateChat', id: supergroupWebId, chat: supergroupChat });
+      // Passing a min peer object to toggleChatEncryption MUST NOT overwrite the full accessHash in knownPeers
+      await rt.toggleChatEncryption(supergroupWebId, undefined, {
+        ...supergroupChat,
+        isMin: true,
+        accessHash: '111000111',
+      } as ApiChat);
+      const storedChat = (rt as any).knownPeers.get(supergroupWebId) as ApiChat;
+      expect(storedChat.isMin).toBe(false);
+      expect(storedChat.accessHash).toBe('555666777');
+
+      rt.onWorkerUpdate({
+        '@type': 'updateEntities',
+        users: {
+          [minWithHistoryUid.toString()]: { id: minWithHistoryUid.toString(), isMin: true, accessHash: '111', firstName: 'Hist', phoneNumber: '', type: 'userTypeRegular' },
+          [minNeverSpokeUid.toString()]: { id: minNeverSpokeUid.toString(), isMin: true, accessHash: '222', firstName: 'Silent', phoneNumber: '', type: 'userTypeRegular' },
+          [minAdminNoMsgUid.toString()]: { id: minAdminNoMsgUid.toString(), isMin: true, accessHash: '333', firstName: 'Admin', phoneNumber: '', type: 'userTypeRegular' },
+        },
+        chats: {},
+      });
+
+      // 1. Incoming ordinary message from minWithHistoryUid in supergroup -> runtime remembers lastMsgId=321
+      const incoming = {
+        id: 321,
+        chatId: supergroupWebId,
+        senderId: minWithHistoryUid.toString(),
+        isOutgoing: false,
+        date: BASE_TIME,
+        content: { text: { text: 'Привет из супергруппы' } },
+      } as any;
+      rt.decryptApiMessageInPlace(incoming);
+
+      const getParticipantReqs: GramJs.channels.GetParticipant[] = [];
+      let adminQueryCount = 0;
+      invokeRequestMock.mockImplementation(async (req: unknown) => {
+        if (req instanceof GramJs.channels.GetParticipant) {
+          getParticipantReqs.push(req);
+          return new GramJs.channels.ChannelParticipant({
+            participant: new GramJs.ChannelParticipant({ userId: (req.participant as any).userId, date: BASE_TIME }),
+            chats: [],
+            users: [],
+          });
+        }
+        if (req instanceof GramJs.channels.GetParticipants) {
+          adminQueryCount++;
+          return new GramJs.channels.ChannelParticipants({
+            count: 1,
+            participants: [new GramJs.ChannelParticipantAdmin({
+              userId: minAdminNoMsgUid as any,
+              inviterId: uid as any,
+              promotedBy: uid as any,
+              date: BASE_TIME,
+              adminRights: new GramJs.ChatAdminRights({}),
+            })],
+            chats: [],
+            users: [],
+          });
+        }
+        return undefined;
+      });
+
+      // askMembers with msgId=0 (as sent by updateChatMembers deletedMemberId) MUST use remembered lastMsgId=321!
+      const resHist = await (rt as any).askMembers(uid, dialogId, new Map<bigint, number>([[minWithHistoryUid, 0]]));
+      expect(getParticipantReqs).toHaveLength(1);
+      expect(getParticipantReqs[0].participant).toBeInstanceOf(GramJs.InputPeerUserFromMessage);
+      expect((getParticipantReqs[0].participant as GramJs.InputPeerUserFromMessage).msgId).toBe(321);
+      expect(resHist.answers.get(minWithHistoryUid)).toBe('present');
+
+      // 2. Closed chat with NO waiting send + min user with no msgId MUST NOT spin a 20s background timer loop!
+      await rt.v2.initFreshV2Chat(uid, dialogId, false);
+      const silentPeerId = generateIdentity(minNeverSpokeUid);
+      const adminPeerId = generateIdentity(minAdminNoMsgUid);
+      await rt.v2.notePeerCapsLevel(uid, dialogId, minNeverSpokeUid, silentPeerId.bundle.deviceId, 3, silentPeerId.bundle.ed25519, true);
+      await rt.v2.notePeerCapsLevel(uid, dialogId, minAdminNoMsgUid, adminPeerId.bundle.deviceId, 3, adminPeerId.bundle.ed25519, true);
+
+      let askMembersCalls = 0;
+      const origAsk = (rt as any).askMembers.bind(rt);
+      (rt as any).askMembers = async (...args: unknown[]) => {
+        askMembersCalls++;
+        return origAsk(...args);
+      };
+
+      // Chat is CLOSED (openWebChatId is undefined, no pending send)
+      rt.v2.noteServerTime(BASE_TIME + 10);
+      await rt.v2.onUserLeft(uid, dialogId, minNeverSpokeUid, BASE_TIME + 5, 0);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const callsAfterFirst = askMembersCalls;
+      expect(callsAfterFirst).toBe(1);
+      // Advance 120 seconds while chat stays closed: must NOT keep firing every 20s!
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(askMembersCalls).toBe(callsAfterFirst);
+
+      // 3. Open chat (or pending send) -> second attempt after 20s falls back to ChannelParticipantsAdmins -> resolves fail-closed ('nothing' for non-admin, 'present' for admin)
+      (rt as any).openWebChatId = supergroupWebId;
+      rt.v2.noteServerTime(BASE_TIME + 150);
+      await rt.v2.onUserLeft(uid, dialogId, minAdminNoMsgUid, BASE_TIME + 140, 0);
+      // Also trigger askWhoIsHere for open chat with minNeverSpokeUid still in doubt
+      expect(rt.v2.isMemberCheck(uid, dialogId)).toBe(true);
+      await vi.advanceTimersByTimeAsync(45_000);
+
+      expect(adminQueryCount).toBeGreaterThanOrEqual(1);
+      // Neither user remains stuck in MEMBER_CHECK!
+      expect(rt.v2.isMemberCheck(uid, dialogId)).toBe(false);
+      // Admin was confirmed present; non-admin resolved to 'nothing' (trust dropped, no permanent deadlock)
+      expect(rt.v2.isUserExcludedSync(uid, dialogId, minAdminNoMsgUid)).toBeUndefined();
+      expect(rt.v2.getDeviceTrustStateSync(uid, dialogId, minNeverSpokeUid, silentPeerId.bundle.deviceId)).toBe('pending');
+      expect(getParticipantReqs.find((r) => (r.participant as any).userId?.toString() === minNeverSpokeUid.toString())).toBeUndefined();
+
+      await rt.v2.shutdownAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('Legacy v1 static KEM retention and post-prune new chat lifecycle', () => {
@@ -1169,5 +1316,336 @@ describe('Legacy v1 static KEM retention and post-prune new chat lifecycle', () 
 
     await upgradedPeer.v2.shutdownAll();
     await rt.v2.shutdownAll();
+  });
+
+  it('ignores unverified 2-byte control payloads, foreign controls, opted-out chats, and non-admin group announces after v1 KEM prune', async () => {
+    const uid = 710_001n;
+    const v2Peer = 710_002n;
+    const plainPeer = 710_003n;
+    const otherPeer = 710_004n;
+    const optedOutPeer = 710_005n;
+    const nonAdminUid = 710_006n;
+    const adminUid = 710_007n;
+    const plainGroupId = -710_100n;
+    const plainGroupWebId = `-1000${(-plainGroupId).toString()}`;
+
+    const sentWires: Array<{ chatId: string; text: string }> = [];
+    const rt = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+      store: createMemorySecureStore(),
+      archiveBackend: new MemoryWalArchiveBackend(),
+      relayHttpClient: OFFLINE_RELAY_HTTP,
+    });
+    bindRealGramJsHistory(rt, async (params: { chat?: ApiChat; text?: string }) => {
+      if (params?.text) sentWires.push({ chatId: params.chat?.id ?? '', text: params.text });
+      return { id: 600 + sentWires.length };
+    });
+    rt.setCurrentUser(uid.toString());
+    (rt as unknown as { telegramConnected: boolean }).telegramConnected = true;
+    await rt.ensureLoaded();
+    await rt.v2.ensureAccountLoaded(uid);
+    rt.v2.noteServerTime(BASE_TIME);
+
+    const plainGroupChat: ApiChat = {
+      id: plainGroupWebId,
+      title: 'Public Group',
+      type: 'chatTypeSuperGroup',
+      accessHash: '999999',
+    } as ApiChat;
+    for (const p of [v2Peer, plainPeer, otherPeer, optedOutPeer]) {
+      rt.onWorkerUpdate({ '@type': 'updateChat', id: p.toString(), chat: makeDmChat(p) });
+    }
+    rt.onWorkerUpdate({ '@type': 'updateChat', id: plainGroupWebId, chat: plainGroupChat });
+    rt.auto.setCachedGroupAdmins(uid, plainGroupId, new Set([adminUid]));
+
+    // Prune static v1 KEM pair cleanly
+    await rt.v2.initFreshV2Chat(uid, v2Peer, false);
+    await rt.auto.enableChat(uid, v2Peer, false);
+    await rt.auto.disableChat(uid, optedOutPeer, true);
+    invokeRequestMock.mockResolvedValue(new GramJs.messages.Messages({ messages: [], topics: [], chats: [], users: [] }));
+    rt.v2.noteServerTime(BASE_TIME + 15 * DAY);
+    (rt.v2 as unknown as { runtimes: Map<bigint, { lastMarkSyncedMs: number }> }).runtimes.get(uid)!.lastMarkSyncedMs = 0;
+    await rt.v2.onTelegramSynced(uid);
+    await rt.v2.onRelayPollFinished(uid, true);
+    expect(rt.auto.isLegacyV1StaticKemErased(uid)).toBe(true);
+
+    sentWires.length = 0;
+
+    // 1. Forged 2-byte and 16-byte malformed control payloads in an ordinary unencrypted DM
+    const garbage2Bytes = wrapBytes(new Uint8Array([SPIDER_CONTROL, TYPE_ANNOUNCE]));
+    const garbage16Bytes = wrapBytes(new Uint8Array([SPIDER_CONTROL, TYPE_ANNOUNCE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    for (const [idx, badWire] of [garbage2Bytes, garbage16Bytes].entries()) {
+      const garbageMsg = {
+        id: 1000 + idx, chatId: plainPeer.toString(), senderId: plainPeer.toString(), isOutgoing: false,
+        date: BASE_TIME + 15 * DAY, content: { text: { text: badWire } },
+      } as any;
+      rt.onWorkerUpdate({ '@type': 'newMessage', chatId: plainPeer.toString(), id: garbageMsg.id, message: garbageMsg });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(rt.v2.isV2ChatSync(uid, plainPeer)).toBe(false);
+    expect(sentWires).toHaveLength(0);
+    expect((rt.getChatUiState(plainPeer.toString()) as any).peerLegacyV1NeedsUpdate).toBe(false);
+    const sendPlainAfterGarbage = await rt.beforeCallApi('sendMessage', [{ chat: makeDmChat(plainPeer), text: 'Обычный привет' }]);
+    expect(sendPlainAfterGarbage.handled).toBe(false);
+
+    // 2. Valid v1 ANNOUNCE forwarded from a different chat (chatId mismatch)
+    const foreignId = generateIdentity(plainPeer);
+    const foreignAnn = createAnnounce(foreignId, wireChatId(uid, otherPeer), BigInt(BASE_TIME + 15 * DAY));
+    const foreignMsg = {
+      id: 1002, chatId: plainPeer.toString(), senderId: plainPeer.toString(), isOutgoing: false,
+      date: BASE_TIME + 15 * DAY + 1, content: { text: { text: foreignAnn } },
+    } as any;
+    rt.onWorkerUpdate({ '@type': 'newMessage', chatId: plainPeer.toString(), id: foreignMsg.id, message: foreignMsg });
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(rt.v2.isV2ChatSync(uid, plainPeer)).toBe(false);
+    expect(sentWires).toHaveLength(0);
+    const sendPlainAfterForeign = await rt.beforeCallApi('sendMessage', [{ chat: makeDmChat(plainPeer), text: 'Всё ещё открытый чат' }]);
+    expect(sendPlainAfterForeign.handled).toBe(false);
+
+    // 3. Valid v1 ANNOUNCE from a non-admin member in an unencrypted supergroup
+    const nonAdminId = generateIdentity(nonAdminUid);
+    const nonAdminAnn = createAnnounce(nonAdminId, wireChatId(uid, plainGroupId), BigInt(BASE_TIME + 15 * DAY + 2));
+    const groupMsg = {
+      id: 1003, chatId: plainGroupWebId, senderId: nonAdminUid.toString(), isOutgoing: false,
+      date: BASE_TIME + 15 * DAY + 2, content: { text: { text: nonAdminAnn } },
+    } as any;
+    rt.onWorkerUpdate({ '@type': 'newMessage', chatId: plainGroupWebId, id: groupMsg.id, message: groupMsg });
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(rt.v2.isV2ChatSync(uid, plainGroupId)).toBe(false);
+    expect(sentWires).toHaveLength(0);
+    const sendGroupPlain = await rt.beforeCallApi('sendMessage', [{ chat: plainGroupChat, text: 'Обычный чат группы' }]);
+    expect(sendGroupPlain.handled).toBe(false);
+
+    // 4. Valid v1 ANNOUNCE in an opted-out DM must not enable v2 or replace bubble text with update prompt
+    const optedId = generateIdentity(optedOutPeer);
+    const optedAnn = createAnnounce(optedId, wireChatId(uid, optedOutPeer), BigInt(BASE_TIME + 15 * DAY + 3));
+    const optedMsg = {
+      id: 1004, chatId: optedOutPeer.toString(), senderId: optedOutPeer.toString(), isOutgoing: false,
+      date: BASE_TIME + 15 * DAY + 3, content: { text: { text: optedAnn } },
+    } as any;
+    rt.onWorkerUpdate({ '@type': 'newMessage', chatId: optedOutPeer.toString(), id: optedMsg.id, message: optedMsg });
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(rt.v2.isV2ChatSync(uid, optedOutPeer)).toBe(false);
+    expect(sentWires).toHaveLength(0);
+    expect(optedMsg.content.text?.text).not.toContain('обновить');
+
+    await rt.v2.shutdownAll();
+  });
+
+  it('prunes v1 KEM despite a disabled old v1 chat retaining history keys, and re-enables it as v2-only without losing history', async () => {
+    const uid = 711_001n;
+    const v2Peer = 711_002n;
+    const disabledV1Peer = 711_003n;
+
+    const sentWires: Array<{ chatId: string; text: string }> = [];
+    const rt = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+      store: createMemorySecureStore(),
+      archiveBackend: new MemoryWalArchiveBackend(),
+      relayHttpClient: OFFLINE_RELAY_HTTP,
+    });
+    bindRealGramJsHistory(rt, async (params: { chat?: ApiChat; text?: string }) => {
+      if (params?.text) sentWires.push({ chatId: params.chat?.id ?? '', text: params.text });
+      return { id: 700 + sentWires.length };
+    });
+    rt.setCurrentUser(uid.toString());
+    (rt as unknown as { telegramConnected: boolean }).telegramConnected = true;
+    await rt.ensureLoaded();
+    await rt.v2.ensureAccountLoaded(uid);
+    rt.v2.noteServerTime(BASE_TIME);
+
+    for (const p of [v2Peer, disabledV1Peer]) {
+      rt.onWorkerUpdate({ '@type': 'updateChat', id: p.toString(), chat: makeDmChat(p) });
+    }
+
+    // Active v2 chat
+    await rt.v2.initFreshV2Chat(uid, v2Peer, false);
+    await rt.auto.enableChat(uid, v2Peer, false);
+
+    // Old v1 chat that generated a v1 key, registered in v2_chats (protocolVersion=1), encrypted an old msg, then got disabled (keys kept for history)
+    await rt.auto.enableChat(uid, disabledV1Peer, true);
+    const oldV1Key = rt.keyStore.keysForChat(uid, disabledV1Peer)[0]!;
+    expect(oldV1Key).toBeDefined();
+    await rt.v2.noteV1ChatKey(uid, disabledV1Peer, oldV1Key.keyId, oldV1Key.aeadKey);
+    const oldWire = sealEnvelope(
+      oldV1Key.aeadKey,
+      oldV1Key.keyId,
+      CONTEXT_MESSAGE,
+      wireChatId(uid, disabledV1Peer),
+      disabledV1Peer,
+      packBody('Старая история v1'),
+      false,
+      false,
+    );
+    await rt.auto.disableChat(uid, disabledV1Peer, false);
+    await rt.keyStore.setSendEnabled(uid, disabledV1Peer, false);
+    expect(rt.keyStore.keysForChat(uid, disabledV1Peer)).toHaveLength(1);
+
+    // After +15 days, static v1 KEM pair MUST be erased despite disabledV1Peer retaining history keys
+    invokeRequestMock.mockResolvedValue(new GramJs.messages.Messages({ messages: [], topics: [], chats: [], users: [] }));
+    rt.v2.noteServerTime(BASE_TIME + 15 * DAY);
+    (rt.v2 as unknown as { runtimes: Map<bigint, { lastMarkSyncedMs: number }> }).runtimes.get(uid)!.lastMarkSyncedMs = 0;
+    await rt.v2.onTelegramSynced(uid);
+    await rt.v2.onRelayPollFinished(uid, true);
+
+    expect(rt.auto.isLegacyV1StaticKemErased(uid)).toBe(true);
+
+    // Re-enabling disabledV1Peer MUST switch it to v2-only with ANNOUNCE_V2(needEpoch=true), fail-closed on send, while old history still decrypts
+    sentWires.length = 0;
+    const toggleRes = await rt.toggleChatEncryption(disabledV1Peer.toString(), undefined, makeDmChat(disabledV1Peer));
+    expect(toggleRes.ok).toBe(true);
+    expect(rt.v2.isV2ChatSync(uid, disabledV1Peer)).toBe(true);
+
+    const annV2Wire = sentWires
+      .filter((w) => w.chatId === disabledV1Peer.toString())
+      .map((w) => w.text)
+      .find((t) => {
+        const raw = unwrapBytes(t);
+        return Boolean(raw && raw.length >= 2 && raw[0] === SPIDER_CONTROL && raw[1] === TYPE_ANNOUNCE_V2);
+      });
+    expect(annV2Wire).toBeDefined();
+    const parsedAnnV2 = parseAnnounceV2(annV2Wire!);
+    expect(parsedAnnV2).toBeDefined();
+    expect((parsedAnnV2!.flags & ANNOUNCE_FLAG_NEED_EPOCH) !== 0).toBe(true);
+
+    // Must not send using old v1 key
+    await expect(rt.beforeCallApi('sendMessage', [{ chat: makeDmChat(disabledV1Peer), text: 'Не должно уйти по v1' }]))
+      .rejects.toBeInstanceOf(SpiderBlockedSendError);
+
+    // Old v1 history message must still decrypt cleanly!
+    const histMsg = {
+      id: 1101, chatId: disabledV1Peer.toString(), senderId: disabledV1Peer.toString(), isOutgoing: false,
+      date: BASE_TIME + 10, content: { text: { text: oldWire } },
+    } as any;
+    await rt.decryptApiMessageAsync(histMsg);
+    expect(histMsg.content.text?.text).toBe('Старая история v1');
+
+    await rt.v2.shutdownAll();
+  });
+
+  it('does not re-raise peerLegacyV1NeedsUpdate after ANNOUNCE_V2 with 0 epochs (confirmNewDevices) or before v2 loads', async () => {
+    const uid = 712_001n;
+    const v2Peer = 712_002n;
+    const peer3 = 712_003n;
+    const sharedStore = createMemorySecureStore();
+
+    const rt = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+      store: sharedStore,
+      archiveBackend: new MemoryWalArchiveBackend(),
+      relayHttpClient: OFFLINE_RELAY_HTTP,
+    });
+    bindRealGramJsHistory(rt, async () => ({ id: 800 }));
+    rt.setCurrentUser(uid.toString());
+    (rt as unknown as { telegramConnected: boolean }).telegramConnected = true;
+    await rt.ensureLoaded();
+    await rt.v2.ensureAccountLoaded(uid);
+    rt.v2.noteServerTime(BASE_TIME);
+
+    for (const p of [v2Peer, peer3]) {
+      rt.onWorkerUpdate({ '@type': 'updateChat', id: p.toString(), chat: makeDmChat(p) });
+    }
+    await rt.v2.initFreshV2Chat(uid, v2Peer, false);
+    await rt.auto.enableChat(uid, v2Peer, false);
+    invokeRequestMock.mockResolvedValue(new GramJs.messages.Messages({ messages: [], topics: [], chats: [], users: [] }));
+    rt.v2.noteServerTime(BASE_TIME + 15 * DAY);
+    (rt.v2 as unknown as { runtimes: Map<bigint, { lastMarkSyncedMs: number }> }).runtimes.get(uid)!.lastMarkSyncedMs = 0;
+    await rt.v2.onTelegramSynced(uid);
+    await rt.v2.onRelayPollFinished(uid, true);
+    expect(rt.auto.isLegacyV1StaticKemErased(uid)).toBe(true);
+
+    // Enable confirmNewDevices on peer3 so ANNOUNCE_V2 leaves device pending with 0 live epochs
+    await rt.toggleChatEncryption(peer3.toString(), undefined, makeDmChat(peer3));
+    await rt.v2.setConfirmNewDevices(uid, peer3, true);
+
+    const oldPeerId = generateIdentity(peer3);
+    const oldAnn = createAnnounce(oldPeerId, wireChatId(uid, peer3), BigInt(BASE_TIME + 15 * DAY));
+    const annMsg1 = {
+      id: 1201, chatId: peer3.toString(), senderId: peer3.toString(), isOutgoing: false,
+      date: BASE_TIME + 15 * DAY, content: { text: { text: oldAnn } },
+    } as any;
+    rt.onWorkerUpdate({ '@type': 'newMessage', chatId: peer3.toString(), id: annMsg1.id, message: annMsg1 });
+    await new Promise((r) => setTimeout(r, 30));
+    expect((rt.getChatUiState(peer3.toString()) as any).peerLegacyV1NeedsUpdate).toBe(true);
+
+    // Peer3 upgrades and sends ANNOUNCE_V2 -> device is pending (confirmNewDevices=true, 0 epochs!), flag clears
+    const upgradedPeer = new SpidergramDesktopRuntime(createMemoryAccountLockProvider(), {
+      store: createMemorySecureStore(),
+      archiveBackend: new MemoryWalArchiveBackend(),
+      relayHttpClient: OFFLINE_RELAY_HTTP,
+    });
+    upgradedPeer.registerUpdateEmitter(() => undefined);
+    upgradedPeer.registerRawApiCaller(async (method: string, ...args: unknown[]) => {
+      if (method === 'sendMessage') {
+        const text = (args[0] as { text?: string })?.text ?? '';
+        await rt.v2.onControlV2(uid, peer3, peer3, text, BASE_TIME + 15 * DAY + 5, false);
+        return { id: 1202 };
+      }
+      return undefined;
+    });
+    upgradedPeer.setCurrentUser(peer3.toString());
+    (upgradedPeer as unknown as { telegramConnected: boolean }).telegramConnected = true;
+    await upgradedPeer.ensureLoaded();
+    await upgradedPeer.v2.ensureAccountLoaded(peer3);
+    upgradedPeer.v2.noteServerTime(BASE_TIME + 15 * DAY + 5);
+    upgradedPeer.onWorkerUpdate({ '@type': 'updateChat', id: uid.toString(), chat: makeDmChat(uid) });
+    await upgradedPeer.v2.initFreshV2Chat(peer3, uid, false);
+    await upgradedPeer.v2.sendAnnounceV2(peer3, uid, false);
+
+    expect(rt.v2.hasLiveV2EpochsSync(uid, peer3)).toBe(false);
+    expect((rt.getChatUiState(peer3.toString()) as any).peerLegacyV1NeedsUpdate).toBe(false);
+
+    // Re-processing / scrolling back to the old v1 ANNOUNCE MUST NOT re-raise peerLegacyV1NeedsUpdate
+    const annMsgReRead = {
+      id: 1201, chatId: peer3.toString(), senderId: peer3.toString(), isOutgoing: false,
+      date: BASE_TIME + 15 * DAY, content: { text: { text: oldAnn } },
+    } as any;
+    rt.onWorkerUpdate({ '@type': 'newMessage', chatId: peer3.toString(), id: annMsgReRead.id, message: annMsgReRead });
+    await new Promise((r) => setTimeout(r, 30));
+    expect((rt.getChatUiState(peer3.toString()) as any).peerLegacyV1NeedsUpdate).toBe(false);
+    expect(rt.auto.hasPeerLegacyV1Incompatible(uid, peer3)).toBe(false);
+    expect(annMsgReRead.content.text?.text).not.toContain('обновить');
+
+    await upgradedPeer.v2.shutdownAll();
+    await rt.v2.shutdownAll();
+
+    // Cold-start test: auto loaded with pruned v1 KEM, while v2 runtime is NOT loaded yet -> must not warn!
+    const sharedLocks = createMemoryAccountLockProvider();
+    const holdLock = new AccountCoreLock(uid, sharedLocks);
+    expect(await holdLock.acquireOrStandby()).toBe(true);
+    const coldRt = new SpidergramDesktopRuntime(sharedLocks, {
+      store: sharedStore,
+      archiveBackend: new MemoryWalArchiveBackend(),
+      relayHttpClient: OFFLINE_RELAY_HTTP,
+    });
+    coldRt.registerUpdateEmitter(() => undefined);
+    coldRt.registerRawApiCaller(async () => undefined);
+    await coldRt.auto.load({ ownerUid: uid });
+    (coldRt as unknown as { currentUserId: bigint }).currentUserId = uid;
+    expect(coldRt.auto.isLegacyV1StaticKemErased(uid)).toBe(true);
+    expect(coldRt.v2.isAccountLoadedSync(uid)).toBe(false);
+    expect(coldRt.auto.hasPeerLegacyV1Incompatible(uid, peer3)).toBe(false);
+
+    // Direct check while v2 is not loaded
+    expect(coldRt.v2.shouldWarnLegacyV1PeerSync(uid, peer3, peer3, BASE_TIME + 15 * DAY)).toBe(false);
+    const directRes = await coldRt.auto.onControlMessageDetailed(
+      uid, peer3, peer3, oldAnn, BigInt(BASE_TIME + 15 * DAY),
+    );
+    expect(directRes.legacyV1NeedsUpdate).toBe(false);
+    expect(coldRt.auto.hasPeerLegacyV1Incompatible(uid, peer3)).toBe(false);
+
+    // Incoming message while v2 is unloaded/standby
+    const coldMsg = {
+      id: 1299, chatId: peer3.toString(), senderId: peer3.toString(), isOutgoing: false,
+      date: BASE_TIME + 15 * DAY, content: { text: { text: oldAnn } },
+    } as any;
+    coldRt.decryptApiMessageInPlace(coldMsg);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(coldMsg.content.text?.text).not.toContain('обновить');
+    expect(coldRt.auto.hasPeerLegacyV1Incompatible(uid, peer3)).toBe(false);
+
+    await coldRt.v2.shutdownAll();
+    await holdLock.release();
   });
 });
