@@ -7,6 +7,7 @@ import {
   MEDIA_CACHE_NAME_AVATARS,
   MEDIA_PROGRESSIVE_CACHE_NAME,
 } from '../../../config';
+import { addCallback } from '../../../lib/teact/teactn';
 import { updateAppBadge } from '../../../util/appBadge';
 import { MAIN_IDB_STORE } from '../../../util/browser/idb';
 import { toCredentialRequestOptions } from '../../../util/browser/passkeys';
@@ -77,6 +78,8 @@ spidergramRuntime.registerPeerLookup({
   getChat: (id) => getGlobal().chats.byId[id],
 });
 spidergramRuntime.registerUpdateEmitter((update) => getActions().apiUpdate(update));
+// A window that gets no updates of its own learns from here that the user has signed in or out
+addCallback(() => spidergramRuntime.adoptAccount());
 
 addActionHandler('initApi', async (global, actions): Promise<void> => {
   if (isInitializingApi) return;

@@ -155,6 +155,48 @@ const sentByAll = async (win: Window) => {
   return leaks;
 };
 
+describe('Signing out and in with several windows', () => {
+  it.each(['first', 'second'])('the %s window signs out, the other one follows the new account', async (which) => {
+    const app = createApp();
+    const first = app.openWindow();
+    await first.signIn(FIRST);
+    await encryptChat(first, FIRST);
+    const second = app.openWindow();
+    expect(await sentByAll(second)).toEqual([]);
+
+    await (which === 'first' ? first : second).runtime.forgetAccount();
+    await pause(50);
+    expect(await sentByAll(first)).toEqual([]);
+    expect(await sentByAll(second)).toEqual([]);
+    expect((await app.store.listPrefix!('')).filter((slot) => slot.includes(FIRST.toString()))).toEqual([]);
+
+    app.nameUser(undefined);
+    await first.signIn(SECOND);
+    await encryptChat(first, SECOND);
+    await pause(100);
+    expect(await sentByAll(first)).toEqual([]);
+    expect(await sentByAll(second)).toEqual([]);
+    expect(second.runtime.getCurrentUserId()).toBe(SECOND);
+    expect(looksEncrypted(JSON.parse(await first.sentBy('sendMessage'))[0].text)).toBe(true);
+  });
+
+  it('a window that stayed open works again when the same user signs in', async () => {
+    const app = createApp();
+    const first = app.openWindow();
+    await first.signIn(FIRST);
+    const second = app.openWindow();
+    expect(JSON.parse(await second.sentBy('sendMessage'))).toMatchObject([{ text: WORDS }]);
+    await first.runtime.forgetAccount();
+    await pause(50);
+    app.nameUser(undefined);
+    await first.signIn(FIRST);
+    await encryptChat(first, FIRST);
+    await pause(100);
+    expect(second.runtime.getCurrentUserId()).toBe(FIRST);
+    expect(await sentByAll(second)).toEqual([]);
+  });
+});
+
 describe('A topic that is made for a message', () => {
   it('gets a general name in an encrypted chat', async () => {
     const win = createApp().openWindow();

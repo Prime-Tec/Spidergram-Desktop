@@ -744,6 +744,8 @@ export class SpidergramDesktopRuntime {
   /** Optional fallback lookup into Web A global store (populated from IndexedDB cache on cold start) */
   private peerLookup: SpiderPeerLookup | undefined;
   private accountWaiters: NoneToVoidFunction[] = [];
+  /** The account that was signed out here while the app may still name it. */
+  private signedOutUserId: string | undefined;
   private refusalShownAt = 0;
   /** Only the window with the connection to Telegram gets its updates. */
   private hasOwnUpdates = false;
@@ -1128,12 +1130,15 @@ export class SpidergramDesktopRuntime {
   }
 
   /** Takes the account from the app, which may know it before `updateCurrentUser` comes. */
-  private adoptAccount(): void {
+  adoptAccount(): void {
     if (!this.peerLookup) return;
     if (!this.hasOwnUpdates) this.telegramConnected = Boolean(this.peerLookup.getIsConnected?.());
-    if (this.currentUserId !== 0n) return;
     const userId = this.peerLookup.getCurrentUserId?.();
-    if (userId && !this.forgottenAccounts.has(userId)) this.setCurrentUser(userId);
+    if (!userId) {
+      this.signedOutUserId = undefined;
+    } else if (userId !== this.signedOutUserId) {
+      this.setCurrentUser(userId);
+    }
   }
 
   /** Right after a login the account is named a little later. */
@@ -1813,9 +1818,8 @@ export class SpidergramDesktopRuntime {
             if (!isLeader) void this.showArchivedPendingMessages(ownerUid);
             break;
           case 'account_logout':
-            this.archive.markAccountForgotten(ownerUid);
             void this.archive.closeLocalHandle(ownerUid);
-            this.deactivateLeaderServicesForAccount(ownerUid);
+            void this.forgetAccount(ownerUid, true).catch(() => undefined);
             break;
         }
       };
@@ -2209,7 +2213,7 @@ export class SpidergramDesktopRuntime {
   }
 
   /** Wipes all local Spidergram secrets and the per-account encrypted archive on logout. */
-  async forgetAccount(ownerUid?: bigint): Promise<void> {
+  async forgetAccount(ownerUid?: bigint, isFromSibling?: boolean): Promise<void> {
     const uid = ownerUid ?? this.currentUserId;
     if (uid === 0n) return;
     const uidStr = uid.toString();
@@ -2218,6 +2222,7 @@ export class SpidergramDesktopRuntime {
     this.forgottenAccounts.add(uidStr);
     if (uid === this.currentUserId) {
       this.currentUserId = 0n;
+      this.signedOutUserId = uidStr;
     }
     this.archive.markAccountForgotten(uid);
     this.stopBackupScheduler();
@@ -2244,7 +2249,7 @@ export class SpidergramDesktopRuntime {
     this.circle.stopPolling();
     this.avatars.clear();
     // Notify sibling windows to close their DB handles immediately before deleteDatabase runs
-    this.postToSiblings(uid, { type: 'account_logout' });
+    if (!isFromSibling) this.postToSiblings(uid, { type: 'account_logout' });
     this.closeSyncChannels(uid);
 
     const errors: Error[] = [];
