@@ -524,7 +524,7 @@ const PLAINTEXT_CHECKED_METHODS = new Set<keyof Methods>([
   'uploadRichMedia', 'translateText', 'translateRichMessage', 'fetchMessageSummary', 'transcribeAudio',
   'togglePeerTranslations', 'toggleAutoTranslation', 'searchMessagesInChat', 'forwardMessages', 'forwardApiMessages',
   'forwardMessagesLocal', 'sendPollVote', 'appendPollAnswer', 'closePoll', 'toggleTodoCompleted', 'appendTodoList',
-  'editTodo', 'saveDraft', 'editMessage', 'loadPollOptionResults',
+  'editTodo', 'saveDraft', 'editMessage', 'loadPollOptionResults', 'createTopic',
 ]);
 /** What the user sends: if that is refused, the app says so. */
 const SENDING_METHODS = new Set<keyof Methods>([
@@ -561,6 +561,7 @@ const CLEARED_ENCRYPTED_SEND_FIELDS = {
 export const V2_TEXT_STANDBY_BLOCKED = 'Spidergram: ключ активен в другом окне приложения';
 const TEXT_ACCOUNT_LOADING = 'Spidergram: аккаунт ещё загружается, поэтому ничего не отправлено. '
   + 'Попробуйте ещё раз через несколько секунд';
+const TEXT_NEW_TOPIC = 'Новая тема';
 /** A burst of refusals, as for an album, is shown once. */
 const REFUSAL_SHOWN_MS = 3000;
 export const V2_TEXT_ACCOUNT_UNREADABLE = 'Spidergram: не удалось прочитать данные защиты этого аккаунта';
@@ -4240,6 +4241,15 @@ export class SpidergramDesktopRuntime {
     if (fnName === 'fetchPreparedInlineMessage') {
       if (this.isOpenChatEncryptedOrWaiting()) {
         return { handled: true, response: undefined };
+      }
+    }
+
+    // In an encrypted chat a topic that is made for a message gets a general name
+    if (fnName === 'createTopic') {
+      const [params] = args as MethodArgs<'createTopic'>;
+      if (params.isTitleMissing && this.shouldBlockPlaintext(params.chat.id)) {
+        if (!this.v2.isLeader(this.currentUserId)) return { handled: true, response: undefined };
+        return { handled: false, args: [{ ...params, title: TEXT_NEW_TOPIC }] as unknown as MethodArgs<T> };
       }
     }
 
