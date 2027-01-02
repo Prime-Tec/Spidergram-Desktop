@@ -75,19 +75,13 @@ export function createDpapiSecureStore(): SecureStoreBackend {
   };
 }
 
+/** False if another process has the account; throws if Windows has refused the lock itself. */
 export async function acquireAccountProcessLock(ownerUid: bigint, instanceId: string): Promise<boolean> {
   if (!isTauriRuntime()) return true;
-  try {
-    return await tauriInvoke<boolean>('spider_account_lock_acquire', {
-      ownerUid: ownerUid.toString(),
-      instanceId,
-    });
-  } catch (err) {
-    // Not "another window has the key": the call itself failed
-    // eslint-disable-next-line no-console
-    console.error('[Spidergram] account lock call failed:', err);
-    return false;
-  }
+  return tauriInvoke<boolean>('spider_account_lock_acquire', {
+    ownerUid: ownerUid.toString(),
+    instanceId,
+  });
 }
 
 export async function releaseAccountProcessLock(ownerUid: bigint, instanceId: string): Promise<void> {
@@ -159,14 +153,16 @@ export async function relayHttpGetBytes(url: string): Promise<Uint8Array> {
   return new Uint8Array(await resp.arrayBuffer());
 }
 
-export async function setWindowScreenProtection(enabled: boolean): Promise<void> {
-  if (!isTauriRuntime()) {
-    return;
-  }
+/** False if Windows has refused, as older builds do. */
+export async function setWindowScreenProtection(enabled: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
   try {
     await tauriInvoke<void>('spider_set_screen_protection', { enabled });
-  } catch {
-    // Best-effort on older Windows builds
+    return true;
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.error('[Spidergram] screen protection call failed:', err);
+    return false;
   }
 }
 
@@ -277,6 +273,7 @@ export async function checkDesktopUpdate(): Promise<DesktopUpdateCheckResult> {
         isPortable: info.isPortable,
         canSelfUpdate: info.canSelfUpdate,
         hasUpdate: false,
+        error: res.status === 403 ? 'Не удалось проверить подпись обновления' : undefined,
       };
     }
     if (res.status !== 200) {

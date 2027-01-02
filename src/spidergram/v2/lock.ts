@@ -172,12 +172,19 @@ export class AccountCoreLock {
       releaseWeb();
       return false;
     }
-    const hasProcessLock = await this.provider.acquireProcessLock(this.ownerUid, this.instanceId).catch(() => false);
+    let isRefused = false;
+    const hasProcessLock = await this.provider.acquireProcessLock(this.ownerUid, this.instanceId).catch((err) => {
+      // eslint-disable-next-line no-console
+      console.error('[Spidergram] account lock call failed:', err);
+      isRefused = true;
+      return false;
+    });
     if (!hasProcessLock || this.closed) {
       if (hasProcessLock) await this.releaseProcessLock();
-      this.isOwnedElsewhere = !hasProcessLock;
+      this.isOwnedElsewhere = !hasProcessLock && !isRefused;
       // Only the poll notices when another process lets the account go, so it must be quick again
-      if (!hasProcessLock) this.failedTakeovers = 0;
+      if (isRefused) this.failedTakeovers++;
+      else if (!hasProcessLock) this.failedTakeovers = 0;
       releaseWeb();
       return false;
     }

@@ -490,6 +490,8 @@ export interface SpiderChatUiState {
   standbyText: string;
   hasSendableKey: boolean;
   waitsForKey: boolean;
+  /** Screenshots have to be blocked in the open chat, and Windows has refused. */
+  isScreenExposed: boolean;
   canSendAdminHistory30d: boolean;
   scheduledTooFarWarning?: string;
   scheduledGroupWarning?: string;
@@ -644,6 +646,7 @@ export class SpidergramDesktopRuntime {
   /** "ownerUid:dialogId" -> opening and joining run one after another, so that only one of them sends the introduction. */
   private readonly openingSteps = new Map<string, Promise<unknown>>();
   private readonly joining = new Set<string>();
+  private isScreenExposed = false;
   private readonly joinAgain = new Set<string>();
   /** "ownerUid:dialogId" -> key id -> date of a message under it. */
   private readonly missedKeys = new Map<string, Map<number, number>>();
@@ -3133,7 +3136,13 @@ export class SpidergramDesktopRuntime {
         || this.v2.hasLiveV2EpochsSync(uid, dialogId));
     const noShots = hasEnc && this.securityPrefs.effective(uid, dialogId).noScreenshots;
     const noCopyProt = uid !== 0n && dialogId > 0n && this.noCopy.isProtected(uid, dialogId);
-    void setWindowScreenProtection(Boolean(noShots || noCopyProt));
+    const isProtected = Boolean(noShots || noCopyProt);
+    void setWindowScreenProtection(isProtected).then((isDone) => {
+      const isExposed = isProtected && !isDone;
+      if (isExposed === this.isScreenExposed) return;
+      this.isScreenExposed = isExposed;
+      this.notifyUi();
+    });
   }
 
   // ---- A5 / A6 Security settings helpers for UI ----
@@ -3371,6 +3380,7 @@ export class SpidergramDesktopRuntime {
       standbyText: this.standbyText(uid),
       hasSendableKey,
       waitsForKey,
+      isScreenExposed: this.isScreenExposed && webChatId === this.openWebChatId,
       canSendAdminHistory30d,
       scheduledTooFarWarning: this.scheduledWarningByChat.get(webChatId),
       scheduledGroupWarning: this.getScheduledGroupWarning(webChatId),

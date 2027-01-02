@@ -273,6 +273,12 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
           </div>
         )}
 
+        {state.isScreenExposed && (
+          <div className="spider-notice is-warn">
+            Windows не дала скрыть окно: снимки и запись экрана этого чата сейчас возможны.
+          </div>
+        )}
+
         {state.scheduledTooFarWarning && (
           <div className="spider-notice is-warn">
             {state.scheduledTooFarWarning}
