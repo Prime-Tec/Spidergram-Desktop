@@ -62,6 +62,7 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
   const [confirmAdminHistoryDev, setConfirmAdminHistoryDev] = useState<{ deviceKey: string; label: string; code: string } | undefined>(undefined);
   const [postApproveHistoryOffer, setPostApproveHistoryOffer] = useState<{ deviceKey: string; label: string; code: string } | undefined>(undefined);
   const [confirmForgetKeys, setConfirmForgetKeys] = useState(false);
+  const [confirmCreateKey, setConfirmCreateKey] = useState(false);
 
   const [adminNotice, setAdminNotice] = useState(() => spidergramRuntime.getLastAdminHistoryNotice());
 
@@ -132,6 +133,13 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
     if (isBlockedInStandby()) return;
     const ok = await spidergramRuntime.rotateChatKey(chatId);
     setStatusMsg(ok ? 'Ключ чата сменён и разослан доверенным устройствам.' : 'Не удалось сменить ключ.');
+  };
+
+  const handleConfirmCreateKey = async () => {
+    setConfirmCreateKey(false);
+    if (isBlockedInStandby()) return;
+    const ok = await spidergramRuntime.rotateChatKey(chatId);
+    setStatusMsg(ok ? 'Новый ключ шифрования создан.' : 'Не удалось создать ключ.');
   };
 
   const handlePingRelay = async () => {
@@ -300,6 +308,34 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
             >
               Писать без шифрования, пока ждём
             </button>
+          </div>
+        )}
+
+        {state.waitsForKey && !confirmCreateKey && (
+          <div className="spider-row">
+            <span className="spider-hint" style="margin-top:0;">Никто не отвечает?</span>
+            <button type="button" className="spider-btn secondary" onClick={() => setConfirmCreateKey(true)}>
+              Не ждать: создать новый ключ
+            </button>
+          </div>
+        )}
+        {state.waitsForKey && confirmCreateKey && (
+          <div className="spider-confirm-card">
+            <div className="spider-confirm-title">Создать новый ключ шифрования?</div>
+            <div className="spider-hint" style="margin-bottom:0.45rem;">
+              {chatId.startsWith('-')
+                ? 'Если в группе уже есть общий ключ, создание нового разделит переписку, пока устройства не подтвердят '
+                + 'друг друга. Создавайте новый ключ, только если старых ключей ни у кого не осталось.'
+                : 'Будет создан новый ключ шифрования и сразу отправлен собеседнику.'}
+            </div>
+            <div className="spider-row" style="justify-content:flex-end;margin-bottom:0;">
+              <button type="button" className="spider-btn secondary" onClick={() => setConfirmCreateKey(false)}>
+                Отмена
+              </button>
+              <button type="button" className="spider-btn" onClick={() => void handleConfirmCreateKey()}>
+                Создать
+              </button>
+            </div>
           </div>
         )}
 

@@ -3,7 +3,9 @@ import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 
-import { envelopeKind, SPIDER_CONTROL, unwrapBytes } from '../core/codec';
+import {
+  envelopeKind, looksEncrypted, SPIDER_CONTROL, unwrapBytes,
+} from '../core/codec';
 import { createAnnounce, generateIdentity, TYPE_ANNOUNCE } from '../core/control';
 import { TYPE_ANNOUNCE_V2 } from '../v2/codec';
 import {
@@ -413,5 +415,90 @@ describe('two people without a key', () => {
     await pass(5);
     expect(bob.texts()).toContain('от А');
     expect(alice.texts()).toContain('от Б');
+  });
+});
+
+describe('the lock on a new device', () => {
+  /** The program has seen only the last message of the chat. */
+  async function openWithLastMessage() {
+    const { pc, telegram } = world;
+    await pc.open();
+    const { id, date, text } = telegram.messages[telegram.messages.length - 1];
+    telegram.messages = [];
+    pc.receive({
+      '@type': 'newMessage',
+      chatId: pc.peer.id,
+      id,
+      message: {
+        id, chatId: pc.peer.id, senderId: pc.peer.id, date, isOutgoing: false, content: { text: { text } },
+      },
+    } as never);
+  }
+
+  it('waits for the key of a chat that is encrypted already', async () => {
+    const {
+      alice, bob, pc, pass,
+    } = world;
+    await startV1();
+    await openWithLastMessage();
+    const newKeys = watchNewKeys(pc);
+    await pc.win.toggleChatEncryption(pc.peer.id, undefined, pc.peer);
+    await pass(15);
+    expect(newKeys).not.toHaveBeenCalled();
+    await pc.api('sendMessage', { text: 'потом' });
+    await pass(5);
+    for (const phone of [alice, bob]) {
+      expect(phone.texts()).toContain('потом');
+      expect(phone.texts().filter((text) => text && looksEncrypted(text))).toEqual([]);
+    }
+  });
+
+  it('sends nothing under a key that only this device has', async () => {
+    const {
+      alice, bob, pc, pass,
+    } = world;
+    await startV1();
+    await openWithLastMessage();
+    await pc.win.toggleChatEncryption(pc.peer.id, undefined, pc.peer);
+    const sent = pc.api('sendMessage', { text: 'сразу' }).catch(() => undefined);
+    await pass(30);
+    await sent;
+    for (const phone of [alice, bob]) {
+      expect(phone.texts().filter((text) => text && looksEncrypted(text))).toEqual([]);
+    }
+  });
+
+  it('makes a key at once where the others have been silent for days', async () => {
+    const {
+      alice, bob, pc, pass,
+    } = world;
+    await startV1();
+    await alice.kill();
+    await bob.kill();
+    vi.setSystemTime(Date.now() + 4 * 86400 * 1000);
+    await openWithLastMessage();
+    await pc.win.toggleChatEncryption(pc.peer.id, undefined, pc.peer);
+    await pass(1);
+    expect(pc.win.hasAnySendableKey(BOB, ALICE)).toBe(true);
+  });
+
+  it('a person who gets no answer can make a key', async () => {
+    const {
+      alice, bob, pc, pass, look,
+    } = world;
+    await startV1();
+    await alice.kill();
+    await bob.kill();
+    await pass(3600);
+    await pc.open();
+    await look(pc);
+    await pass(60);
+    expect(pc.win.hasAnySendableKey(BOB, ALICE)).toBe(false);
+    expect(await pc.win.rotateChatKey(pc.peer.id)).toBe(true);
+    expect(pc.win.hasAnySendableKey(BOB, ALICE)).toBe(true);
+    await pc.api('sendMessage', { text: 'без ответа' });
+    await alice.open();
+    await look(alice);
+    expect(alice.texts()).toContain('без ответа');
   });
 });

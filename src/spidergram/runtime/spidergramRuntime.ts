@@ -567,6 +567,8 @@ const ASK_FOR_KEY_AFTER_MS = 5000;
 const MAX_MISSED_KEYS = 32;
 const MAX_UNREAD_MESSAGES = 300;
 const MAX_CONTROLS_BEFORE_JOIN = 100;
+/** Older messages do not mean that somebody would answer a key request. */
+const RECENT_TRAFFIC_SECONDS = 3 * 86400;
 const NO_COPY_ON_TEXT = '🚫 Spidergram: копировать и пересылать сообщения этого чата теперь нельзя';
 const NO_COPY_OFF_TEXT = '✅ Spidergram: копировать и пересылать сообщения этого чата снова можно';
 const DEFAULT_PART_CIPHER_LIMIT = 2000n * 1024n * 1024n;
@@ -634,6 +636,8 @@ export class SpidergramDesktopRuntime {
   private readonly groupAdminsRefreshInFlight = new Set<string>();
   /** "ownerUid:dialogId" -> who was seen writing with Spidergram there, while this device does not take part. */
   private readonly spiderSenders = new Map<string, Set<bigint>>();
+  /** "ownerUid:dialogId" -> date of the latest message of Spidergram there. */
+  private readonly spiderTraffic = new Map<string, number>();
   /** Key exchange of chats where this device does not take part: read when it joins, answered by nobody until then. */
   private readonly controlsBeforeJoin = new Map<string, Map<string, EarlierControl>>();
   /** "ownerUid:dialogId" -> opening and joining run one after another, so that only one of them sends the introduction. */
@@ -2176,6 +2180,7 @@ export class SpidergramDesktopRuntime {
     this.knownAdminDialogs.clear();
     this.groupAdminsCache.clear();
     this.spiderSenders.clear();
+    this.spiderTraffic.clear();
     this.controlsBeforeJoin.clear();
     this.missedKeys.clear();
     this.unreadByKey.clear();
@@ -2916,6 +2921,7 @@ export class SpidergramDesktopRuntime {
     const ck = `${ownerUid}:${dialogId}`;
     const now = this.v2.serverNowSeconds();
     const date = msg.date || now;
+    this.spiderTraffic.set(ck, Math.max(date, this.spiderTraffic.get(ck) ?? 0));
     if (senderUid <= 0n || senderUid === ownerUid || this.auto.isAutoEnabled(ownerUid, dialogId)) return;
     if (date <= now - Number(SPIDER_KEY_KEEP_SECONDS)) return;
     const senders = this.spiderSenders.get(ck) ?? new Set<bigint>();
@@ -3038,6 +3044,14 @@ export class SpidergramDesktopRuntime {
     this.spiderSenders.delete(ck);
     this.notifyUi();
     return false;
+  }
+
+  /** Whether others encrypt here already, so that their key is to be asked for and a new one would compete with it. */
+  private isEncryptedByOthers(ownerUid: bigint, dialogId: bigint): boolean {
+    const latest = this.spiderTraffic.get(`${ownerUid}:${dialogId}`) ?? 0;
+    return latest > this.v2.serverNowSeconds() - RECENT_TRAFFIC_SECONDS
+      || this.auto.listDevices(ownerUid, dialogId)
+        .some(({ isSelf, state }) => !isSelf && state !== DEVICE_STATE_REJECTED);
   }
 
   private keepControlBeforeJoin(ownerUid: bigint, dialogId: bigint, control: EarlierControl): void {
@@ -3612,13 +3626,13 @@ export class SpidergramDesktopRuntime {
         await this.auto.enableChat(uid, dialogId, false);
         await this.keyStore.setSendEnabledForV2(uid, dialogId, true);
         await this.v2.sendAnnounceV2(uid, dialogId, true);
+      } else if (this.auto.isAutoEnabled(uid, dialogId) && this.isEncryptedByOthers(uid, dialogId)) {
+        await this.auto.announceIfNeeded(uid, dialogId);
       } else {
-        await this.auto.enableChat(uid, dialogId, true);
-        const created = this.keyStore.keysForChat(uid, dialogId)[0];
-        if (created) {
-          await this.v2.noteV1ChatKey(uid, dialogId, created.keyId, created.aeadKey);
-          void this.relay.sendHelloIfNeeded(created);
-        }
+        await this.auto.enableChat(
+          uid, dialogId, !this.isEncryptedByOthers(uid, dialogId), () => this.readControlsBeforeJoin(uid, dialogId),
+        );
+        await this.noteNewestKey(uid, dialogId);
         await this.v2.sendAnnounceV2(uid, dialogId, false);
       }
     } else if (topicId !== 0n) {
@@ -3641,6 +3655,13 @@ export class SpidergramDesktopRuntime {
     this.refreshWindowScreenProtection();
     this.notifyUi();
     return { ok: true };
+  }
+
+  private async noteNewestKey(ownerUid: bigint, dialogId: bigint): Promise<void> {
+    const [key] = this.keyStore.keysForChat(ownerUid, dialogId);
+    if (!key) return;
+    await this.v2.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.aeadKey);
+    void this.relay.sendHelloIfNeeded(key);
   }
 
   async agreePlainWait(webChatId: string): Promise<void> {
@@ -3769,7 +3790,11 @@ export class SpidergramDesktopRuntime {
       this.notifyUi();
       return ok;
     }
+    if (!this.auto.isAutoEnabled(this.currentUserId, dialogId)) {
+      await this.auto.enableChat(this.currentUserId, dialogId, false);
+    }
     const res = await this.auto.rotateKey(this.currentUserId, dialogId);
+    if (res) await this.noteNewestKey(this.currentUserId, dialogId);
     return Boolean(res);
   }
 
