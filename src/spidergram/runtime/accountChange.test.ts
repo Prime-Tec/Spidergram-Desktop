@@ -252,4 +252,52 @@ describe('While the key of a chat is being renewed', () => {
     }
     expect(kept()).toMatchObject([{ chat: peerChat, text: WORDS }]);
   });
+
+  it.each([SECOND, FIRST])('messages that wait for the key are not sent after a sign-out, next account %s', async (next) => {
+    const app = createApp();
+    const win = app.openWindow();
+    await win.signIn(FIRST);
+    await win.runtime.auto.enableChat(FIRST, PEER, false);
+    const isV2 = vi.spyOn(win.runtime.v2, 'isV2ChatSync').mockReturnValue(true);
+    const ready = vi.spyOn(win.runtime.v2, 'ensureEpochForSend').mockResolvedValue('KEYS_PENDING');
+    await win.sentBy('sendMessage');
+    await win.sentBy('sendMessage');
+
+    let askedFirst!: () => void;
+    const isAsked = new Promise<void>((resolve) => { askedFirst = resolve; });
+    let refuse!: (err: Error) => void;
+    ready.mockImplementationOnce(() => new Promise((_, reject) => {
+      refuse = reject;
+      askedFirst();
+    }));
+    const retrying = win.runtime['retryPendingV2Sends'](FIRST, PEER);
+    await isAsked;
+    await win.runtime.forgetAccount();
+    app.nameUser(undefined);
+    isV2.mockRestore();
+    ready.mockRestore();
+    await win.signIn(next);
+    win.raw.length = 0;
+    refuse(new Error('signed out'));
+    await retrying;
+    expect(JSON.stringify(win.raw)).not.toContain(WORDS);
+  });
+
+  it('a slow sign-out does not take the waiting messages of the next account', async () => {
+    const app = createApp();
+    const win = app.openWindow();
+    await win.signIn(FIRST);
+    let finishWipe!: () => void;
+    vi.spyOn(win.runtime.music, 'forgetAccount').mockReturnValueOnce(new Promise((resolve) => { finishWipe = resolve; }));
+    const leaving = win.runtime.forgetAccount();
+    app.nameUser(undefined);
+    await win.signIn(SECOND);
+    await win.runtime.auto.enableChat(SECOND, PEER, false);
+    vi.spyOn(win.runtime.v2, 'isV2ChatSync').mockReturnValue(true);
+    vi.spyOn(win.runtime.v2, 'ensureEpochForSend').mockResolvedValue('KEYS_PENDING');
+    await win.sentBy('sendMessage');
+    finishWipe();
+    await leaving;
+    expect(win.runtime['pendingV2SendsByDialog'].get(PEER)).toHaveLength(1);
+  });
 });

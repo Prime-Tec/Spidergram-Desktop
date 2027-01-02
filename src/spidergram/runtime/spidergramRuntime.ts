@@ -686,8 +686,8 @@ export class SpidergramDesktopRuntime {
 
   /** Release B4: send-time encryption intent per "webChatId:localOrMsgId" (never false on missing/expired keys). */
   private readonly outgoingIntentByMsgKey = new Map<string, boolean>();
-  /** Step 0: queued outgoing sends blocked by keys_pending awaiting onSendableEpochReady auto-retry. */
-  private readonly pendingV2SendsByDialog = new Map<bigint, Array<{ args: MethodArgs<'sendMessage'>; retries: number }>>();
+  /** Sends that wait for a key, see onSendableEpochReady. They belong to the account: signing out begins a new map. */
+  private pendingV2SendsByDialog = new Map<bigint, Array<{ args: MethodArgs<'sendMessage'>; retries: number }>>();
   /** Map wireHex -> { chatId, msgId } for live UI update when UNKNOWN_EPOCH pending wires decrypt. */
   private readonly pendingUnknownMsgByWire = new Map<string, {
     chatId: string;
@@ -2228,6 +2228,7 @@ export class SpidergramDesktopRuntime {
     if (uid === this.currentUserId) {
       this.currentUserId = 0n;
       this.signedOutUserId = uidStr;
+      this.pendingV2SendsByDialog = new Map();
     }
     this.archive.markAccountForgotten(uid);
     this.stopBackupScheduler();
@@ -2282,7 +2283,6 @@ export class SpidergramDesktopRuntime {
     ]);
 
     this.outgoingIntentByMsgKey.clear();
-    this.pendingV2SendsByDialog.clear();
     this.pendingUnknownMsgByWire.clear();
     this.knownAdminDialogs.clear();
     this.groupAdminsCache.clear();
@@ -5180,23 +5180,27 @@ export class SpidergramDesktopRuntime {
 
   private async retryPendingV2Sends(ownerUid: bigint, dialogId: bigint): Promise<void> {
     if (ownerUid !== this.currentUserId || !this.rawCallApi) return;
-    const queued = this.pendingV2SendsByDialog.get(dialogId);
+    const pending = this.pendingV2SendsByDialog;
+    const queued = pending.get(dialogId);
     if (!queued || queued.length === 0) return;
-    this.pendingV2SendsByDialog.delete(dialogId);
+    pending.delete(dialogId);
+    const isSameAccount = () => ownerUid === this.currentUserId && pending === this.pendingV2SendsByDialog;
     for (const item of queued) {
+      if (!isSameAccount()) return;
       try {
         const retryArgs = [
           { ...item.args[0], shouldKeepDraft: true },
           ...item.args.slice(1),
         ] as MethodArgs<'sendMessage'>;
         const pre = await this.interceptSendMessage(retryArgs, item.retries + 1);
+        if (!isSameAccount()) return;
         if (!pre.handled) {
           const res = await this.rawCallApi('sendMessage', ...pre.args);
           await this.afterCallApi('sendMessage', pre.args, res);
           pre.afterSend?.();
         }
       } catch (err) {
-        if (err instanceof SpiderBlockedSendError && !err.isQueued && ownerUid === this.currentUserId) {
+        if (err instanceof SpiderBlockedSendError && !err.isQueued && isSameAccount()) {
           await this.keepRefused('sendMessage', item.args, err.message);
         }
       }
