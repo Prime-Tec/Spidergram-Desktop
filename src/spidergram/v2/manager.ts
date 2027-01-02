@@ -3736,6 +3736,7 @@ export class SpiderV2Manager {
       await this.onEpochInstalled(rt, dialogId, parsed.epochId);
       return;
     }
+    if (!this.autoEngine.isAutoEnabled(ownerUid, dialogId) && !this.isV2ChatSync(ownerUid, dialogId)) return;
 
     const searchKey = `${dialogId}:${epHex}`;
     const nowMs = monotonicMs();
@@ -3840,6 +3841,9 @@ export class SpiderV2Manager {
     // 4. Rate-limited NEED_EPOCH announce (never for ancient >30d history)
     const now = this.serverNowSeconds();
     if (msgDate > 0 && now - msgDate > 30 * 86400) return;
+    // Nobody gives out epochs that are older than the last request
+    const askedAt = Number(rt.store.getMeta(`ann_v2:${wCid.toString()}`));
+    if (msgDate > 0 && msgDate <= askedAt && this.hasLiveV2EpochsSync(rt.ownerUid, dialogId)) return;
     const dKey = dialogId.toString();
     const lastAsk = rt.lastNeedEpochAtSec.get(dKey);
     if (lastAsk !== undefined && now - lastAsk < NEED_EPOCH_COOLDOWN_SEC) return;

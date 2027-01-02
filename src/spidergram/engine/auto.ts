@@ -42,6 +42,8 @@ const SERVE_HISTORY_SECONDS = 30n * 24n * 3600n;
 const SERVE_MAX_EPOCHS = 3;
 const REANNOUNCE_GAP_SECONDS = 6n * 3600n;
 const CLOCK_SKEW_SECONDS = 300n;
+const KEYLESS_PAIR_WINDOW_SECONDS = 600n;
+const KEYLESS_PAIR_WAIT_MS = 8000;
 const MAX_HELD_KEYS = 8;
 const MAX_VOUCHES = 512;
 export const MAX_DM_NEW_DEVICE_ROTATIONS_PER_DAY = 8;
@@ -118,7 +120,8 @@ export interface DeviceInfoView {
 }
 
 export interface AutoTransport {
-  sendControlMessage(ownerUid: bigint, dialogId: bigint, wire: string): Promise<void>;
+  /** False if Telegram has not taken it. */
+  sendControlMessage(ownerUid: bigint, dialogId: bigint, wire: string): Promise<boolean | void>;
   getGroupAdmins?(ownerUid: bigint, dialogId: bigint): Promise<Set<bigint> | undefined>;
   onStateChanged?(ownerUid: bigint, dialogId: bigint): void;
   onNewKeyReceived?(ownerUid: bigint, dialogId: bigint, key: SpiderChatKey): void;
@@ -359,6 +362,10 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
   private readonly chats = new Map<string, ChatAutoState>();
   private readonly optedOut = new Set<string>();
   private readonly cachedAdmins = new Map<string, Set<bigint>>();
+  private readonly announcing = new Map<string, Promise<void>>();
+  /** Private chats where somebody has asked for a key while this device had none -> when that was. */
+  private readonly keylessPairs = new Map<string, bigint>();
+  private readonly keylessPairChecks = new Set<string>();
   private v2ChatGuard?: (ownerUid: bigint, dialogId: bigint) => boolean;
   private v2HasSomethingOf?: (ownerUid: bigint, dialogId: bigint, userId: bigint) => boolean;
   private v2LegacyPeerWarnCheck?: (ownerUid: bigint, dialogId: bigint, senderUid: bigint, msgDateSec: number) => boolean;
@@ -992,7 +999,9 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
   }
 
   /** Enables E2E encryption on a chat, generating a key if none exists or announcing to join. */
-  async enableChat(ownerUid: bigint, dialogId: bigint, createNewKey: boolean): Promise<void> {
+  async enableChat(
+    ownerUid: bigint, dialogId: bigint, createNewKey: boolean, beforeAnnouncing?: () => Promise<void>,
+  ): Promise<void> {
     if (ownerUid === 0n || !this.canWrite(ownerUid)) return;
     let legacyErased = false;
     await this.enqueueWrite(ownerUid, undefined, async () => {
@@ -1014,6 +1023,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       }
       await this.persistAccountLocked(ownerUid);
     });
+    await beforeAnnouncing?.();
     if (!legacyErased) {
       await this.announceIfNeeded(ownerUid, dialogId, true);
     }
@@ -1056,7 +1066,17 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     await this.announceIfNeeded(ownerUid, dialogId, true);
   }
 
-  async announceIfNeeded(ownerUid: bigint, dialogId: bigint, force = false): Promise<void> {
+  announceIfNeeded(ownerUid: bigint, dialogId: bigint, force = false): Promise<void> {
+    const id = `${chatMapKey(ownerUid, dialogId)}:${force}`;
+    let announcement = this.announcing.get(id);
+    if (!announcement) {
+      announcement = this.announce(ownerUid, dialogId, force).finally(() => this.announcing.delete(id));
+      this.announcing.set(id, announcement);
+    }
+    return announcement;
+  }
+
+  private async announce(ownerUid: bigint, dialogId: bigint, force: boolean): Promise<void> {
     if (ownerUid === 0n || !this.canWrite(ownerUid) || this.isLegacyV1StaticKemErased(ownerUid)) return;
     const prepared = await this.enqueueWrite(ownerUid, undefined, async () => {
       const id = await this.ensureIdentityLocked(ownerUid);
@@ -1071,7 +1091,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     });
     if (!prepared) return;
     // The network is awaited outside the queue, so that rereads of the disk never wait for it
-    await this.transport.sendControlMessage(ownerUid, dialogId, prepared.wire);
+    if (await this.transport.sendControlMessage(ownerUid, dialogId, prepared.wire) === false) return;
     // A reread during the network call may have replaced the chat state
     await this.enqueueWrite(ownerUid, undefined, async () => {
       const freshState = this.getOrCreateChat(ownerUid, dialogId);
@@ -1080,6 +1100,30 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       }
       await this.persistAccountLocked(ownerUid);
     });
+    this.scheduleKeylessPairCheck(ownerUid, dialogId);
+  }
+
+  /** Both people of a private chat may be waiting for a key of the other: then one of them makes it. */
+  private scheduleKeylessPairCheck(ownerUid: bigint, dialogId: bigint): void {
+    const ck = chatMapKey(ownerUid, dialogId);
+    if (!this.isKeylessPair(ownerUid, dialogId) || this.keylessPairChecks.has(ck)) return;
+    this.keylessPairChecks.add(ck);
+    setTimeout(() => {
+      this.keylessPairChecks.delete(ck);
+      if (!this.isKeylessPair(ownerUid, dialogId)) return;
+      const isAskedLater = this.keylessPairs.get(ck)! > this.chats.get(ck)!.announcedAt + 2n;
+      if (ownerUid > dialogId || isAskedLater) void this.rotateKey(ownerUid, dialogId).catch(() => undefined);
+    }, KEYLESS_PAIR_WAIT_MS);
+  }
+
+  private isKeylessPair(ownerUid: bigint, dialogId: bigint): boolean {
+    const ck = chatMapKey(ownerUid, dialogId);
+    const state = this.chats.get(ck);
+    const askedAt = this.keylessPairs.get(ck);
+    return Boolean(state?.enabled && state.announcedAt > 0n && askedAt !== undefined)
+      && askedAt! >= state!.announcedAt - KEYLESS_PAIR_WINDOW_SECONDS
+      && this.keyStore.keysForChat(ownerUid, dialogId).length === 0
+      && !this.isV2Chat(ownerUid, dialogId) && !this.isLegacyV1StaticKemErased(ownerUid);
   }
 
   /**
@@ -1220,22 +1264,6 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
           state.lastAnnounce.set(dk, ann.created);
         }
 
-        // Auto-join if another device in this chat speaks Spidergram and we haven't opted out
-        if (!state.enabled && !isOptedOut) {
-          const id = await this.ensureIdentityLocked(ownerUid);
-          const now = this.nowFn();
-          this.optedOut.delete(ck);
-          state.enabled = true;
-          if (state.enabledAt === 0n) state.enabledAt = now;
-          state.members.add(bundleKey(id.bundle));
-          if (isLegacyKemErased(id)) {
-            initFreshV2AfterLegacyAnnounce = true;
-          } else {
-            state.announcedAt = now;
-            outboundWires.push(createAnnounce(id, expectedWireChat, now));
-          }
-        }
-
         const id = this.identities.get(ownerUid);
         if (id && dk !== bundleKey(id.bundle)) {
           if (isLegacyKemErased(id)) {
@@ -1253,6 +1281,12 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
               const trustNow = this.computeChatTrust(ownerUid, dialogId);
               if (!trustNow?.rejected.has(dk)) {
                 state.historyOffers.add(dk);
+              }
+            }
+            if (dialogId > 0n && !this.securityPrefs?.effectiveConfirmNewDevices(ownerUid, dialogId)) {
+              const askedAt = effectiveDate > 0n && effectiveDate < ann.created ? effectiveDate : ann.created;
+              if (askedAt > now - KEYLESS_PAIR_WINDOW_SECONDS && askedAt > (this.keylessPairs.get(ck) ?? 0n)) {
+                this.keylessPairs.set(ck, askedAt);
               }
             }
             await this.maybeServeKeysLocked(ownerUid, dialogId, ann.bundle, ann.created, outboundWires);
@@ -1342,9 +1376,18 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
             });
           }
         }
+        const trustedNow = this.computeChatTrust(ownerUid, dialogId)?.trusted;
+        if (trustedNow?.has(senderKey) && effectiveDate > 0n) {
+          // Who has got a key from another device is not served once more when its old request is read
+          const servedAt = effectiveDate < this.nowFn() ? effectiveDate : this.nowFn();
+          for (const [uid, deviceId] of keys.recipients) {
+            const rk = deviceKey(uid, deviceId);
+            if (servedAt > (state.served.get(rk) ?? 0n)) state.served.set(rk, servedAt);
+          }
+        }
         await this.persistAccountLocked(ownerUid);
         stateChanged = true;
-        trustGrew = Array.from(this.computeChatTrust(ownerUid, dialogId)?.trusted ?? []).some((dk) => !trustedBefore?.has(dk));
+        trustGrew = Array.from(trustedNow ?? []).some((dk) => !trustedBefore?.has(dk));
         return true;
       }
 
@@ -1365,6 +1408,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     if (stateChanged) {
       this.transport.onStateChanged?.(ownerUid, dialogId);
     }
+    if (type === TYPE_ANNOUNCE) this.scheduleKeylessPairCheck(ownerUid, dialogId);
     if (trustGrew || (gate as ControlGate === 'wait' && !isHeld)) {
       this.transport.lookAgain?.(ownerUid, dialogId); // what these devices sent waits for that; the server is asked there too
     }
@@ -1541,15 +1585,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
 
     const isDm = dialogId > 0n;
     const keys = this.keyStore.keysForChat(ownerUid, dialogId);
-    if (keys.length === 0) {
-      // DM deadlock breaker: if both announced in a DM and nobody has a key yet, lower userId creates it
-      if (isDm && ownerUid < dialogId) {
-        const created = await this.keyStore.generate(ownerUid, dialogId, now);
-        this.queueKeysForRecipients(id, dialogId, created, [recipient], outboundWires);
-        state.served.set(rk, announceCreated);
-      }
-      return;
-    }
+    if (keys.length === 0) return;
 
     if (isDm) {
       // A2: new DM device immediately triggers key rotation (never receives old chat keys).

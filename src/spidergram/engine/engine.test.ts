@@ -125,9 +125,10 @@ describe('SpiderAutoEngine & SpiderRelayEngine', () => {
 
     // Alice enables encryption with new key in DM with Bob (2002)
     await aliceAuto.enableChat(1001n, 2002n, true);
+    await bobAuto.enableChat(2002n, 1001n, false);
     await drainBus();
 
-    // Bob should auto-join, send ANNOUNCE, Alice should TOFU-serve current key to Bob!
+    // Bob has sent ANNOUNCE, Alice should TOFU-serve current key to Bob!
     const aliceKey = aliceKeys.currentForSending(1001n, 2002n);
     const bobKey = bobKeys.currentForSending(2002n, 1001n);
     expect(aliceKey).toBeDefined();
@@ -192,6 +193,7 @@ describe('SpiderAutoEngine & SpiderRelayEngine', () => {
     };
 
     await adminAuto.enableChat(1001n, groupId, true);
+    await memberAuto.enableChat(2002n, groupId, false);
     await drain();
 
     // Member joined and announced, but is PENDING until admin approves (no key yet!)
@@ -238,6 +240,7 @@ describe('SpiderAutoEngine & SpiderRelayEngine', () => {
     };
 
     await aAuto.enableChat(1001n, groupId, true);
+    await bAuto.enableChat(2002n, groupId, false);
     await drain();
     await aAuto.approveDevice(1001n, groupId, bundleKey(bAuto.getIdentity(2002n)!.bundle));
     await drain();

@@ -4,7 +4,8 @@ import {
 } from 'vitest';
 
 import { envelopeKind, SPIDER_CONTROL, unwrapBytes } from '../core/codec';
-import { TYPE_ANNOUNCE } from '../core/control';
+import { createAnnounce, generateIdentity, TYPE_ANNOUNCE } from '../core/control';
+import { TYPE_ANNOUNCE_V2 } from '../v2/codec';
 import {
   chatWith, Mailbox, now, Phone, Telegram,
 } from './laterTestWorld';
@@ -42,7 +43,7 @@ async function createWorld() {
   await alice.open();
   await bob.open();
   return {
-    telegram, alice, bob, pc, pass, look, controls,
+    telegram, mailbox, alice, bob, pc, pass, look, controls,
     close: async () => {
       for (const phone of telegram.phones) if (phone.win) await phone.kill();
     },
@@ -67,12 +68,17 @@ afterEach(async () => {
 
 async function startV1() {
   const { alice, bob, pass } = world;
+  bob.win.setOpenChat(bob.peer.id);
   await alice.win.toggleChatEncryption(alice.peer.id, undefined, alice.peer);
   await pass(10);
   await alice.api('sendMessage', { text: 'до компьютера' });
   await pass(2);
   expect(bob.texts()).toContain('до компьютера');
+  bob.win.setOpenChat(undefined);
 }
+
+/** Counts the keys that this very device makes: `controls` cannot tell the devices of one person apart. */
+const watchNewKeys = (phone: Phone) => vi.spyOn((phone.win as any).keyStore, 'generate');
 
 async function startV2() {
   const { alice, bob, pass } = world;
@@ -91,7 +97,9 @@ async function startV2() {
 }
 
 describe('a new device in an encrypted chat', () => {
-  it.each([['v1', startV1], ['v2', startV2]])('joins when the chat is opened, without the lock: %s', async (_, start) => {
+  it.each([
+    ['v1', startV1], ['v2', startV2],
+  ])('joins when the chat is opened, without the lock: %s', async (_, start) => {
     const {
       alice, bob, pc, pass, look, telegram,
     } = world;
@@ -213,5 +221,197 @@ describe('a new device in an encrypted chat', () => {
     await alice.api('sendMessage', { text: 'три' });
     await pass(5);
     expect(pc.texts()).toContain('три');
+  });
+
+  const typesOf = (phone: Phone, from: number) => world.controls(phone, from).map(({ text }) => unwrapBytes(text)![1]);
+  const count = (types: number[], type: number) => types.filter((t) => t === type).length;
+
+  it.each([
+    ['v1', startV1], ['v2', startV2],
+  ])('introduces itself once when the history holds the key exchange: %s', async (_, start) => {
+    const {
+      alice, pc, pass, look, telegram,
+    } = world;
+    await start();
+    await pc.open();
+    const before = telegram.messages.length;
+    await look(pc);
+    await pass(30);
+    // The phone of Bob is another phone of the same account, and it is silent
+    const types = typesOf(pc, before);
+    expect([count(types, TYPE_ANNOUNCE), count(types, TYPE_ANNOUNCE_V2)]).toEqual([1, 1]);
+    await alice.api('sendMessage', { text: 'после компьютера' });
+    await pass(5);
+    expect(pc.texts()).toContain('после компьютера');
+  });
+
+  it.each([TYPE_ANNOUNCE, TYPE_ANNOUNCE_V2])('a key request %i in a closed chat changes nothing', async (type) => {
+    const {
+      alice, pc, pass, telegram,
+    } = world;
+    await pc.open();
+    await world.bob.kill();
+    await alice.win.auto.enableChat(ALICE, BOB, false);
+    await alice.win.v2.sendAnnounceV2(ALICE, BOB, true);
+    const { text } = telegram.messages.find((m) => unwrapBytes(m.text)?.[1] === type)!;
+    await alice.kill();
+    telegram.messages = [];
+    await pass(5);
+    pc.receive({
+      '@type': 'newMessage',
+      chatId: pc.peer.id,
+      id: 902,
+      message: {
+        id: 902, chatId: pc.peer.id, senderId: pc.peer.id, date: now(), isOutgoing: false, content: { text: { text } },
+      },
+    } as never);
+    await pass(30);
+    expect(telegram.messages).toEqual([]);
+    expect(pc.win.auto.isAutoEnabled(BOB, ALICE)).toBe(false);
+    expect(pc.win.shouldBlockPlaintext(pc.peer.id)).toBe(false);
+  });
+
+  it('a key request of a member who is not an admin changes nothing in an open group', async () => {
+    const { pc, pass, telegram } = world;
+    await pc.open();
+    const chatId = '-777';
+    pc.win.onWorkerUpdate({
+      '@type': 'updateChat', id: chatId, chat: { id: chatId, title: 'Group', type: 'chatTypeBasicGroup' },
+    });
+    vi.spyOn(pc.win as any, 'fetchGroupAdmins').mockResolvedValue(new Set([5n]));
+    pc.win.setOpenChat(chatId);
+    const text = createAnnounce(generateIdentity(ALICE), -777n, BigInt(now()));
+    pc.receive({
+      '@type': 'newMessage',
+      chatId,
+      id: 903,
+      message: {
+        id: 903, chatId, senderId: ALICE.toString(), date: now(), isOutgoing: false, content: { text: { text } },
+      },
+    } as never);
+    await pass(30);
+    expect(telegram.messages).toEqual([]);
+    expect(pc.win.auto.isAutoEnabled(BOB, -777n)).toBe(false);
+    expect(pc.win.shouldBlockPlaintext(chatId)).toBe(false);
+  });
+
+  it('notices an admin who writes right after somebody else', async () => {
+    const { pc, pass, telegram } = world;
+    await startV1();
+    const { text } = telegram.messages.find((m) => envelopeKind(m.text) === 1)!;
+    await pc.open();
+    const chatId = '-777';
+    vi.spyOn(pc.win as any, 'fetchGroupAdmins').mockResolvedValue(new Set([ALICE]));
+    const enable = vi.spyOn(pc.win.auto, 'enableChat').mockResolvedValue();
+    pc.win.setOpenChat(chatId);
+    for (const [id, senderId] of [[904, '5'], [905, ALICE.toString()]] as const) {
+      pc.receive({
+        '@type': 'newMessage',
+        chatId,
+        id,
+        message: {
+          id, chatId, senderId, date: now(), isOutgoing: false, content: { text: { text } },
+        },
+      } as never);
+      await pass(1);
+    }
+    await pass(10);
+    expect(enable).toHaveBeenCalledTimes(1);
+  });
+
+  it('looks again when Telegram did not say who is an admin', async () => {
+    const { pc, pass, telegram } = world;
+    await startV1();
+    const { text } = telegram.messages.find((m) => envelopeKind(m.text) === 1)!;
+    await pc.open();
+    const chatId = '-777';
+    const ask = vi.spyOn(pc.win as any, 'fetchGroupAdmins').mockResolvedValue(undefined);
+    const enable = vi.spyOn(pc.win.auto, 'enableChat').mockResolvedValue();
+    pc.win.setOpenChat(chatId);
+    pc.receive({
+      '@type': 'newMessage',
+      chatId,
+      id: 906,
+      message: {
+        id: 906, chatId, senderId: ALICE.toString(), date: now(), isOutgoing: false, content: { text: { text } },
+      },
+    } as never);
+    await pass(60);
+    expect(ask.mock.calls.length).toBeLessThan(4);
+    ask.mockResolvedValue(new Set([ALICE]));
+    pc.win.setOpenChat(chatId);
+    await pass(5);
+    expect(enable).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks again when the first request did not reach Telegram', async () => {
+    const {
+      alice, pc, pass, look, telegram,
+    } = world;
+    await startV1();
+    await pc.open();
+    telegram.onAsk = (method) => {
+      if (method === 'sendMessage') throw new Error('FLOOD_WAIT');
+    };
+    await look(pc);
+    expect(typesOf(pc, 0)).toEqual(typesOf(world.bob, 0));
+    telegram.onAsk = undefined;
+    await look(pc);
+    await pass(10);
+    await alice.api('sendMessage', { text: 'после сбоя' });
+    await pass(5);
+    expect(pc.texts()).toContain('после сбоя');
+  });
+
+  it('asks again after a while when nobody has answered', async () => {
+    const {
+      alice, bob, pc, pass, look, telegram, controls,
+    } = world;
+    await startV1();
+    await alice.kill();
+    await bob.kill();
+    await pass(3600);
+    await pc.open();
+    const before = telegram.messages.length;
+    await look(pc);
+    const asked = () => controls(pc, before).filter(({ text }) => unwrapBytes(text)![1] === TYPE_ANNOUNCE).length;
+    expect(asked()).toBe(1);
+    await look(pc);
+    expect(asked()).toBe(1);
+    await pass(7 * 3600);
+    await look(pc);
+    expect(asked()).toBe(2);
+  });
+});
+
+describe('the computer of the person with the smaller number', () => {
+  it('takes the key of the chat and does not make its own', async () => {
+    const {
+      telegram, alice, bob, pass, look,
+    } = world;
+    await startV1();
+    const pc = new Phone(ALICE, chatWith(BOB), telegram, world.mailbox);
+    await pc.open();
+    const newKeys = watchNewKeys(pc);
+    await look(pc);
+    expect(newKeys).not.toHaveBeenCalled();
+    await pc.api('sendMessage', { text: 'с компьютера' });
+    await pass(5);
+    expect(bob.texts()).toContain('с компьютера');
+    expect(alice.texts()).toContain('с компьютера');
+  });
+});
+
+describe('two people without a key', () => {
+  it('get one key although both wait for the other', async () => {
+    const { alice, bob, pass } = world;
+    await alice.win.auto.enableChat(ALICE, BOB, false);
+    await bob.win.auto.enableChat(BOB, ALICE, false);
+    await pass(20);
+    await alice.api('sendMessage', { text: 'от А' });
+    await bob.api('sendMessage', { text: 'от Б' });
+    await pass(5);
+    expect(bob.texts()).toContain('от А');
+    expect(alice.texts()).toContain('от Б');
   });
 });

@@ -97,6 +97,7 @@ describe('A2 DM new device rotation, own-device history transfer & A5 DM device 
     };
 
     await alice.auto.enableChat(1001n, 2002n, true);
+    await bob1.auto.enableChat(2002n, 1001n, false);
     await drain();
 
     const preJoinKey = alice.keys.currentForSending(1001n, 2002n)!;
@@ -260,6 +261,7 @@ describe('A2 DM new device rotation, own-device history transfer & A5 DM device 
 
     // Establish working DM between Alice and Bob
     await alice.auto.enableChat(1001n, 2002n, true);
+    await bob.auto.enableChat(2002n, 1001n, false);
     await drainTwo();
     const bobDevKey = bundleKey(bob.auto.getIdentity(2002n)!.bundle);
 

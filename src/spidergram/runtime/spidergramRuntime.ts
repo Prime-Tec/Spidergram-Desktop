@@ -322,6 +322,12 @@ interface ScheduledCallParams {
 }
 
 /** What Telegram has told about its list of scheduled messages. */
+interface EarlierControl {
+  msg: ApiMessage;
+  rawText: string;
+  senderUid: bigint;
+}
+
 interface ScheduledChange {
   chatId: string;
   /** These are in it. */
@@ -558,6 +564,9 @@ const LEGACY_V1_PEER_UPDATE_LABEL = '🔒 Собеседник использу�
 const QUOTE_MIN_CHARS = 46;
 const JOIN_AGAIN_MS = 3000;
 const ASK_FOR_KEY_AFTER_MS = 5000;
+const MAX_MISSED_KEYS = 32;
+const MAX_UNREAD_MESSAGES = 300;
+const MAX_CONTROLS_BEFORE_JOIN = 100;
 const NO_COPY_ON_TEXT = '🚫 Spidergram: копировать и пересылать сообщения этого чата теперь нельзя';
 const NO_COPY_OFF_TEXT = '✅ Spidergram: копировать и пересылать сообщения этого чата снова можно';
 const DEFAULT_PART_CIPHER_LIMIT = 2000n * 1024n * 1024n;
@@ -625,7 +634,16 @@ export class SpidergramDesktopRuntime {
   private readonly groupAdminsRefreshInFlight = new Set<string>();
   /** "ownerUid:dialogId" -> who was seen writing with Spidergram there, while this device does not take part. */
   private readonly spiderSenders = new Map<string, Set<bigint>>();
+  /** Key exchange of chats where this device does not take part: read when it joins, answered by nobody until then. */
+  private readonly controlsBeforeJoin = new Map<string, Map<string, EarlierControl>>();
+  /** "ownerUid:dialogId" -> opening and joining run one after another, so that only one of them sends the introduction. */
+  private readonly openingSteps = new Map<string, Promise<unknown>>();
   private readonly joining = new Set<string>();
+  private readonly joinAgain = new Set<string>();
+  /** "ownerUid:dialogId" -> key id -> date of a message under it. */
+  private readonly missedKeys = new Map<string, Map<number, number>>();
+  /** Messages that have come before their key, as they were received. */
+  private readonly unreadByKey = new Map<string, { ownerUid: bigint; keyId: number; msg: ApiMessage }>();
   private readonly askingForKey = new Set<string>();
   private readonly groupAdminsRefreshCooldownMs = new Map<string, number>();
   /** Last >25d scheduled warning message shown per chat. */
@@ -778,18 +796,20 @@ export class SpidergramDesktopRuntime {
     this.securityPrefs.setOnMutated(onLocalStoreMutated);
 
     this.auto = new SpiderAutoEngine(this.store, this.keyStore, this.capsStore, {
-      sendControlMessage: async (ownerUid, dialogId, wire) => {
-        await this.sendControlWire(ownerUid, dialogId, wire);
-      },
+      sendControlMessage: (ownerUid, dialogId, wire) => this.sendControlWire(ownerUid, dialogId, wire),
       getGroupAdmins: async (_ownerUid, dialogId) => this.fetchGroupAdmins(dialogId),
       onStateChanged: (ownerUid, dialogId) => {
         this.later.onKeys();
+        if (this.auto.isAutoEnabled(ownerUid, dialogId) && !this.joining.has(`${ownerUid}:${dialogId}`)) {
+          void this.readControlsBeforeJoin(ownerUid, dialogId);
+        }
         if (ownerUid && dialogId) void this.relay.replayHeldItemsForChat(ownerUid, dialogId).catch(() => undefined);
         this.notifyUi();
       },
       onNewKeyReceived: (ownerUid, dialogId, key) => {
         void this.v2.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.aeadKey);
         void this.relay.sendHelloIfNeeded(key);
+        this.readMessagesUnder(ownerUid, key.keyId);
         this.scheduleArchiveBackfill(ownerUid);
         this.notifyUi();
       },
@@ -2155,6 +2175,10 @@ export class SpidergramDesktopRuntime {
     this.pendingUnknownMsgByWire.clear();
     this.knownAdminDialogs.clear();
     this.groupAdminsCache.clear();
+    this.spiderSenders.clear();
+    this.controlsBeforeJoin.clear();
+    this.missedKeys.clear();
+    this.unreadByKey.clear();
     this.groupAdminsRefreshInFlight.clear();
     this.groupAdminsRefreshCooldownMs.clear();
     this.scheduledWarningByChat.clear();
@@ -2860,7 +2884,8 @@ export class SpidergramDesktopRuntime {
     const dialogId = webChatId ? safeToSpiderDialogId(webChatId) : 0n;
     if (webChatId && dialogId !== 0n && this.currentUserId !== 0n) {
       this.dialogToWebChat.set(`${this.currentUserId}:${dialogId}`, webChatId);
-      void this.v2.onChatOpened(this.currentUserId, dialogId);
+      const ownerUid = this.currentUserId;
+      void this.afterOpeningSteps(ownerUid, dialogId, () => this.v2.onChatOpened(ownerUid, dialogId)).catch(() => undefined);
       this.joinOpenChat();
     }
     this.relay.setContext({
@@ -2876,8 +2901,6 @@ export class SpidergramDesktopRuntime {
   private noteSpiderSender(
     msg: ApiMessage, ownerUid: bigint, dialogId: bigint, senderUid: bigint, rawText: string, kind: number,
   ): void {
-    if (senderUid <= 0n || senderUid === ownerUid || this.auto.isAutoEnabled(ownerUid, dialogId)) return;
-    if (msg.date && msg.date <= this.v2.serverNowSeconds() - Number(SPIDER_KEY_KEEP_SECONDS)) return;
     if (kind === SPIDER_CONTROL) {
       // One that was forwarded from another chat does not turn encryption on here
       const raw = unwrapBytes(rawText);
@@ -2891,59 +2914,197 @@ export class SpidergramDesktopRuntime {
       return;
     }
     const ck = `${ownerUid}:${dialogId}`;
+    const now = this.v2.serverNowSeconds();
+    const date = msg.date || now;
+    if (senderUid <= 0n || senderUid === ownerUid || this.auto.isAutoEnabled(ownerUid, dialogId)) return;
+    if (date <= now - Number(SPIDER_KEY_KEEP_SECONDS)) return;
     const senders = this.spiderSenders.get(ck) ?? new Set<bigint>();
+    if (senders.has(senderUid)) return;
     this.spiderSenders.set(ck, senders);
     senders.add(senderUid);
     if (msg.chatId === this.openWebChatId) this.joinOpenChat();
   }
 
-  private joinOpenChat(): void {
+  private joinOpenChat(isRetry?: true): void {
     const ownerUid = this.currentUserId;
     const dialogId = this.openWebChatId ? safeToSpiderDialogId(this.openWebChatId) : 0n;
+    if (ownerUid === 0n || dialogId === 0n) return;
     const ck = `${ownerUid}:${dialogId}`;
-    if (ownerUid === 0n || dialogId === 0n || this.joining.has(ck) || !this.spiderSenders.has(ck)) return;
+    if (this.joining.has(ck)) {
+      this.joinAgain.add(ck);
+      return;
+    }
+    this.askForMissedKeySoon(ownerUid, dialogId);
     this.joining.add(ck);
-    void this.maybeJoin(ownerUid, dialogId).catch(() => undefined).finally(() => {
+    void this.afterOpeningSteps(ownerUid, dialogId, () => this.maybeJoin(ownerUid, dialogId)).catch((err) => {
+      // eslint-disable-next-line no-console
+      console.error('[Spidergram] could not join the chat:', err);
+      return true;
+    }).then((isUndecided) => {
       // What comes in the next seconds does not ask Telegram for the admins again
-      setTimeout(() => this.joining.delete(ck), JOIN_AGAIN_MS);
+      setTimeout(() => {
+        this.joining.delete(ck);
+        if (this.joinAgain.delete(ck)) this.joinOpenChat();
+        else if (isUndecided && !isRetry) this.joinOpenChat(true);
+      }, JOIN_AGAIN_MS);
     });
   }
 
-  /** The key may be on its way: asks only if it has not come in some seconds. */
-  private askForKeySoon(ownerUid: bigint, dialogId: bigint, keyId: number, date: number): void {
+  private afterOpeningSteps<R>(ownerUid: bigint, dialogId: bigint, step: () => Promise<R>): Promise<R> {
     const ck = `${ownerUid}:${dialogId}`;
-    if (this.askingForKey.has(ck) || !this.auto.missesKeyOf(ownerUid, dialogId, BigInt(date))) return;
+    const result = (this.openingSteps.get(ck) ?? Promise.resolve()).then(step);
+    const settled = result.catch(() => undefined).finally(() => {
+      if (this.openingSteps.get(ck) === settled) this.openingSteps.delete(ck);
+    });
+    this.openingSteps.set(ck, settled);
+    return result;
+  }
+
+  private readMessagesUnder(ownerUid: bigint, keyId: number): void {
+    for (const [id, unread] of this.unreadByKey) {
+      if (unread.ownerUid !== ownerUid || unread.keyId !== keyId || this.currentUserId !== ownerUid) continue;
+      this.unreadByKey.delete(id);
+      const { msg } = unread;
+      if (!this.decryptApiMessageInPlace(msg)) continue;
+      this.emitUpdate?.({
+        '@type': 'updateMessage', chatId: msg.chatId, id: msg.id, message: msg,
+      });
+    }
+  }
+
+  private noteMissedKey(msg: ApiMessage, ownerUid: bigint, dialogId: bigint, keyId: number): void {
+    const date = msg.date || 0;
+    if (!this.auto.missesKeyOf(ownerUid, dialogId, BigInt(date))) return;
+    const ck = `${ownerUid}:${dialogId}`;
+    const missed = this.missedKeys.get(ck) ?? new Map<number, number>();
+    this.missedKeys.set(ck, missed);
+    missed.set(keyId, date);
+    if (missed.size > MAX_MISSED_KEYS) missed.delete(missed.keys().next().value!);
+    if (msg.chatId === this.openWebChatId) this.askForMissedKeySoon(ownerUid, dialogId);
+  }
+
+  /** The key may be on its way: asks only if it has not come in some seconds. */
+  private askForMissedKeySoon(ownerUid: bigint, dialogId: bigint): void {
+    const ck = `${ownerUid}:${dialogId}`;
+    if (this.askingForKey.has(ck) || !this.missedKeys.has(ck)) return;
     this.askingForKey.add(ck);
     setTimeout(() => {
-      const isStillMissing = this.currentUserId === ownerUid && !this.keyStore.byKeyId(ownerUid, keyId)
-        && this.auto.missesKeyOf(ownerUid, dialogId, BigInt(date));
-      void (isStillMissing ? this.auto.announceIfNeeded(ownerUid, dialogId) : Promise.resolve())
-        .catch(() => undefined).finally(() => this.askingForKey.delete(ck));
+      this.askingForKey.delete(ck);
+      const missed = this.missedKeys.get(ck);
+      if (!missed || this.currentUserId !== ownerUid) return;
+      for (const [keyId, date] of missed) {
+        const isStillMissed = !this.keyStore.byKeyId(ownerUid, keyId) && !this.keyStore.isPruned(ownerUid, keyId)
+          && this.auto.missesKeyOf(ownerUid, dialogId, BigInt(date));
+        if (!isStillMissed) missed.delete(keyId);
+      }
+      if (missed.size > 0) void this.auto.announceIfNeeded(ownerUid, dialogId).catch(() => undefined);
+      else this.missedKeys.delete(ck);
     }, ASK_FOR_KEY_AFTER_MS);
   }
 
-  /** In a group only if an admin uses encryption there. Never where the user has turned it off. */
-  private async maybeJoin(ownerUid: bigint, dialogId: bigint): Promise<void> {
+  /**
+   * In a group only if an admin uses encryption there. Never where the user has turned it off.
+   * True if Telegram did not say who is an admin.
+   */
+  private async maybeJoin(ownerUid: bigint, dialogId: bigint): Promise<boolean> {
     await this.ensureLoaded();
+    if (!isSupportedSpiderDialog(ownerUid, dialogId) || !await this.ownsAccount(ownerUid)) return false;
+    const ck = `${ownerUid}:${dialogId}`;
+    if (this.auto.isAutoEnabled(ownerUid, dialogId)) {
+      await this.readControlsBeforeJoin(ownerUid, dialogId);
+      if (!this.v2.isV2ChatSync(ownerUid, dialogId) && this.keyStore.keysForChat(ownerUid, dialogId).length === 0) {
+        await this.auto.announceIfNeeded(ownerUid, dialogId);
+      }
+      return false;
+    }
     const mayJoin = () => this.currentUserId === ownerUid && this.v2.isLeader(ownerUid)
       && !this.auto.isAutoEnabled(ownerUid, dialogId) && !this.auto.isOptedOut(ownerUid, dialogId);
-    if (!isSupportedSpiderDialog(ownerUid, dialogId) || !await this.ownsAccount(ownerUid) || !mayJoin()) return;
-    const senders = this.spiderSenders.get(`${ownerUid}:${dialogId}`) ?? new Set<bigint>();
+    if (!mayJoin() || !this.spiderSenders.has(ck)) return false;
     const admins = dialogId > 0n ? new Set([dialogId]) : await this.fetchGroupAdmins(dialogId);
-    if (!admins || !Array.from(senders).some((uid) => admins.has(uid)) || !mayJoin()) return;
+    if (!admins) return true;
+    if (!Array.from(this.spiderSenders.get(ck) ?? []).some((uid) => admins.has(uid)) || !mayJoin()) return false;
 
     const isV2 = this.v2.isV2ChatSync(ownerUid, dialogId);
     if (!isV2 && this.auto.isLegacyV1StaticKemErased(ownerUid)) {
       const confirmNew = this.securityPrefs.effective(ownerUid, dialogId).confirmNewDevices;
       await this.v2.initFreshV2Chat(ownerUid, dialogId, confirmNew);
     }
-    await this.auto.enableChat(ownerUid, dialogId, false);
+    // The history comes first: after the announcement a new key is already on its way
+    await this.auto.enableChat(ownerUid, dialogId, false, () => this.readControlsBeforeJoin(ownerUid, dialogId));
     const hasKey = this.v2.isV2ChatSync(ownerUid, dialogId)
       ? this.v2.hasLiveV2EpochsSync(ownerUid, dialogId)
       : this.keyStore.keysForChat(ownerUid, dialogId).length > 0;
     await this.v2.sendAnnounceV2(ownerUid, dialogId, !hasKey);
-    this.spiderSenders.delete(`${ownerUid}:${dialogId}`);
+    this.spiderSenders.delete(ck);
     this.notifyUi();
+    return false;
+  }
+
+  private keepControlBeforeJoin(ownerUid: bigint, dialogId: bigint, control: EarlierControl): void {
+    const ck = `${ownerUid}:${dialogId}`;
+    const controls = this.controlsBeforeJoin.get(ck) ?? new Map<string, EarlierControl>();
+    this.controlsBeforeJoin.set(ck, controls);
+    controls.set(control.rawText, control);
+    if (controls.size > MAX_CONTROLS_BEFORE_JOIN) controls.delete(controls.keys().next().value!);
+  }
+
+  /** The mailbox has only chats with a key of this device, so what it brings never waits for joining. */
+  private async takeControl(
+    msg: ApiMessage, ownerUid: bigint, dialogId: bigint, senderUid: bigint, rawText: string,
+    relayInfo?: { relayOnly: boolean },
+  ): Promise<void> {
+    if (!relayInfo && !this.isEncryptedOrWaitingDialog(ownerUid, dialogId)) {
+      this.keepControlBeforeJoin(ownerUid, dialogId, { msg, rawText, senderUid });
+      return;
+    }
+    await this.readControl(msg, ownerUid, dialogId, senderUid, rawText, relayInfo?.relayOnly).catch(() => undefined);
+  }
+
+  private async readControl(
+    msg: ApiMessage, ownerUid: bigint, dialogId: bigint, senderUid: bigint, rawText: string, isRelayOnly = false,
+  ): Promise<void> {
+    if (isV2ControlType(unwrapBytes(rawText)?.[1] ?? 0)) {
+      await this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false);
+      return;
+    }
+    const res = await this.auto.onControlMessageDetailed(
+      ownerUid,
+      dialogId,
+      senderUid,
+      rawText,
+      BigInt(msg.date || 0),
+      BigInt(msg.editDate || 0),
+    );
+    if (res.initFreshV2AfterLegacyAnnounce && !this.auto.isOptedOut(ownerUid, dialogId) && !this.v2.isV2ChatSync(ownerUid, dialogId)) {
+      const confirmNew = this.securityPrefs.effective(ownerUid, dialogId).confirmNewDevices;
+      await this.v2.initFreshV2Chat(ownerUid, dialogId, confirmNew);
+      await this.v2.sendAnnounceV2(ownerUid, dialogId, true);
+    }
+    if (!res.legacyV1NeedsUpdate) return;
+    msg.content = { text: { text: LEGACY_V1_PEER_UPDATE_LABEL } };
+    this.msgMeta.set(messageKey(msg), {
+      encrypted: true,
+      relayOnly: isRelayOnly,
+      isControl: true,
+      controlLabel: LEGACY_V1_PEER_UPDATE_LABEL,
+    });
+    this.emitUpdate?.({
+      '@type': 'updateMessage',
+      chatId: msg.chatId,
+      id: msg.id,
+      message: { content: msg.content },
+    });
+    this.notifyUi();
+  }
+
+  private async readControlsBeforeJoin(ownerUid: bigint, dialogId: bigint): Promise<void> {
+    const ck = `${ownerUid}:${dialogId}`;
+    const controls = Array.from(this.controlsBeforeJoin.get(ck)?.values() ?? []);
+    this.controlsBeforeJoin.delete(ck);
+    controls.sort((a, b) => a.msg.date - b.msg.date || a.msg.id - b.msg.id);
+    for (const { msg, rawText, senderUid } of controls) {
+      await this.readControl(msg, ownerUid, dialogId, senderUid, rawText).catch(() => undefined);
+    }
   }
 
   /** Re-applies SetWindowDisplayAffinity for the currently open chat (always resets to false outside protected chats). */
@@ -3529,6 +3690,7 @@ export class SpidergramDesktopRuntime {
       await this.v2.noteV1ChatKey(uid, dialogId, key.keyId, key.aeadKey);
       this.dialogToWebChat.set(`${uid}:${dialogId}`, webChatId);
       void this.relay.sendHelloIfNeeded(key);
+      this.readMessagesUnder(uid, key.keyId);
       this.notifyUi();
       return true;
     } catch {
@@ -7981,6 +8143,7 @@ export class SpidergramDesktopRuntime {
           if (this.telegramConnected) {
             this.groupAdminsRefreshCooldownMs.clear();
             void this.v2.onTelegramConnected(this.currentUserId);
+            this.joinOpenChat();
             void this.flushPendingTelegramDeletes(this.currentUserId).catch(() => undefined);
             if (this.circle.isEnabled()) {
               void this.circle.ensureJoined(this.currentUserId).then(() => {
@@ -8177,6 +8340,9 @@ export class SpidergramDesktopRuntime {
       case 'deleteMessages':
         if (this.currentUserId !== 0n && Array.isArray(update.ids) && update.ids.length > 0) {
           const did = update.chatId ? safeToSpiderDialogId(update.chatId) : 0n;
+          for (const [id, { msg }] of this.unreadByKey) {
+            if (update.ids.includes(msg.id) && (!update.chatId || update.chatId === msg.chatId)) this.unreadByKey.delete(id);
+          }
           void this.archive.deleteByMsgIds(
             this.currentUserId,
             did !== 0n ? did : undefined,
@@ -8759,8 +8925,9 @@ export class SpidergramDesktopRuntime {
             isControl: true,
             controlLabel: label,
           });
+          this.noteSpiderSender(msg, ownerUid, dialogId, senderUid, rawText, kind);
           if (this.v2.isLeader(ownerUid)) {
-            await this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false).catch(() => undefined);
+            await this.takeControl(msg, ownerUid, dialogId, senderUid, rawText);
           } else {
             await this.passToLeader(ownerUid, { ...msg, content: { text: { text: rawText } } });
           }
@@ -8778,6 +8945,7 @@ export class SpidergramDesktopRuntime {
         }
         this.dialogToWebChat.set(`${ownerUid}:${dialogId}`, msg.chatId);
         const senderUid = resolveSenderUid(msg, ownerUid, dialogId);
+        if (!msg.isScheduled) this.noteSpiderSender(msg, ownerUid, dialogId, senderUid, rawText, kind);
         const wid = wireIdHex(rawText);
         const widBytes = wireIdBytes(rawText);
         const viewOnce = Boolean(msg.content?.ttlSeconds);
@@ -8915,7 +9083,8 @@ export class SpidergramDesktopRuntime {
           isControl: true,
           controlLabel: label,
         });
-        await this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false).catch(() => undefined);
+        if (!relayInfo && !msg.isScheduled) this.noteSpiderSender(msg, ownerUid, dialogId, senderUid, rawText, kind);
+        await this.takeControl(msg, ownerUid, dialogId, senderUid, rawText, relayInfo);
         return true;
       }
       return this.decryptApiMessageInPlace(msg, relayInfo);
@@ -8932,6 +9101,7 @@ export class SpidergramDesktopRuntime {
     }
     this.dialogToWebChat.set(`${ownerUid}:${dialogId}`, msg.chatId);
     const senderUid = resolveSenderUid(msg, ownerUid, dialogId);
+    if (!relayInfo && !msg.isScheduled) this.noteSpiderSender(msg, ownerUid, dialogId, senderUid, rawText, kind);
     const wid = wireIdHex(rawText);
     const viewOnce = Boolean(msg.content?.ttlSeconds);
     const replyMsgId = msg.replyInfo?.type === 'message' ? (msg.replyInfo.replyToMsgId ?? 0) : 0;
@@ -9273,6 +9443,7 @@ export class SpidergramDesktopRuntime {
     const senderUid = resolveSenderUid(msg, ownerUid, dialogId);
     const kind = envelopeKind(rawText);
     if (!relayInfo && !msg.isScheduled) this.noteSpiderSender(msg, ownerUid, dialogId, senderUid, rawText, kind);
+    if (!relayInfo) this.unreadByKey.delete(messageKey(msg)); // an edit replaces what was waiting
 
     // 1. Key-exchange control packet (v1 ANNOUNCE/KEYS/VOUCH or v2 ANNOUNCE_V2/MEMBERS_V2/KEYS_V2/VOUCH_V2)
     if (kind === SPIDER_CONTROL) {
@@ -9292,40 +9463,7 @@ export class SpidergramDesktopRuntime {
         void this.passToLeader(ownerUid, { ...msg, content: { text: { text: rawText } } }).catch(() => undefined);
         return true;
       }
-      const controlDone = isV2ControlType(ctrlType)
-        ? this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false)
-        : (async () => {
-          const res = await this.auto.onControlMessageDetailed(
-            ownerUid,
-            dialogId,
-            senderUid,
-            rawText,
-            BigInt(msg.date || 0),
-            BigInt(msg.editDate || 0),
-          );
-          if (res.initFreshV2AfterLegacyAnnounce && !this.auto.isOptedOut(ownerUid, dialogId) && !this.v2.isV2ChatSync(ownerUid, dialogId)) {
-            const confirmNew = this.securityPrefs.effective(ownerUid, dialogId).confirmNewDevices;
-            await this.v2.initFreshV2Chat(ownerUid, dialogId, confirmNew);
-            await this.v2.sendAnnounceV2(ownerUid, dialogId, true);
-          }
-          if (res.legacyV1NeedsUpdate) {
-            msg.content = { text: { text: LEGACY_V1_PEER_UPDATE_LABEL } };
-            this.msgMeta.set(messageKey(msg), {
-              encrypted: true,
-              relayOnly: Boolean(relayInfo?.relayOnly),
-              isControl: true,
-              controlLabel: LEGACY_V1_PEER_UPDATE_LABEL,
-            });
-            this.emitUpdate?.({
-              '@type': 'updateMessage',
-              chatId: msg.chatId,
-              id: msg.id,
-              message: { content: msg.content },
-            });
-            this.notifyUi();
-          }
-        })();
-      void controlDone.catch(() => undefined);
+      void this.takeControl(msg, ownerUid, dialogId, senderUid, rawText, relayInfo);
       return true;
     }
 
@@ -9446,8 +9584,10 @@ export class SpidergramDesktopRuntime {
 
     if (!opened) {
       if (!key && !relayInfo && !msg.isScheduled && !msg.forwardInfo && !onV2Chat
-        && msg.chatId === this.openWebChatId && !this.keyStore.isPruned(ownerUid, env.keyId)) {
-        this.askForKeySoon(ownerUid, dialogId, env.keyId, msg.date || 0);
+        && !this.keyStore.isPruned(ownerUid, env.keyId)) {
+        this.noteMissedKey(msg, ownerUid, dialogId, env.keyId);
+        this.unreadByKey.set(messageKey(msg), { ownerUid, keyId: env.keyId, msg: { ...msg, content: { ...msg.content } } });
+        if (this.unreadByKey.size > MAX_UNREAD_MESSAGES) this.unreadByKey.delete(this.unreadByKey.keys().next().value!);
       }
       if (!key && (onV2Chat || this.keyStore.isPruned(ownerUid, env.keyId))) {
         msg.content = {
@@ -10922,10 +11062,12 @@ export class SpidergramDesktopRuntime {
     }
   }
 
-  private async sendControlWire(ownerUid: bigint, dialogId: bigint, wire: string): Promise<void> {
+  /** False if Telegram has not taken it. */
+  private async sendControlWire(ownerUid: bigint, dialogId: bigint, wire: string): Promise<boolean> {
     const webChatId = this.resolveWebChatId(ownerUid, dialogId);
     const peer = this.knownPeers.get(webChatId);
     const relayTarget = this.relay.activeSendTarget(ownerUid, dialogId);
+    let isSent = false;
 
     // Send over Telegram if connected and peer is known
     if (this.rawCallApi && peer && this.telegramConnected) {
@@ -10936,7 +11078,7 @@ export class SpidergramDesktopRuntime {
           length: wire.length,
           canCollapse: true,
         }];
-        await this.rawCallApi('sendMessage', {
+        const res = await this.rawCallApi('sendMessage', {
           chat: peer as ApiChat,
           text: wire,
           entities,
@@ -10944,6 +11086,7 @@ export class SpidergramDesktopRuntime {
           isSilent: true,
           shouldKeepDraft: true,
         } as MethodArgs<'sendMessage'>[0]);
+        isSent = res !== undefined;
       } catch {
         // Fallback to relay below
       }
@@ -10966,6 +11109,7 @@ export class SpidergramDesktopRuntime {
         }).catch(() => undefined);
       }
     }
+    return isSent;
   }
 
   /** The same question goes to the server at most once in 20 seconds, see `V2ManagerTransport.askMembers`. */
