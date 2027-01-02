@@ -360,6 +360,7 @@ export interface SpiderPeerLookup {
   getCurrentUserId?: () => string | undefined;
   getIsConnected?: () => boolean;
   getMessage?: (chatId: string, id: number) => ApiMessage | undefined;
+  getLastMessageId?: (chatId: string) => number | undefined;
   getUser: (id: string) => ApiUser | undefined;
   getUserFullInfo: (id: string) => ApiUserFullInfo | undefined;
   getChat: (id: string) => ApiChat | undefined;
@@ -525,6 +526,20 @@ const PLAINTEXT_CHECKED_METHODS = new Set<keyof Methods>([
   'forwardMessagesLocal', 'sendPollVote', 'appendPollAnswer', 'closePoll', 'toggleTodoCompleted', 'appendTodoList',
   'editTodo', 'saveDraft', 'editMessage', 'loadPollOptionResults',
 ]);
+/** What the user sends: if that is refused, the app says so. */
+const SENDING_METHODS = new Set<keyof Methods>([
+  'sendMessage', 'sendApiMessage', 'editMessage', 'sendEphemeralMessage', 'sendEphemeralMessageLocal',
+  'sendInlineBotResult', 'sendQuickReply', 'uploadRichMedia', 'forwardMessages', 'forwardApiMessages',
+  'forwardMessagesLocal', 'sendPollVote', 'appendPollAnswer', 'closePoll', 'toggleTodoCompleted', 'appendTodoList',
+  'editTodo', 'rescheduleMessage', 'sendScheduledMessages',
+]);
+/** The same for previews, drafts and the like, which are only left out. */
+const ASSISTING_METHODS = new Set<keyof Methods>([
+  'fetchWebPagePreview', 'fetchWebPage', 'fetchInlineBotResults', 'fetchPreparedInlineMessage',
+  'composeMessageWithAI', 'composeRichMessageWithAI', 'translateText', 'translateRichMessage', 'fetchMessageSummary',
+  'transcribeAudio', 'togglePeerTranslations', 'toggleAutoTranslation', 'searchMessagesInChat', 'saveDraft',
+  'createTopic',
+]);
 const CLEARED_ENCRYPTED_SEND_FIELDS = {
   poll: undefined,
   todo: undefined,
@@ -544,6 +559,10 @@ const CLEARED_ENCRYPTED_SEND_FIELDS = {
   noWebPage: true,
 } as const;
 export const V2_TEXT_STANDBY_BLOCKED = 'Spidergram: ключ активен в другом окне приложения';
+const TEXT_ACCOUNT_LOADING = 'Spidergram: аккаунт ещё загружается, поэтому ничего не отправлено. '
+  + 'Попробуйте ещё раз через несколько секунд';
+/** A burst of refusals, as for an album, is shown once. */
+const REFUSAL_SHOWN_MS = 3000;
 export const V2_TEXT_ACCOUNT_UNREADABLE = 'Spidergram: не удалось прочитать данные защиты этого аккаунта';
 export const V2_SCHEDULED_WARN_SECONDS = 25 * 86400;
 
@@ -554,6 +573,43 @@ export class SpiderBlockedSendError extends Error {
     super(message);
     this.name = 'SpiderBlockedSendError';
     this.code = code;
+  }
+}
+
+/** What the user has written for this call, as a message. */
+function getTypedMessage(fnName: keyof Methods, params: unknown): MethodArgs<'sendMessageLocal'>[0] | undefined {
+  switch (fnName) {
+    case 'sendMessage':
+    case 'sendApiMessage':
+      return params as MethodArgs<'sendMessage'>[0];
+    case 'sendEphemeralMessage':
+    case 'sendEphemeralMessageLocal': {
+      const {
+        chat, text, entities, richMessage, replyInfo, attachment, sticker, gif,
+      } = params as MethodArgs<'sendEphemeralMessage'>[0];
+      return { chat, text, entities, richMessage, replyInfo, attachment, sticker, gif };
+    }
+    case 'editMessage': {
+      const {
+        chat, message, text, entities, richMessage, attachment, isAppliedLocally,
+      } = params as MethodArgs<'editMessage'>[0];
+      if (isAppliedLocally) return undefined;
+      return {
+        chat, text, entities, richMessage, attachment, lastMessageId: message.id,
+        scheduledAt: message.isScheduled ? message.date : undefined,
+      };
+    }
+    case 'appendTodoList': {
+      const { chat, message, items } = params as MethodArgs<'appendTodoList'>[0];
+      return { chat, text: items.map(({ title }) => title.text).join('\n'), lastMessageId: message.id };
+    }
+    case 'editTodo': {
+      const { chat, message, todo: { todo: { title, items } } } = params as MethodArgs<'editTodo'>[0];
+      const text = [title, ...items.map((item) => item.title)].map((line) => line.text).join('\n');
+      return { chat, text, lastMessageId: message.id };
+    }
+    default:
+      return undefined;
   }
 }
 
@@ -687,6 +743,7 @@ export class SpidergramDesktopRuntime {
   /** Optional fallback lookup into Web A global store (populated from IndexedDB cache on cold start) */
   private peerLookup: SpiderPeerLookup | undefined;
   private accountWaiters: NoneToVoidFunction[] = [];
+  private refusalShownAt = 0;
   /** Only the window with the connection to Telegram gets its updates. */
   private hasOwnUpdates = false;
   /** Map webChatId -> isChannel */
@@ -3999,8 +4056,54 @@ export class SpidergramDesktopRuntime {
     fnName: T,
     args: MethodArgs<T>,
   ): Promise<{ handled: true; response: unknown } | { handled: false; args: MethodArgs<T>; afterSend?: (res: unknown) => void }> {
+    try {
+      return await this.interceptCallApi(fnName, args);
+    } catch (err) {
+      // Those that wait for a key are sent later by themselves
+      if (err instanceof SpiderBlockedSendError && err.code !== 'keys_pending' && err.code !== V2_MEMBER_CHECK) {
+        await this.keepRefused(fnName, args, err.message);
+      }
+      throw err;
+    }
+  }
+
+  /** Says why nothing was sent, and leaves what was written in the chat as a message that has failed. */
+  private async keepRefused<T extends keyof Methods>(fnName: T, args: MethodArgs<T>, reason: string): Promise<void> {
+    if (Date.now() - this.refusalShownAt > REFUSAL_SHOWN_MS) {
+      this.refusalShownAt = Date.now();
+      this.toast(reason);
+    }
+    const typed = getTypedMessage(fnName, args[0]);
+    if (!typed?.chat) return;
+    await this.rawCallApi?.('sendMessageLocal', {
+      ...typed,
+      lastMessageId: typed.lastMessageId ?? this.peerLookup?.getLastMessageId?.(typed.chat.id),
+      failReason: reason,
+    }).catch(() => undefined);
+  }
+
+  /** The rules of a chat belong to an account, so what the user writes waits until the account is known. */
+  private async isAccountReady(fnName: keyof Methods, params: unknown): Promise<boolean> {
+    if (this.currentUserId !== 0n || (!SENDING_METHODS.has(fnName) && !ASSISTING_METHODS.has(fnName))) return true;
+    if (fnName === 'saveDraft' && !(params as MethodArgs<'saveDraft'>[0]).draft) return true;
+    if (fnName === 'searchMessagesInChat' && !(params as MethodArgs<'searchMessagesInChat'>[0]).query) return true;
+    // Only a topic that is made for a message is named after its text
+    if (fnName === 'createTopic' && !(params as MethodArgs<'createTopic'>[0]).isTitleMissing) return true;
+    await this.waitForAccount();
+    return this.currentUserId !== 0n;
+  }
+
+  private async interceptCallApi<T extends keyof Methods>(
+    fnName: T,
+    args: MethodArgs<T>,
+  ): ReturnType<typeof this.beforeCallApi<T>> {
     this.adoptAccount();
     await this.ensureStoresLoaded();
+    if (!await this.isAccountReady(fnName, args[0])) {
+      if (SENDING_METHODS.has(fnName)) throw new SpiderBlockedSendError('no_account', TEXT_ACCOUNT_LOADING);
+      const isComposing = fnName === 'composeMessageWithAI' || fnName === 'composeRichMessageWithAI';
+      return { handled: true, response: isComposing ? { error: 'generic' } : undefined };
+    }
     if (PLAINTEXT_CHECKED_METHODS.has(fnName)) await this.refreshBeforePlaintextCheck();
 
     // ---- v2.2 Ghost Mode gate (SpiderGhost) ----

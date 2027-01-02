@@ -54,7 +54,7 @@ import {
   updateManagementProgress,
 } from '../../reducers';
 import { updateAuth } from '../../reducers/auth';
-import { selectChatMessage, selectTabState } from '../../selectors';
+import { selectChatLastMessageId, selectChatMessage, selectTabState } from '../../selectors';
 import { selectSharedSettings } from '../../selectors/sharedState';
 import { destroySharedStatePort, resetSharedStatePort } from '../../shared/sharedStateConnector';
 
@@ -71,6 +71,7 @@ spidergramRuntime.registerPeerLookup({
   },
   getIsConnected: () => getGlobal().connectionState === 'connectionStateReady',
   getMessage: (chatId, id) => selectChatMessage(getGlobal(), chatId, id),
+  getLastMessageId: (chatId) => selectChatLastMessageId(getGlobal(), chatId),
   getUser: (id) => getGlobal().users.byId[id],
   getUserFullInfo: (id) => getGlobal().users.fullInfoById[id],
   getChat: (id) => getGlobal().chats.byId[id],

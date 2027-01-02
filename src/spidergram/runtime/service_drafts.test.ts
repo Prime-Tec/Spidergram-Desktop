@@ -41,7 +41,7 @@ vi.mock('../../api/gramjs/helpers/uploadMedia', () => ({
   buildInputPhotoFromPhoto: vi.fn(),
 }));
 
-import { sendMessage } from '../../api/gramjs/methods/messages';
+import { sendMessage, sendMessageLocal } from '../../api/gramjs/methods/messages';
 import { wireChatId } from '../core/codec';
 import { MemoryWalArchiveBackend } from '../engine/archive';
 import { createMemoryAccountLockProvider, InMemoryV2Storage, SpiderV2Engine } from '../v2';
@@ -307,5 +307,15 @@ describe('Service sends preserve unfinished chat drafts', () => {
     expect(sentRequests.length).toBe(1);
     expect(sentRequests[0].clearDraft).toBeFalsy();
     expect(emittedUpdates.some((u) => u.wasDrafted === true)).toBe(false);
+  });
+
+  it('a message that is not to be sent stays in the chat as a failed one', async () => {
+    sentRequests.length = 0;
+    emittedUpdates.length = 0;
+    const local = await sendMessageLocal({ chat: peerChat, text: 'Текст', lastMessageId: 7, failReason: 'Причина' });
+    await sendMessageLocal({ chat: peerChat, text: 'Текст', localMessage: local, failReason: 'Причина' });
+    const failed = { '@type': 'updateMessageSendFailed', localId: local!.id, error: 'Причина' };
+    expect(emittedUpdates).toMatchObject([{ '@type': 'newMessage', message: { id: local!.id } }, failed, failed]);
+    expect(sentRequests).toEqual([]);
   });
 });

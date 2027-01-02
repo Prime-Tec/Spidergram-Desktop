@@ -134,7 +134,8 @@ async function openWindow(
   const updates: ApiUpdate[] = [];
   win.registerUpdateEmitter((update) => updates.push(update));
   win.registerRawApiCaller((...call: unknown[]) => {
-    sent.push(call);
+    // Only shows a message in the chat, nothing goes to Telegram
+    if (call[0] !== 'sendMessageLocal') sent.push(call);
     return Promise.resolve({ id: 1000 + sent.length });
   });
   win.setCurrentUser(uid.toString());

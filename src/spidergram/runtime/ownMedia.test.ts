@@ -116,9 +116,10 @@ function createComputer(uid: bigint) {
   const archiveBackend = new MemoryWalArchiveBackend();
   const lock = createMemoryAccountLockProvider();
 
-  return (savedUserId?: string, isSecond?: true) => {
+  return (savedUserId?: string, isSecond?: true, readingMs = 0) => {
+    const reading = readingMs ? pause(readingMs) : Promise.resolve();
     const runtime = new SpidergramDesktopRuntime(lock, {
-      store,
+      store: { ...store, load: (slot) => reading.then(() => store.load(slot)) },
       archiveBackend,
       relayHttpClient: {
         post: () => Promise.resolve({ status: 503, body: '{}' }),
@@ -133,6 +134,9 @@ function createComputer(uid: bigint) {
         currentUserId: savedUserId, messages: { byChatId: {} }, byTabId: {},
       } as unknown as GlobalState,
       onSend: undefined as ((text: string) => Promise<unknown>) | undefined,
+      /** What the runtime itself asks Telegram for. */
+      raw: [] as [method: string, params: Record<string, unknown>][],
+      shown: [] as ApiUpdate[],
       message: (id: number) => app.global.messages.byChatId[peerChat.id]?.byId[id],
       update(original: ApiUpdate) {
         const update = structuredClone(original);
@@ -140,6 +144,7 @@ function createComputer(uid: bigint) {
         app.show(update);
       },
       show(update: ApiUpdate) {
+        app.shown.push(update);
         if (update['@type'] !== 'updateMessage' || !app.message(update.id)) return;
         app.global = updateChatMessage(app.global, update.chatId, update.id, {
           ...app.message(update.id), ...update.message,
@@ -158,6 +163,15 @@ function createComputer(uid: bigint) {
         const pre = await runtime.beforeCallApi('sendMessage', [{ chat: peerChat, ...params }] as never);
         if (pre.handled) throw new Error('The message was not sent');
         return pre.args[0] as { text: string; entities?: []; attachment?: ApiAttachment };
+      },
+      /** What gets to Telegram when the app calls a method. */
+      async sentBy(method: string, params: object) {
+        app.raw = [];
+        const pre = await runtime.beforeCallApi(method as 'sendMessage', [params] as never).catch((err) => {
+          expect(String(err.message)).toContain('Spidergram');
+        });
+        const sent = app.raw.filter(([name]) => name !== 'sendMessageLocal').map(([, sentParams]) => sentParams);
+        return pre && !pre.handled ? [...sent, pre.args[0] as unknown as Record<string, unknown>] : sent;
       },
       async signIn() {
         app.global = { ...app.global, currentUserId: uid.toString() };
@@ -179,6 +193,7 @@ function createComputer(uid: bigint) {
     });
     runtime.registerUpdateEmitter((update) => app.show(structuredClone(update)));
     runtime.registerRawApiCaller(((method: string, params: { text?: string }) => {
+      app.raw.push([method, params]);
       if (method === 'sendMessage') return Promise.resolve(app.onSend?.(params.text!)).then(() => ({ id: 1 }));
       return Promise.resolve(method === 'downloadMedia' ? { dataBlob: new Blob([BYTES]) } : undefined);
     }) as never);
@@ -356,5 +371,154 @@ describe('A second window', () => {
     await agreeOnKey(main, format);
     const second = computer(ME.toString(), true);
     await expect(second.send({ text: 'Текст' })).rejects.toThrow('Spidergram');
+  });
+});
+
+const WORDS = 'Слова пользователя';
+const ownMessage: ApiMessage = {
+  id: 5, chatId: peerChat.id, date: NOW, isOutgoing: true, content: { text: { text: 'Было' } },
+};
+const noteToSelf: ApiMessage = { ...ownMessage, chatId: ME.toString(), content: { text: { text: WORDS } } };
+const forward = { fromChat: chatWith(ME), toChat: peerChat, messages: [noteToSelf] };
+const edit = { chat: peerChat, message: ownMessage };
+const words = { text: WORDS };
+
+/** Calls with what the user has written or chosen. */
+const CONTENT: Record<string, object> = {
+  sendMessage: { chat: peerChat, text: WORDS },
+  sendApiMessage: { chat: peerChat, text: WORDS },
+  editMessage: { ...edit, text: WORDS },
+  sendEphemeralMessage: { chat: peerChat, receiver: { id: '5' }, text: WORDS },
+  sendEphemeralMessageLocal: { chat: peerChat, receiver: { id: '5' }, text: WORDS },
+  sendInlineBotResult: { chat: peerChat, resultId: WORDS },
+  sendQuickReply: { chat: peerChat, shortcutId: WORDS },
+  forwardMessages: forward,
+  forwardApiMessages: forward,
+  forwardMessagesLocal: forward,
+  uploadRichMedia: { chat: peerChat, attachment: { filename: WORDS } },
+  sendPollVote: { chat: peerChat, messageId: 5, options: [WORDS] },
+  appendPollAnswer: { chat: peerChat, messageId: 5, text: WORDS },
+  closePoll: { chat: peerChat, messageId: 5, poll: { summary: { question: words } } },
+  toggleTodoCompleted: { chat: peerChat, messageId: 5, completedIds: [WORDS], incompletedIds: [] },
+  appendTodoList: { ...edit, items: [{ id: 2, title: words }] },
+  editTodo: { ...edit, todo: { todo: { title: words, items: [{ id: 1, title: words }] } } },
+  saveDraft: { chat: peerChat, draft: { text: words } },
+  fetchWebPagePreview: { chat: peerChat, text: WORDS },
+  fetchInlineBotResults: { chat: peerChat, query: WORDS },
+  translateText: { chat: peerChat, text: [words] },
+  composeMessageWithAI: { text: words },
+  searchMessagesInChat: { peer: peerChat, query: WORDS },
+};
+const SCHEDULED: Record<string, object> = {
+  rescheduleMessage: { ...edit, scheduledAt: NOW + 1000 },
+  sendScheduledMessages: { chat: peerChat, ids: [5] },
+};
+const inFormats = (methods: string[]) => (['v1', 'v2'] as const)
+  .flatMap((format) => methods.map((method) => [format, method] as const));
+
+async function closeAfterAgreement(format: Format) {
+  const open = createComputer(ME);
+  const app = open();
+  await app.signIn();
+  await agreeOnKey(app, format);
+  await pause(20);
+  app.runtime.relay.stop();
+  await app.runtime.v2.shutdownAll();
+  return open;
+}
+
+describe('What the user sends while the app is starting', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it.each(inFormats([...Object.keys(CONTENT), ...Object.keys(SCHEDULED)]))(
+    '%s: %s waits for the account', async (format, method) => {
+      const app = (await closeAfterAgreement(format))();
+      app.runtime.setOpenChat(peerChat.id);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const sending = app.sentBy(method, CONTENT[method] ?? SCHEDULED[method]);
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(await sending).toEqual([]);
+    },
+  );
+
+  it.each(inFormats(Object.keys(CONTENT)))(
+    '%s: %s follows the rules of the chat when the account is named', async (format, method) => {
+      const app = (await closeAfterAgreement(format))();
+      app.runtime.setOpenChat(peerChat.id);
+      const sending = app.sentBy(method, CONTENT[method]);
+      await pause(20);
+      await app.signIn();
+      const sent = await sending;
+      expect(JSON.stringify(sent)).not.toContain(WORDS);
+      if (method === 'sendMessage' || method === 'editMessage' || method === 'forwardMessages') {
+        expect(sent.some(({ text }) => looksEncrypted(text as string))).toBe(true);
+      }
+    },
+  );
+
+  it.each(inFormats(Object.keys(CONTENT)))(
+    '%s: %s follows the rules of the chat before the keys are loaded', async (format, method) => {
+      const app = (await closeAfterAgreement(format))(ME.toString(), undefined, 50);
+      app.runtime.setOpenChat(peerChat.id);
+      expect(JSON.stringify(await app.sentBy(method, CONTENT[method]))).not.toContain(WORDS);
+    },
+  );
+
+  it.each(inFormats(Object.keys(CONTENT)))(
+    '%s: %s follows the rules of the chat in a second window', async (format, method) => {
+      const computer = createComputer(ME);
+      const main = computer();
+      await main.signIn();
+      await agreeOnKey(main, format);
+      const second = computer(ME.toString(), true, 50);
+      second.runtime.setOpenChat(peerChat.id);
+      expect(JSON.stringify(await second.sentBy(method, CONTENT[method]))).not.toContain(WORDS);
+    },
+  );
+
+  it.each([
+    ['sendMessage', WORDS], ['editMessage', WORDS], ['sendEphemeralMessage', WORDS],
+    ['appendTodoList', WORDS], ['editTodo', `${WORDS}\n${WORDS}`],
+  ])('%s: what was written stays in the chat if the account is not named', async (method, text) => {
+    const app = createComputer(ME)();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const sending = app.sentBy(method, CONTENT[method]);
+    await vi.advanceTimersByTimeAsync(11_000);
+    await sending;
+    const kept = app.raw.filter(([name]) => name === 'sendMessageLocal').map(([, params]) => params);
+    expect(kept).toMatchObject([{ chat: peerChat, text, failReason: expect.stringContaining('аккаунт') }]);
+    expect(app.shown.filter((update) => update['@type'] === 'error')).toHaveLength(1);
+  });
+
+  it.each([['login', undefined], ['start', ME.toString()]])(
+    'a message to an ordinary chat is sent after a %s as it is', async (_, savedUserId) => {
+      const app = createComputer(ME)(savedUserId, undefined, 50);
+      const sending = app.sentBy('sendMessage', CONTENT.sendMessage);
+      await pause(20);
+      if (!savedUserId) await app.signIn();
+      expect(await sending).toMatchObject([{ text: WORDS }]);
+    },
+  );
+
+  it('a second window keeps what was written too', async () => {
+    const computer = createComputer(ME);
+    const main = computer();
+    await main.signIn();
+    await agreeOnKey(main, 'v2');
+    const second = computer(ME.toString(), true);
+    await second.sentBy('sendMessage', CONTENT.sendMessage);
+    expect(second.raw).toMatchObject([['sendMessageLocal', { text: WORDS }]]);
+    expect(second.shown.filter((update) => update['@type'] === 'error')).toHaveLength(1);
+  });
+
+  it.each([
+    ['fetchChats', {}], ['fetchMessages', { chat: peerChat }], ['searchMessagesInChat', { peer: peerChat }],
+    ['saveDraft', { chat: peerChat }], ['provideAuthCode', '12345'], ['provideAuthPassword', 'test'],
+    ['fetchCurrentUser', {}], ['createTopic', { chat: peerChat, title: 'Тема' }],
+  ])('%s does not wait for the account', async (method, params) => {
+    const app = createComputer(ME)();
+    const started = Date.now();
+    expect(await app.sentBy(method, params as object)).toEqual([params]);
+    expect(Date.now() - started).toBeLessThan(1000);
   });
 });

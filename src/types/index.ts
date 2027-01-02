@@ -1004,6 +1004,8 @@ export type SendMessageParams = {
   isReaction?: true; // Reaction to the story are sent in the form of a message
   messagePriceInStars?: number;
   localMessage?: ApiMessage;
+  /** The message is not to be sent: it only stays in the chat as a failed one. */
+  failReason?: string;
   forwardedLocalMessagesSlice?: ForwardedLocalMessagesSlice;
   forwardParams?: ForwardMessagesParams;
   isStoryReply?: boolean;

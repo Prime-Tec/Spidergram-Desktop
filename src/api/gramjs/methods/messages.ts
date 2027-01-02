@@ -405,10 +405,14 @@ export function sendMessageLocal(
     chat, lastMessageId, text, entities, richMessage, replyInfo, suggestedPostInfo,
     attachment, sticker, story, gif, audio, poll, todo,
     contact, scheduledAt, scheduleRepeatPeriod, groupedId, sendAs, wasDrafted, shouldKeepDraft,
-    isInvertedMedia, effectId, isPending, messagePriceInStars, dice,
+    isInvertedMedia, effectId, isPending, messagePriceInStars, dice, failReason,
   } = params;
 
   if (!chat) return undefined;
+  if (failReason && params.localMessage) {
+    markMessageAsFailed(params.localMessage, new Error(failReason));
+    return Promise.resolve(params.localMessage);
+  }
   const keepDraft = shouldKeepDraftForSend(shouldKeepDraft, text);
 
   const {
@@ -449,6 +453,7 @@ export function sendMessageLocal(
     poll: localPoll,
     wasDrafted: keepDraft ? undefined : wasDrafted,
   });
+  if (failReason) markMessageAsFailed(localMessage, new Error(failReason));
 
   return Promise.resolve(localMessage);
 }
