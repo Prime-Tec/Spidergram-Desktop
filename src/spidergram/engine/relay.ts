@@ -240,6 +240,7 @@ export class SpiderRelayEngine {
   private telegramConnected = true;
   private windowFocused = true;
   private sweepNow = true;
+  private wakePending = false;
   private requestTimeoutMs = RELAY_REQUEST_TIMEOUT_MS;
 
   constructor(
@@ -433,7 +434,8 @@ export class SpiderRelayEngine {
 
   wake(): void {
     this.sweepNow = true;
-    if (this.running) {
+    this.wakePending = true;
+    if (this.running && !this.pollInFlight) {
       this.rescheduleSoon();
     }
   }
@@ -698,14 +700,24 @@ export class SpiderRelayEngine {
     telegramConnected?: boolean;
     windowFocused?: boolean;
   }): void {
+    const prevOwner = this.activeOwnerUid;
     const prevDialog = this.activeDialogId;
+    const prevConnected = this.telegramConnected;
+    const prevFocused = this.windowFocused;
     if (opts.ownerUid !== undefined) this.activeOwnerUid = opts.ownerUid;
     if (opts.openDialogId !== undefined) this.activeDialogId = opts.openDialogId;
     if (opts.telegramConnected !== undefined) this.telegramConnected = opts.telegramConnected;
     if (opts.windowFocused !== undefined) this.windowFocused = opts.windowFocused;
 
-    if (opts.openDialogId !== undefined && opts.openDialogId !== prevDialog && opts.openDialogId !== 0n) {
-      this.rescheduleSoon();
+    const openedChat = opts.openDialogId !== undefined && opts.openDialogId !== prevDialog && opts.openDialogId !== 0n;
+    const tgDropped = prevOwner !== 0n && opts.telegramConnected === false && prevConnected;
+    const refocused = prevOwner !== 0n && opts.windowFocused === true && !prevFocused;
+    if (openedChat || tgDropped || refocused) {
+      if (tgDropped || refocused) this.sweepNow = true;
+      this.wakePending = true;
+      if (this.running && !this.pollInFlight) {
+        this.rescheduleSoon();
+      }
     }
   }
 
@@ -759,6 +771,7 @@ export class SpiderRelayEngine {
 
   stop(): void {
     this.running = false;
+    this.wakePending = false;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
@@ -767,9 +780,13 @@ export class SpiderRelayEngine {
 
   private rescheduleSoon(): void {
     if (!this.running) return;
-    const since = Date.now() - this.lastPollMs;
-    const delay = Math.max(0, RELAY_MIN_GAP_MS - since);
-    this.schedule(delay);
+    const delay = this.lastPollMs === 0
+      ? RELAY_MIN_GAP_MS
+      : Math.max(0, RELAY_MIN_GAP_MS - (Date.now() - this.lastPollMs));
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      void this.pollTick();
+    }, delay);
   }
 
   private schedule(delayMs: number): void {
@@ -1264,19 +1281,31 @@ export class SpiderRelayEngine {
 
   /** Executes one batched poll tick (up to 24 mailboxes per HTTP call). */
   async pollTick(forceFullSweep = false): Promise<void> {
-    if (this.pollInFlight) return;
+    if (this.pollInFlight) {
+      if (forceFullSweep) {
+        this.sweepNow = true;
+        this.wakePending = true;
+      }
+      return;
+    }
     if (this.activeOwnerUid !== 0n && !this.canPollAccount(this.activeOwnerUid)) return;
     const nowMs = Date.now();
     if (!forceFullSweep && nowMs - this.lastPollMs < RELAY_MIN_GAP_MS) {
-      this.schedule(this.computeNextDelayMs(nowMs));
+      if (this.wakePending) {
+        this.rescheduleSoon();
+      } else {
+        this.schedule(this.computeNextDelayMs(nowMs));
+      }
       return;
     }
-    await this.load();
     this.pollInFlight = true;
+    this.wakePending = false;
     this.lastPollMs = nowMs;
     const ownerAtStart = this.activeOwnerUid;
     const ownerGen = this.genOf(ownerAtStart);
+    let anyMore = false;
     try {
+      await this.load();
       await this.flushV2ControlOutbox().catch(() => undefined);
       if (ownerAtStart !== 0n && !this.isAccountActive(ownerAtStart, ownerGen)) return;
       const { targets: boxesToPoll, fullSweep } = this.selectBoxesToPoll(nowMs, forceFullSweep);
@@ -1294,7 +1323,6 @@ export class SpiderRelayEngine {
         }
       }
 
-      let anyMore = false;
       for (let i = 0; i < boxesToPoll.length; i += RELAY_MAX_BOXES) {
         if (ownerAtStart !== 0n && !this.isAccountActive(ownerAtStart, ownerGen)) return;
         const batch = boxesToPoll.slice(i, i + RELAY_MAX_BOXES);
@@ -1316,9 +1344,15 @@ export class SpiderRelayEngine {
         await this.v2Bridge?.onPollFinished(ownerAtStart, false);
       }
     } finally {
+      const woken = this.wakePending;
+      this.wakePending = false;
       this.pollInFlight = false;
       if (this.running) {
-        this.schedule(this.computeNextDelayMs(Date.now()));
+        if (woken || (anyMore && this.failures === 0)) {
+          this.rescheduleSoon();
+        } else {
+          this.schedule(this.computeNextDelayMs(Date.now()));
+        }
       }
     }
   }

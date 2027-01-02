@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   bundleKey,
@@ -294,5 +294,85 @@ describe('SpiderAutoEngine & SpiderRelayEngine', () => {
     const objId = await aRelay.uploadAttachment(payload);
     const fetched = await bRelay.downloadAttachment(objId, payload.length);
     expect(fetched).toEqual(payload);
+  });
+
+  it('preserves wake() and context changes arriving while an HTTP poll is in flight', async () => {
+    vi.useFakeTimers();
+    try {
+      const now = 1_750_000_000n;
+      const ownerUid = 3001n;
+      const groupId = -100999888n;
+      const store = createMemorySecureStore();
+      const keys = new SpiderKeyStore(store, () => now);
+      const caps = new SpiderCapsStore(store, () => now);
+      const auto = new SpiderAutoEngine(store, keys, caps, {
+        async sendControlMessage() {},
+      }, () => now);
+      await keys.generate(ownerUid, groupId, now);
+
+      let pollCount = 0;
+      let releasePoll: (() => void) | undefined;
+      const http: RelayHttpClient = {
+        async post(_url: string, bodyJson: string) {
+          const req = JSON.parse(bodyJson) as Record<string, unknown>;
+          if (req.op === 'poll') {
+            pollCount++;
+            if (pollCount === 1) {
+              await new Promise<void>((resolve) => { releasePoll = resolve; });
+            }
+            return { status: 200, body: JSON.stringify({ boxes: [], more: false }) };
+          }
+          return { status: 200, body: JSON.stringify({ ok: true }) };
+        },
+        async putBytes() { return 200; },
+        async getBytes() { return new Uint8Array(0); },
+      };
+
+      const relay = new SpiderRelayEngine(store, keys, auto, caps, {}, http);
+      // No open chat & Telegram connected => normal next poll delay is RELAY_SWEEP_UP_MS (60s)
+      relay.setContext({ ownerUid, openDialogId: 0n, telegramConnected: true, windowFocused: true });
+      relay.start();
+
+      // Trigger first poll (start schedules at RELAY_MIN_GAP_MS)
+      await vi.advanceTimersByTimeAsync(1_600);
+      expect(pollCount).toBe(1);
+      expect(releasePoll).toBeDefined();
+
+      // While poll #1 is blocked in HTTP, wake() arrives
+      relay.wake();
+      // Finish poll #1
+      releasePoll!();
+      await vi.advanceTimersByTimeAsync(2_500);
+
+      // Must NOT have been cancelled and pushed out to 60s
+      expect(pollCount).toBe(2);
+
+      // Second scenario: open chat + Telegram disconnect while poll #3 is in flight
+      let releasePoll3: (() => void) | undefined;
+      const origPost = http.post;
+      http.post = async (url: string, bodyJson: string) => {
+        const req = JSON.parse(bodyJson) as Record<string, unknown>;
+        if (req.op === 'poll' && pollCount === 2) {
+          pollCount++;
+          await new Promise<void>((resolve) => { releasePoll3 = resolve; });
+          return { status: 200, body: JSON.stringify({ boxes: [], more: false }) };
+        }
+        return origPost(url, bodyJson);
+      };
+
+      relay.wake();
+      await vi.advanceTimersByTimeAsync(1_600);
+      expect(pollCount).toBe(3);
+      expect(releasePoll3).toBeDefined();
+
+      relay.setContext({ openDialogId: groupId, telegramConnected: false });
+      releasePoll3!();
+      await vi.advanceTimersByTimeAsync(2_500);
+
+      expect(pollCount).toBe(4);
+      relay.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
