@@ -1038,6 +1038,16 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     this.transport.onStateChanged?.(ownerUid, dialogId);
   }
 
+  /**
+   * Whether an unreadable message of this date is a reason to introduce this device again: only one that came after
+   * its last announcement, because the others do not give out old keys.
+   */
+  missesKeyOf(ownerUid: bigint, dialogId: bigint, messageDate: bigint): boolean {
+    const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+    return Boolean(state?.enabled) && messageDate > state!.announcedAt
+      && messageDate > this.nowFn() - ANSWER_WINDOW_SECONDS && !this.isV2Chat(ownerUid, dialogId);
+  }
+
   /** For the others this device went with its owner: after a return it introduces itself again. */
   async announceAfterReturn(ownerUid: bigint, dialogId: bigint, joinedAt: bigint): Promise<void> {
     const state = this.chats.get(chatMapKey(ownerUid, dialogId));

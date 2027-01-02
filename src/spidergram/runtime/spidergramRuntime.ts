@@ -50,7 +50,7 @@ import {
   type SpiderArchiveRecord,
 } from '../core/archiveCodec';
 import {
-  fromBase64, fromHex, toBase64, toHex,
+  fromBase64, fromHex, readBe64, toBase64, toHex,
 } from '../core/bytes';
 import {
   CAPS_NO_COPY,
@@ -144,6 +144,7 @@ import { encodeRichMessageSafe, richMessageToPlainFallback } from '../core/rich'
 import {
   exportSpiderKey,
   type SecureStoreBackend,
+  SPIDER_KEY_KEEP_SECONDS,
   type SpiderChatKey,
   spiderKeyFingerprint,
   SpiderKeyStore,
@@ -555,6 +556,8 @@ const CONTROL_LABELS: Record<number, string> = {
 const LEGACY_V1_PEER_UPDATE_LABEL = '🔒 Собеседник использует старую версию Spidergram. Чтобы включить шифрование, ему нужно обновить приложение.';
 
 const QUOTE_MIN_CHARS = 46;
+const JOIN_AGAIN_MS = 3000;
+const ASK_FOR_KEY_AFTER_MS = 5000;
 const NO_COPY_ON_TEXT = '🚫 Spidergram: копировать и пересылать сообщения этого чата теперь нельзя';
 const NO_COPY_OFF_TEXT = '✅ Spidergram: копировать и пересылать сообщения этого чата снова можно';
 const DEFAULT_PART_CIPHER_LIMIT = 2000n * 1024n * 1024n;
@@ -620,6 +623,10 @@ export class SpidergramDesktopRuntime {
   /** Fresh Telegram group admin lists keyed by "ownerUid:dialogId" with fetch timestamp. */
   private readonly groupAdminsCache = new Map<string, { admins: Set<bigint>; fetchedAtMs: number }>();
   private readonly groupAdminsRefreshInFlight = new Set<string>();
+  /** "ownerUid:dialogId" -> who was seen writing with Spidergram there, while this device does not take part. */
+  private readonly spiderSenders = new Map<string, Set<bigint>>();
+  private readonly joining = new Set<string>();
+  private readonly askingForKey = new Set<string>();
   private readonly groupAdminsRefreshCooldownMs = new Map<string, number>();
   /** Last >25d scheduled warning message shown per chat. */
   private readonly scheduledWarningByChat = new Map<string, string>();
@@ -900,6 +907,7 @@ export class SpidergramDesktopRuntime {
           if (isLeader) {
             this.broadcastStateSync(ownerUid);
             void this.activateLeaderServicesForAccount(ownerUid);
+            this.joinOpenChat();
           } else {
             this.deactivateLeaderServicesForAccount(ownerUid);
           }
@@ -2853,6 +2861,7 @@ export class SpidergramDesktopRuntime {
     if (webChatId && dialogId !== 0n && this.currentUserId !== 0n) {
       this.dialogToWebChat.set(`${this.currentUserId}:${dialogId}`, webChatId);
       void this.v2.onChatOpened(this.currentUserId, dialogId);
+      this.joinOpenChat();
     }
     this.relay.setContext({
       ownerUid: this.currentUserId,
@@ -2860,6 +2869,80 @@ export class SpidergramDesktopRuntime {
       telegramConnected: this.telegramConnected,
     });
     this.refreshWindowScreenProtection();
+    this.notifyUi();
+  }
+
+  /** Somebody writes with Spidergram here: this device joins when the chat is open (as Android does). */
+  private noteSpiderSender(
+    msg: ApiMessage, ownerUid: bigint, dialogId: bigint, senderUid: bigint, rawText: string, kind: number,
+  ): void {
+    if (senderUid <= 0n || senderUid === ownerUid || this.auto.isAutoEnabled(ownerUid, dialogId)) return;
+    if (msg.date && msg.date <= this.v2.serverNowSeconds() - Number(SPIDER_KEY_KEEP_SECONDS)) return;
+    if (kind === SPIDER_CONTROL) {
+      // One that was forwarded from another chat does not turn encryption on here
+      const raw = unwrapBytes(rawText);
+      if (!raw || raw.length < 10 || readBe64(raw, 2) !== wireChatId(ownerUid, dialogId)) return;
+    } else if (kind === SPIDER_VERSION || kind === VERSION_MSG_V2) {
+      if (msg.forwardInfo) return;
+      const env = kind === SPIDER_VERSION ? parseEnvelope(rawText) : undefined;
+      const key = env && this.keyStore.byKeyId(ownerUid, env.keyId);
+      if (key && key.dialogId !== dialogId) return;
+    } else {
+      return;
+    }
+    const ck = `${ownerUid}:${dialogId}`;
+    const senders = this.spiderSenders.get(ck) ?? new Set<bigint>();
+    this.spiderSenders.set(ck, senders);
+    senders.add(senderUid);
+    if (msg.chatId === this.openWebChatId) this.joinOpenChat();
+  }
+
+  private joinOpenChat(): void {
+    const ownerUid = this.currentUserId;
+    const dialogId = this.openWebChatId ? safeToSpiderDialogId(this.openWebChatId) : 0n;
+    const ck = `${ownerUid}:${dialogId}`;
+    if (ownerUid === 0n || dialogId === 0n || this.joining.has(ck) || !this.spiderSenders.has(ck)) return;
+    this.joining.add(ck);
+    void this.maybeJoin(ownerUid, dialogId).catch(() => undefined).finally(() => {
+      // What comes in the next seconds does not ask Telegram for the admins again
+      setTimeout(() => this.joining.delete(ck), JOIN_AGAIN_MS);
+    });
+  }
+
+  /** The key may be on its way: asks only if it has not come in some seconds. */
+  private askForKeySoon(ownerUid: bigint, dialogId: bigint, keyId: number, date: number): void {
+    const ck = `${ownerUid}:${dialogId}`;
+    if (this.askingForKey.has(ck) || !this.auto.missesKeyOf(ownerUid, dialogId, BigInt(date))) return;
+    this.askingForKey.add(ck);
+    setTimeout(() => {
+      const isStillMissing = this.currentUserId === ownerUid && !this.keyStore.byKeyId(ownerUid, keyId)
+        && this.auto.missesKeyOf(ownerUid, dialogId, BigInt(date));
+      void (isStillMissing ? this.auto.announceIfNeeded(ownerUid, dialogId) : Promise.resolve())
+        .catch(() => undefined).finally(() => this.askingForKey.delete(ck));
+    }, ASK_FOR_KEY_AFTER_MS);
+  }
+
+  /** In a group only if an admin uses encryption there. Never where the user has turned it off. */
+  private async maybeJoin(ownerUid: bigint, dialogId: bigint): Promise<void> {
+    await this.ensureLoaded();
+    const mayJoin = () => this.currentUserId === ownerUid && this.v2.isLeader(ownerUid)
+      && !this.auto.isAutoEnabled(ownerUid, dialogId) && !this.auto.isOptedOut(ownerUid, dialogId);
+    if (!isSupportedSpiderDialog(ownerUid, dialogId) || !await this.ownsAccount(ownerUid) || !mayJoin()) return;
+    const senders = this.spiderSenders.get(`${ownerUid}:${dialogId}`) ?? new Set<bigint>();
+    const admins = dialogId > 0n ? new Set([dialogId]) : await this.fetchGroupAdmins(dialogId);
+    if (!admins || !Array.from(senders).some((uid) => admins.has(uid)) || !mayJoin()) return;
+
+    const isV2 = this.v2.isV2ChatSync(ownerUid, dialogId);
+    if (!isV2 && this.auto.isLegacyV1StaticKemErased(ownerUid)) {
+      const confirmNew = this.securityPrefs.effective(ownerUid, dialogId).confirmNewDevices;
+      await this.v2.initFreshV2Chat(ownerUid, dialogId, confirmNew);
+    }
+    await this.auto.enableChat(ownerUid, dialogId, false);
+    const hasKey = this.v2.isV2ChatSync(ownerUid, dialogId)
+      ? this.v2.hasLiveV2EpochsSync(ownerUid, dialogId)
+      : this.keyStore.keysForChat(ownerUid, dialogId).length > 0;
+    await this.v2.sendAnnounceV2(ownerUid, dialogId, !hasKey);
+    this.spiderSenders.delete(`${ownerUid}:${dialogId}`);
     this.notifyUi();
   }
 
@@ -9189,6 +9272,7 @@ export class SpidergramDesktopRuntime {
     this.dialogToWebChat.set(`${ownerUid}:${dialogId}`, msg.chatId);
     const senderUid = resolveSenderUid(msg, ownerUid, dialogId);
     const kind = envelopeKind(rawText);
+    if (!relayInfo && !msg.isScheduled) this.noteSpiderSender(msg, ownerUid, dialogId, senderUid, rawText, kind);
 
     // 1. Key-exchange control packet (v1 ANNOUNCE/KEYS/VOUCH or v2 ANNOUNCE_V2/MEMBERS_V2/KEYS_V2/VOUCH_V2)
     if (kind === SPIDER_CONTROL) {
@@ -9361,6 +9445,10 @@ export class SpidergramDesktopRuntime {
     }
 
     if (!opened) {
+      if (!key && !relayInfo && !msg.isScheduled && !msg.forwardInfo && !onV2Chat
+        && msg.chatId === this.openWebChatId && !this.keyStore.isPruned(ownerUid, env.keyId)) {
+        this.askForKeySoon(ownerUid, dialogId, env.keyId, msg.date || 0);
+      }
       if (!key && (onV2Chat || this.keyStore.isPruned(ownerUid, env.keyId))) {
         msg.content = {
           text: { text: onV2Chat ? V2_TEXT_UNAVAILABLE : '🔒 Сообщение зашифровано старым ключом (удалён спустя 90 дней)' },
