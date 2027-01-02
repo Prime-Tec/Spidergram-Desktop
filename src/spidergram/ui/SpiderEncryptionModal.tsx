@@ -284,6 +284,12 @@ const SpiderEncryptionModal = ({ chatId, threadId, peer, onClose }: OwnProps) =>
           </div>
         )}
 
+        {state.peerLegacyV1NeedsUpdate && (
+          <div className="spider-notice is-warn">
+            Собеседник использует старую версию Spidergram. Чтобы включить шифрование, ему нужно обновить приложение.
+          </div>
+        )}
+
         {state.waitsForKey && !chatEff.alwaysEncrypt && (
           <div className="spider-notice is-info">
             <span>Ждём ключ шифрования для этого чата.</span>

@@ -1701,7 +1701,7 @@ export async function checkMembership({
   chat: ApiChat;
   isBasicGroup: boolean;
   /** `messageId`: the service message about them, for those who are known from nowhere else. */
-  people: { id: string; accessHash?: string; messageId?: number }[];
+  people: { id: string; accessHash?: string; isMin?: boolean; isSelf?: boolean; messageId?: number }[];
 }): Promise<Record<string, 'present' | 'absent' | 'nothing'>> {
   const answers: Record<string, 'present' | 'absent' | 'nothing'> = {};
   if (isBasicGroup) {
@@ -1725,12 +1725,19 @@ export async function checkMembership({
 
   const channel = buildInputChannel(chat.id, chat.accessHash);
   const unsaid: string[] = [];
-  for (const { id, accessHash, messageId } of people) {
-    const participant = accessHash ? buildInputPeer(id, accessHash) : messageId ? new GramJs.InputPeerUserFromMessage({
-      peer: buildInputPeer(chat.id, chat.accessHash),
-      msgId: messageId,
-      userId: buildMtpPeerId(id, 'user'),
-    }) : undefined;
+  for (const { id, accessHash, isMin, isSelf, messageId } of people) {
+    const usableHash = !isMin && accessHash ? accessHash : undefined;
+    const participant = isSelf
+      ? new GramJs.InputPeerSelf()
+      : usableHash
+        ? buildInputPeer(id, usableHash)
+        : messageId
+          ? new GramJs.InputPeerUserFromMessage({
+            peer: buildInputPeer(chat.id, chat.accessHash),
+            msgId: messageId,
+            userId: buildMtpPeerId(id, 'user'),
+          })
+          : undefined;
     if (!participant) continue;
     try {
       const result = await invokeRequest(new GramJs.channels.GetParticipant({ channel, participant }), { shouldThrow: true });

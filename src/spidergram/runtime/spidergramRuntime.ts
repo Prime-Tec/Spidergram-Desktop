@@ -468,6 +468,7 @@ export interface SpiderChatUiState {
   pendingCount: number;
   historyOffers: DeviceInfoView[];
   peerOutdatedConfirmWarning: boolean;
+  peerLegacyV1NeedsUpdate: boolean;
   confirmNewDevicesActive: boolean;
   confirmByPeer: boolean;
   relayStatus: RelayStatus;
@@ -550,6 +551,8 @@ const CONTROL_LABELS: Record<number, string> = {
   [TYPE_KEYS_V2]: '🔑 Обмен ключами Spidergram',
   [TYPE_VOUCH_V2]: '🔑 Подтверждение устройства Spidergram',
 };
+
+const LEGACY_V1_PEER_UPDATE_LABEL = '🔒 Собеседник использует старую версию Spidergram. Чтобы включить шифрование, ему нужно обновить приложение.';
 
 const QUOTE_MIN_CHARS = 46;
 const NO_COPY_ON_TEXT = '🚫 Spidergram: копировать и пересылать сообщения этого чата теперь нельзя';
@@ -3085,6 +3088,9 @@ export class SpidergramDesktopRuntime {
       pendingCount: devices.filter((d) => d.state === 1).length,
       historyOffers: uid !== 0n && dialogId > 0n ? this.auto.pendingHistoryOffers(uid, dialogId) : [],
       peerOutdatedConfirmWarning: uid !== 0n && dialogId > 0n && this.auto.hasPeerOutdatedConfirmWarning(uid, dialogId),
+      peerLegacyV1NeedsUpdate: uid !== 0n && dialogId !== 0n
+        && this.auto.hasPeerLegacyV1Incompatible(uid, dialogId)
+        && !this.v2.hasSendableV2EpochSync(uid, dialogId),
       confirmNewDevicesActive: uid !== 0n && dialogId > 0n && this.securityPrefs.effectiveConfirmNewDevices(uid, dialogId),
       confirmByPeer: uid !== 0n && dialogId > 0n
         && this.securityPrefs.effective(uid, dialogId).peerConfirmNewDevices
@@ -3346,13 +3352,21 @@ export class SpidergramDesktopRuntime {
     const alwaysEnc = this.securityPrefs.effective(uid, dialogId).alwaysEncrypt;
 
     if (!hasAnyEnc) {
-      await this.auto.enableChat(uid, dialogId, true);
-      const created = this.keyStore.keysForChat(uid, dialogId)[0];
-      if (created) {
-        await this.v2.noteV1ChatKey(uid, dialogId, created.keyId, created.aeadKey);
-        void this.relay.sendHelloIfNeeded(created);
+      if (this.auto.isLegacyV1StaticKemErased(uid)) {
+        const confirmNew = this.securityPrefs.effective(uid, dialogId).confirmNewDevices;
+        await this.v2.initFreshV2Chat(uid, dialogId, confirmNew);
+        await this.auto.enableChat(uid, dialogId, false);
+        await this.keyStore.setSendEnabledForV2(uid, dialogId, true);
+        await this.v2.sendAnnounceV2(uid, dialogId, true);
+      } else {
+        await this.auto.enableChat(uid, dialogId, true);
+        const created = this.keyStore.keysForChat(uid, dialogId)[0];
+        if (created) {
+          await this.v2.noteV1ChatKey(uid, dialogId, created.keyId, created.aeadKey);
+          void this.relay.sendHelloIfNeeded(created);
+        }
+        await this.v2.sendAnnounceV2(uid, dialogId, false);
       }
-      await this.v2.sendAnnounceV2(uid, dialogId, false);
     } else if (topicId !== 0n) {
       const currentlyPlain = this.keyStore.isTopicPlain(uid, dialogId, topicId);
       if (!currentlyPlain && alwaysEnc) {
@@ -8212,6 +8226,10 @@ export class SpidergramDesktopRuntime {
     if (!chat || !id) return;
     const prev = this.knownPeers.get(id);
     const merged = (prev && 'title' in prev ? { ...prev, ...chat, id } : { ...chat, id }) as ApiChat;
+    if (prev && 'isMin' in prev && !prev.isMin && 'isMin' in chat && chat.isMin) {
+      merged.isMin = false;
+      if (prev.accessHash) merged.accessHash = prev.accessHash;
+    }
     this.knownPeers.set(id, merged);
     if (this.currentUserId !== 0n) {
       const dialogId = safeToSpiderDialogId(id);
@@ -8245,6 +8263,10 @@ export class SpidergramDesktopRuntime {
     if (!user || !id) return;
     const prev = this.knownUsers.get(id);
     const merged = (prev ? { ...prev, ...user, id } : { ...user, id }) as ApiUser;
+    if (prev && !prev.isMin && user.isMin) {
+      merged.isMin = false;
+      if (prev.accessHash) merged.accessHash = prev.accessHash;
+    }
     this.knownUsers.set(id, merged);
     if (merged.isPremium) {
       this.premiumUsers.add(id);
@@ -9134,7 +9156,13 @@ export class SpidergramDesktopRuntime {
     if (kind === SPIDER_CONTROL) {
       const raw = unwrapBytes(rawText);
       const ctrlType = raw && raw.length >= 2 ? raw[1] : 0;
-      const label = CONTROL_LABELS[ctrlType] || '🔑 Служебное сообщение Spidergram';
+      const legacyPeerNeedsUpdate = (ctrlType === TYPE_ANNOUNCE || ctrlType === TYPE_KEYS)
+        && senderUid !== ownerUid
+        && this.auto.isLegacyV1StaticKemErased(ownerUid)
+        && !this.v2.hasLiveV2EpochsSync(ownerUid, dialogId);
+      const label = legacyPeerNeedsUpdate
+        ? LEGACY_V1_PEER_UPDATE_LABEL
+        : (CONTROL_LABELS[ctrlType] || '🔑 Служебное сообщение Spidergram');
       msg.content = {
         text: { text: label },
       };
@@ -9150,14 +9178,21 @@ export class SpidergramDesktopRuntime {
       }
       const controlDone = isV2ControlType(ctrlType)
         ? this.v2.onControlV2(ownerUid, dialogId, senderUid, rawText, msg.date || 0, false)
-        : this.auto.onControlMessage(
-          ownerUid,
-          dialogId,
-          senderUid,
-          rawText,
-          BigInt(msg.date || 0),
-          BigInt(msg.editDate || 0),
-        );
+        : (async () => {
+          if (legacyPeerNeedsUpdate && !this.auto.isOptedOut(ownerUid, dialogId) && !this.v2.isV2ChatSync(ownerUid, dialogId)) {
+            const confirmNew = this.securityPrefs.effective(ownerUid, dialogId).confirmNewDevices;
+            await this.v2.initFreshV2Chat(ownerUid, dialogId, confirmNew);
+            await this.v2.sendAnnounceV2(ownerUid, dialogId, true);
+          }
+          await this.auto.onControlMessage(
+            ownerUid,
+            dialogId,
+            senderUid,
+            rawText,
+            BigInt(msg.date || 0),
+            BigInt(msg.editDate || 0),
+          );
+        })();
       void controlDone.catch(() => undefined);
       return true;
     }
@@ -10809,7 +10844,7 @@ export class SpidergramDesktopRuntime {
     }
     const isBasicGroup = !isWebChannelChatId(webChatId);
     let againInMs = 0;
-    const people: { id: string; accessHash?: string; messageId?: number }[] = [];
+    const people: { id: string; accessHash?: string; isMin?: boolean; isSelf?: boolean; messageId?: number }[] = [];
     const nowMs = Date.now();
     const groupWait = (this.membersAskedAtMs.get(`${ownerUid}:${dialogId}`) ?? 0) + ASK_MEMBERS_AGAIN_MS - nowMs;
     for (const [userId, messageId] of about) {
@@ -10820,13 +10855,23 @@ export class SpidergramDesktopRuntime {
         continue;
       }
       const id = userId.toString();
-      const accessHash = (this.knownPeers.get(id) as ApiUser | undefined)?.accessHash;
-      if (!isBasicGroup && !accessHash && !messageId) {
+      const knownUser = this.knownUsers.get(id);
+      const knownPeer = this.knownPeers.get(id);
+      const isSelf = Boolean(knownUser?.isSelf) || userId === this.currentUserId;
+      const fullUserHash = knownUser && !knownUser.isMin ? knownUser.accessHash : undefined;
+      const fullPeerHash = knownPeer && !knownPeer.isMin ? knownPeer.accessHash : undefined;
+      const accessHash = fullUserHash || fullPeerHash;
+      if (!isBasicGroup && !isSelf && !accessHash && !messageId) {
         againInMs = againInMs || ASK_MEMBERS_AGAIN_MS;
         continue;
       }
       this.membersAskedAtMs.set(key, nowMs);
-      people.push({ id, accessHash, messageId: messageId || undefined });
+      people.push({
+        id,
+        accessHash: isSelf ? undefined : accessHash,
+        isSelf: isSelf || undefined,
+        messageId: messageId || undefined,
+      });
     }
     if (people.length > 0) {
       const res = await this.rawCallApi('checkMembership', { chat, isBasicGroup, people }) as

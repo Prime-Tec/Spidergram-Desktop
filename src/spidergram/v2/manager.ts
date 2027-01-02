@@ -458,6 +458,8 @@ export class SpiderV2Manager {
     lockProvider: AccountLockProvider = defaultAccountLockProvider,
   ) {
     this.lockProvider = lockProvider;
+    this.autoEngine.setV2HasSomethingOf((ownerUid, dialogId, userId) => this.hasSomethingOfSync(ownerUid, dialogId, userId));
+    this.autoEngine.setV2HasLiveEpochs((ownerUid, dialogId) => this.hasLiveV2EpochsSync(ownerUid, dialogId));
   }
 
   // ---- Lifecycle & sleep/wake monitoring (Step 1.6) -------------------------------------------
@@ -2231,6 +2233,7 @@ export class SpiderV2Manager {
   }
 
   private async maybePruneLegacyIdentityLocked(rt: AccountRuntime, now: number): Promise<void> {
+    const upgradedV2Chats = new Set<bigint>();
     let anyV1Left = false;
     let latestUpgradeAt = 0;
     for (const wCid of rt.store.listChatIds()) {
@@ -2239,12 +2242,29 @@ export class SpiderV2Manager {
         anyV1Left = true;
         break;
       }
+      upgradedV2Chats.add(wCid);
       if (Number(cs.v2UpgradedAt) > latestUpgradeAt) {
         latestUpgradeAt = Number(cs.v2UpgradedAt);
       }
     }
+    if (!anyV1Left) {
+      for (const dialogId of this.autoEngine.listEnabledDialogs(rt.ownerUid)) {
+        if (!upgradedV2Chats.has(wireChatId(rt.ownerUid, dialogId))) {
+          anyV1Left = true;
+          break;
+        }
+      }
+    }
+    if (!anyV1Left) {
+      for (const dialogId of this.keyStore.listChats(rt.ownerUid)) {
+        if (!upgradedV2Chats.has(wireChatId(rt.ownerUid, dialogId))) {
+          anyV1Left = true;
+          break;
+        }
+      }
+    }
     if (!anyV1Left && latestUpgradeAt > 0 && now - latestUpgradeAt >= LEGACY_IDENTITY_PRUNE_GRACE_SEC) {
-      await this.autoEngine.eraseLegacyV1StaticKemPair(rt.ownerUid);
+      await this.autoEngine.eraseLegacyV1StaticKemPair(rt.ownerUid, upgradedV2Chats);
     }
   }
 
@@ -2450,6 +2470,9 @@ export class SpiderV2Manager {
         await this.autoEngine.noteV2PeerDevice(
           ownerUid, dialogId, ann.userId, ann.deviceId, ann.ed25519Pub, ann.x25519Pub, ann.mlkemPub, ann.capsLevel,
         );
+        if (res.reason !== 'self') {
+          await this.autoEngine.clearPeerLegacyV1Incompatible(ownerUid, dialogId);
+        }
         const isSelf = res.reason === 'self';
         const needsEp = (ann.flags & ANNOUNCE_FLAG_NEED_EPOCH) !== 0;
         const wasV1 = rt.engine.canSendV1(wCid);
@@ -2594,6 +2617,7 @@ export class SpiderV2Manager {
         if (res.accepted) {
           this.applyRestoredVerifiedIfMatchedLocked(rt, dialogId, wCid);
           await this.flushOrReload(rt);
+          await this.autoEngine.clearPeerLegacyV1Incompatible(ownerUid, dialogId);
           epochInstalled = true;
           if (res.epochId) {
             installedEpochIds.push(res.epochId);
@@ -3186,6 +3210,9 @@ export class SpiderV2Manager {
     });
 
     if (!saved) return false;
+    if (onV2 && dialogId < 0n && !this.isUserExcludedSync(ownerUid, dialogId, userId)) {
+      await this.autoEngine.clearStaleExclusionForV2(ownerUid, dialogId, userId);
+    }
     for (const epId of newlyInstalledEpochs) {
       await this.onEpochInstalled(rt, dialogId, epId);
     }
@@ -3281,6 +3308,14 @@ export class SpiderV2Manager {
     const rt = this.runtimes.get(ownerUid);
     if (!rt || rt.forgotten || !rt.initialized) return undefined;
     return rt.engine.isUserExcluded(wireChatId(ownerUid, dialogId), userId);
+  }
+
+  /** True if the newer exchange has devices or approvals of this person in the group, or cannot say now. */
+  hasSomethingOfSync(ownerUid: bigint, dialogId: bigint, userId: bigint): boolean {
+    if (ownerUid === 0n || dialogId >= 0n || userId <= 0n) return false;
+    const rt = this.runtimes.get(ownerUid);
+    if (!rt || rt.forgotten || !rt.initialized) return true;
+    return rt.engine.hasSomethingOf(wireChatId(ownerUid, dialogId), userId);
   }
 
   async setConfirmNewDevices(ownerUid: bigint, dialogId: bigint, enabled: boolean): Promise<void> {

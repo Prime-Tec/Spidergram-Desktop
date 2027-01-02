@@ -393,7 +393,14 @@ export function parseKeys(raw: Uint8Array | undefined, me?: DeviceIdentity): Key
     const ct = b.take(MLKEM_CIPHERTEXT_BYTES);
     const wrapped = b.take(KEY_BYTES + TAG_BYTES);
     packet.recipients.push([userId, deviceId]);
-    if (me && userId === me.bundle.userId && deviceId === me.bundle.deviceId && !packet.secretForMe) {
+    if (
+      me
+      && userId === me.bundle.userId
+      && deviceId === me.bundle.deviceId
+      && !packet.secretForMe
+      && me.x25519Private.some((b) => b !== 0)
+      && me.mlkemPrivate.some((b) => b !== 0)
+    ) {
       try {
         const ssKem = mlKemDecapsulate(me.mlkemPrivate, ct);
         const ssX = x25519Agree(me.x25519Private, ephPub);

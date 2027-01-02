@@ -1668,6 +1668,11 @@ export class SpiderV2Engine {
     ]);
   }
 
+  /** True if this person has devices or approvals here, so that something would be lost with them. */
+  hasSomethingOf(chatId: bigint, userId: bigint): boolean {
+    return hasSomethingOf(this.chat(chatId), userId);
+  }
+
   isUserExcluded(chatId: bigint, userId: bigint): bigint | undefined {
     return this.chat(chatId).excludedUsers.get(userId);
   }

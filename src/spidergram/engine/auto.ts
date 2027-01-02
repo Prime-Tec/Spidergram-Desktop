@@ -87,6 +87,8 @@ interface ChatAutoState {
   dmNewDeviceRotations: bigint[];
   rotatedForUnconfirmed: Set<string>;
   peerOutdatedConfirmWarning: boolean;
+  /** True when a legacy v1 peer spoke in a chat after our static v1 KEM pair was erased. */
+  peerLegacyV1Incompatible: boolean;
   historyOffers: Set<string>;
   /** Temporary plaintext consent while waiting for first key (cleared permanently once v2 epoch arrives). */
   plainOk: boolean;
@@ -170,6 +172,7 @@ interface SerializedChatAuto {
   dmRots?: string[];
   rotUnc?: string[];
   peerOldConf?: boolean;
+  pnu?: boolean;
   histOff?: string[];
   pOk?: boolean;
   pOkSeq?: number;
@@ -238,6 +241,7 @@ function deserializeChatAuto(c: SerializedChatAuto): ChatAutoState {
     dmNewDeviceRotations: (c.dmRots || []).map((t) => BigInt(t)),
     rotatedForUnconfirmed: new Set(c.rotUnc || []),
     peerOutdatedConfirmWarning: Boolean(c.peerOldConf),
+    peerLegacyV1Incompatible: Boolean(c.pnu),
     historyOffers: new Set(c.histOff || []),
     plainOk: Boolean(c.pOk),
     plainOkV2Seq: typeof c.pOkSeq === 'number' ? c.pOkSeq : (c.pOk ? -1 : 0),
@@ -282,6 +286,7 @@ function serializeChatAuto(c: ChatAutoState): SerializedChatAuto {
     dmRots: c.dmNewDeviceRotations.length > 0 ? c.dmNewDeviceRotations.map((t) => t.toString()) : undefined,
     rotUnc: c.rotatedForUnconfirmed.size > 0 ? Array.from(c.rotatedForUnconfirmed) : undefined,
     peerOldConf: c.peerOutdatedConfirmWarning || undefined,
+    pnu: c.peerLegacyV1Incompatible || undefined,
     histOff: c.historyOffers.size > 0 ? Array.from(c.historyOffers) : undefined,
     pOk: c.plainOk || undefined,
     pOkSeq: c.plainOk ? c.plainOkV2Seq : undefined,
@@ -310,6 +315,11 @@ interface AutoAccount {
   devices: Map<string, DeviceBundle>;
   chats: Map<string, ChatAutoState>;
   optedOut: string[];
+}
+
+function isLegacyKemErased(id: DeviceIdentity | undefined): boolean {
+  if (!id) return false;
+  return !id.x25519Private.some((b) => b !== 0) || !id.mlkemPrivate.some((b) => b !== 0);
 }
 
 const NOTHING_TO_DO: V2PresenceTodo = { ask: false, newKey: false, cleared: false };
@@ -350,6 +360,8 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
   private readonly optedOut = new Set<string>();
   private readonly cachedAdmins = new Map<string, Set<bigint>>();
   private v2ChatGuard?: (ownerUid: bigint, dialogId: bigint) => boolean;
+  private v2HasSomethingOf?: (ownerUid: bigint, dialogId: bigint, userId: bigint) => boolean;
+  private v2HasLiveEpochs?: (ownerUid: bigint, dialogId: bigint) => boolean;
 
   constructor(
     backend: SecureStoreBackend,
@@ -369,6 +381,35 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
 
   setV2ChatGuard(guard?: (ownerUid: bigint, dialogId: bigint) => boolean): void {
     this.v2ChatGuard = guard;
+  }
+
+  setV2HasSomethingOf(checker?: (ownerUid: bigint, dialogId: bigint, userId: bigint) => boolean): void {
+    this.v2HasSomethingOf = checker;
+  }
+
+  setV2HasLiveEpochs(checker?: (ownerUid: bigint, dialogId: bigint) => boolean): void {
+    this.v2HasLiveEpochs = checker;
+  }
+
+  isLegacyV1StaticKemErased(ownerUid: bigint): boolean {
+    if (ownerUid === 0n) return false;
+    return isLegacyKemErased(this.identities.get(ownerUid));
+  }
+
+  hasPeerLegacyV1Incompatible(ownerUid: bigint, dialogId: bigint): boolean {
+    return Boolean(this.chats.get(chatMapKey(ownerUid, dialogId))?.peerLegacyV1Incompatible);
+  }
+
+  async clearPeerLegacyV1Incompatible(ownerUid: bigint, dialogId: bigint): Promise<void> {
+    if (ownerUid === 0n || dialogId === 0n || !this.canWrite(ownerUid)) return;
+    const state = this.chats.get(chatMapKey(ownerUid, dialogId));
+    if (!state?.peerLegacyV1Incompatible) return;
+    await this.enqueueWrite(ownerUid, undefined, async () => {
+      const cur = this.chats.get(chatMapKey(ownerUid, dialogId));
+      if (!cur || !cur.peerLegacyV1Incompatible) return;
+      cur.peerLegacyV1Incompatible = false;
+      await this.persistAccountLocked(ownerUid);
+    });
   }
 
   private isV2Chat(ownerUid: bigint, dialogId: bigint): boolean {
@@ -586,6 +627,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         dmNewDeviceRotations: [],
         rotatedForUnconfirmed: new Set(),
         peerOutdatedConfirmWarning: false,
+        peerLegacyV1Incompatible: false,
         historyOffers: new Set(),
         plainOk: false,
         plainOkV2Seq: 0,
@@ -661,7 +703,8 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       }
       const prefix = `${userId}:`;
       if (Array.from(state.members).some((dk) => dk.startsWith(prefix))
-        || Array.from(state.vouches.values()).some((v) => v.targetUserId === userId && v.verdict === VERDICT_APPROVE)) {
+        || Array.from(state.vouches.values()).some((v) => v.targetUserId === userId && v.verdict === VERDICT_APPROVE)
+        || this.v2HasSomethingOf?.(ownerUid, dialogId, userId)) {
         p.doubtAt = at;
         return { ...NOTHING_TO_DO, ask: true };
       }
@@ -775,6 +818,21 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
   isUserExcluded(ownerUid: bigint, dialogId: bigint, userId: bigint): bigint | undefined {
     const state = this.chats.get(chatMapKey(ownerUid, dialogId));
     return state && isOut(state, userId) ? state.presence.get(userId)!.removedAt : undefined;
+  }
+
+  /** Clears a stale exclusion in legacy presence when v2 confirms the member is not excluded (e.g. on manual v2 approval). */
+  async clearStaleExclusionForV2(ownerUid: bigint, dialogId: bigint, userId: bigint): Promise<void> {
+    if (dialogId >= 0n) return;
+    const removedAt = this.isUserExcluded(ownerUid, dialogId, userId);
+    if (removedAt === undefined) return;
+    await this.changePresence(ownerUid, dialogId, userId, removedAt + 1n, (state) => {
+      const p = state.presence.get(userId);
+      if (!p || !isOut(state, userId)) return NOTHING_TO_DO;
+      const at = p.removedAt + 1n;
+      if (at > p.joinedAt) p.joinedAt = at;
+      if (p.doubtAt > 0n && p.doubtAt <= p.joinedAt) p.doubtAt = 0n;
+      return { ...NOTHING_TO_DO, cleared: !isOut(state, userId) };
+    });
   }
 
   /** When they were last said to have left, 0 if never. */
@@ -934,8 +992,10 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
   /** Enables E2E encryption on a chat, generating a key if none exists or announcing to join. */
   async enableChat(ownerUid: bigint, dialogId: bigint, createNewKey: boolean): Promise<void> {
     if (ownerUid === 0n || !this.canWrite(ownerUid)) return;
+    let legacyErased = false;
     await this.enqueueWrite(ownerUid, undefined, async () => {
       const id = await this.ensureIdentityLocked(ownerUid);
+      legacyErased = isLegacyKemErased(id);
       const ck = chatMapKey(ownerUid, dialogId);
       this.optedOut.delete(ck);
       const state = this.getOrCreateChat(ownerUid, dialogId);
@@ -945,14 +1005,16 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
       state.members.add(bundleKey(id.bundle));
 
       if (
-        createNewKey && !this.isV2Chat(ownerUid, dialogId)
+        createNewKey && !legacyErased && !this.isV2Chat(ownerUid, dialogId)
         && this.keyStore.keysForChat(ownerUid, dialogId).length === 0
       ) {
         await this.keyStore.generate(ownerUid, dialogId, now);
       }
       await this.persistAccountLocked(ownerUid);
     });
-    await this.announceIfNeeded(ownerUid, dialogId, true);
+    if (!legacyErased) {
+      await this.announceIfNeeded(ownerUid, dialogId, true);
+    }
     this.transport.onStateChanged?.(ownerUid, dialogId);
   }
 
@@ -977,14 +1039,16 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
   /** For the others this device went with its owner: after a return it introduces itself again. */
   async announceAfterReturn(ownerUid: bigint, dialogId: bigint, joinedAt: bigint): Promise<void> {
     const state = this.chats.get(chatMapKey(ownerUid, dialogId));
-    if (!state?.enabled || state.announcedAt === 0n || joinedAt <= state.announcedAt || this.isV2Chat(ownerUid, dialogId)) return;
+    if (!state?.enabled || state.announcedAt === 0n || joinedAt <= state.announcedAt
+      || this.isV2Chat(ownerUid, dialogId) || this.isLegacyV1StaticKemErased(ownerUid)) return;
     await this.announceIfNeeded(ownerUid, dialogId, true);
   }
 
   async announceIfNeeded(ownerUid: bigint, dialogId: bigint, force = false): Promise<void> {
-    if (ownerUid === 0n || !this.canWrite(ownerUid)) return;
+    if (ownerUid === 0n || !this.canWrite(ownerUid) || this.isLegacyV1StaticKemErased(ownerUid)) return;
     const prepared = await this.enqueueWrite(ownerUid, undefined, async () => {
       const id = await this.ensureIdentityLocked(ownerUid);
+      if (isLegacyKemErased(id)) return undefined;
       const state = this.getOrCreateChat(ownerUid, dialogId);
       const now = this.nowFn();
       if (!force && now - state.announcedAt < REANNOUNCE_GAP_SECONDS) {
@@ -1104,20 +1168,28 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
           state.enabled = true;
           if (state.enabledAt === 0n) state.enabledAt = now;
           state.members.add(bundleKey(id.bundle));
-          state.announcedAt = now;
-          outboundWires.push(createAnnounce(id, expectedWireChat, now));
+          if (!isLegacyKemErased(id)) {
+            state.announcedAt = now;
+            outboundWires.push(createAnnounce(id, expectedWireChat, now));
+          }
         }
 
         const id = this.identities.get(ownerUid);
         if (id && dk !== bundleKey(id.bundle)) {
-          const now = this.nowFn();
-          if (dialogId > 0n && ann.bundle.userId === ownerUid && now - ann.created <= ANSWER_WINDOW_SECONDS) {
-            const trustNow = this.computeChatTrust(ownerUid, dialogId);
-            if (!trustNow?.rejected.has(dk)) {
-              state.historyOffers.add(dk);
+          if (isLegacyKemErased(id)) {
+            if (!this.v2HasLiveEpochs?.(ownerUid, dialogId)) {
+              state.peerLegacyV1Incompatible = true;
             }
+          } else {
+            const now = this.nowFn();
+            if (dialogId > 0n && ann.bundle.userId === ownerUid && now - ann.created <= ANSWER_WINDOW_SECONDS) {
+              const trustNow = this.computeChatTrust(ownerUid, dialogId);
+              if (!trustNow?.rejected.has(dk)) {
+                state.historyOffers.add(dk);
+              }
+            }
+            await this.maybeServeKeysLocked(ownerUid, dialogId, ann.bundle, ann.created, outboundWires);
           }
-          await this.maybeServeKeysLocked(ownerUid, dialogId, ann.bundle, ann.created, outboundWires);
         }
         await this.persistAccountLocked(ownerUid);
         stateChanged = true;
@@ -1172,7 +1244,11 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
         state.members.add(senderKey);
         this.recordFirstSeen(state, senderKey, effectiveDate);
 
-        if (id && keys.secretForMe) {
+        if (id && isLegacyKemErased(id)) {
+          if (senderKey !== bundleKey(id.bundle) && !this.v2HasLiveEpochs?.(ownerUid, dialogId)) {
+            state.peerLegacyV1Incompatible = true;
+          }
+        } else if (id && keys.secretForMe) {
           const now = this.nowFn();
           const safeCreated = keys.epochCreated > now + CLOCK_SKEW_SECONDS ? now : keys.epochCreated;
           const accepted = await this.tryAcceptKeyLocked(
@@ -1365,7 +1441,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     const id = this.identities.get(ownerUid);
     const state = this.chats.get(chatMapKey(ownerUid, dialogId));
     if (!id || !state || !state.enabled) return;
-    if (this.isV2Chat(ownerUid, dialogId)) return;
+    if (this.isV2Chat(ownerUid, dialogId) || isLegacyKemErased(id)) return;
 
     const now = this.nowFn();
     if (now - announceCreated > ANSWER_WINDOW_SECONDS) {
@@ -1571,6 +1647,7 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
     outboundWires?: string[],
   ): Promise<SpiderChatKey | undefined> {
     const id = await this.ensureIdentityLocked(ownerUid);
+    if (isLegacyKemErased(id)) return undefined;
     const state = this.chats.get(chatMapKey(ownerUid, dialogId));
     if (!state || !state.enabled) return undefined;
     if (anyInDoubt(state)) {
@@ -1923,11 +2000,24 @@ export class SpiderAutoEngine extends AccountSlotStore<AutoAccount> {
   }
 
   /** Erases static legacy v1 X25519/ML-KEM private keys after all chats upgraded to v2 + 14d grace (keeps Ed25519!). */
-  async eraseLegacyV1StaticKemPair(ownerUid: bigint): Promise<void> {
+  async eraseLegacyV1StaticKemPair(
+    ownerUid: bigint,
+    expectedUpgradedWireChats?: ReadonlySet<bigint>,
+  ): Promise<void> {
     if (ownerUid === 0n || !this.canWrite(ownerUid)) return;
     await this.enqueueWrite(ownerUid, undefined, async () => {
       const id = this.identities.get(ownerUid);
       if (!id) return;
+      if (expectedUpgradedWireChats) {
+        const prefix = `${ownerUid}:`;
+        for (const [ck, st] of this.chats.entries()) {
+          if (!st.enabled || !ck.startsWith(prefix)) continue;
+          const dialogId = BigInt(ck.slice(prefix.length));
+          if (!expectedUpgradedWireChats.has(wireChatId(ownerUid, dialogId))) {
+            return; // An enabled legacy v1 chat still exists
+          }
+        }
+      }
       let changed = false;
       if (id.x25519Private.some((b) => b !== 0)) {
         id.x25519Private.fill(0);

@@ -26,7 +26,10 @@ import {
 } from '../core/codec';
 import { packBody } from '../core/formats';
 import type { SecureStoreBackend } from '../core/keys';
-import { RELAY_FLAG_RELAY_ONLY, RELAY_TYPE_EDIT, RELAY_TYPE_MESSAGE, wireIdHex } from '../core/relayCodec';
+import {
+  packRelayReactions, RELAY_FLAG_CONTENT, RELAY_FLAG_RELAY_ONLY, RELAY_TYPE_DELETE, RELAY_TYPE_EDIT,
+  RELAY_TYPE_MESSAGE, RELAY_TYPE_REACTION, wireIdHex,
+} from '../core/relayCodec';
 import {
   type ArchiveBackend,
   type BackfillDialogState,
@@ -870,6 +873,213 @@ describe('End-to-end Desktop runtime scenarios', () => {
     await g.alice.win.v2.approveDevice(g.ALICE, g.GROUP_ID, g.CAROL, g.carolDev.deviceId, g.carolDev.ed25519Pub);
     await vi.advanceTimersByTimeAsync(300);
     expect(g.carolState()).toBe('trusted');
+  });
+
+  it('5b2. pure v2 group: hidden members + manual approval does not leave auto.isUserExcluded stuck and passes relay edits/deletes/reactions', async () => {
+    const mailbox = new Mailbox();
+    const ALICE = 924_101n;
+    const BOB = 924_102n;
+    const CAROL = 924_103n;
+    const GROUP_ID = -550_102n;
+    const groupChat = makeSuperGroup(GROUP_ID, 'Pure V2 Group');
+    let msgSeq = 900;
+
+    const nodes: PeerNode[] = [];
+    const deliver = (from: PeerNode, method: string, params: Record<string, unknown>) => {
+      if (method !== 'sendMessage' || typeof params.text !== 'string') return;
+      for (const peer of nodes) {
+        if (peer.uid === from.uid) continue;
+        const incoming: ApiMessage = {
+          id: ++msgSeq, chatId: groupChat.id, senderId: from.uid.toString(),
+          isOutgoing: false, date: now(), content: { text: { text: params.text } },
+        };
+        peer.win.onWorkerUpdate({ '@type': 'newMessage', chatId: groupChat.id, id: incoming.id, message: incoming });
+      }
+    };
+
+    const alice = createNode(ALICE, mailbox, deliver);
+    const bob = createNode(BOB, mailbox, deliver);
+    const carol = createNode(CAROL, mailbox, deliver);
+    nodes.push(alice, bob);
+    openNodes.push(alice, bob, carol);
+
+    for (const n of [alice, bob]) {
+      await bootNode(n, [groupChat]);
+      await n.win.v2.initFreshV2Chat(n.uid, GROUP_ID, false);
+    }
+    await alice.win.auto.enableChat(ALICE, GROUP_ID, false);
+    await alice.win.v2.sendAnnounceV2(ALICE, GROUP_ID, false);
+    await bob.win.v2.sendAnnounceV2(BOB, GROUP_ID, false);
+    await vi.advanceTimersByTimeAsync(100);
+
+    // Carol joins the already-v2 group later via ANNOUNCE_V2 only (no v1 ANNOUNCE -> no auto.members/vouches for Carol)
+    nodes.push(carol);
+    await bootNode(carol, [groupChat]);
+    await carol.win.v2.initFreshV2Chat(CAROL, GROUP_ID, false);
+    await carol.win.v2.sendAnnounceV2(CAROL, GROUP_ID, false);
+    await alice.win.v2.sendAnnounceV2(ALICE, GROUP_ID, false);
+    await bob.win.v2.sendAnnounceV2(BOB, GROUP_ID, false);
+    await vi.advanceTimersByTimeAsync(100);
+
+    const aliceDev = alice.win.v2.deviceStateSync(ALICE)!;
+    const bobDev = bob.win.v2.deviceStateSync(BOB)!;
+    const carolDev = carol.win.v2.deviceStateSync(CAROL)!;
+    await bob.win.v2.approveDevice(BOB, GROUP_ID, ALICE, aliceDev.deviceId, aliceDev.ed25519Pub);
+    await bob.win.v2.approveDevice(BOB, GROUP_ID, CAROL, carolDev.deviceId, carolDev.ed25519Pub);
+    await carol.win.v2.approveDevice(CAROL, GROUP_ID, ALICE, aliceDev.deviceId, aliceDev.ed25519Pub);
+    await carol.win.v2.approveDevice(CAROL, GROUP_ID, BOB, bobDev.deviceId, bobDev.ed25519Pub);
+    await alice.win.v2.approveDevice(ALICE, GROUP_ID, BOB, bobDev.deviceId, bobDev.ed25519Pub);
+    await alice.win.v2.approveDevice(ALICE, GROUP_ID, CAROL, carolDev.deviceId, carolDev.ed25519Pub);
+    await vi.advanceTimersByTimeAsync(250);
+
+    // Server refuses member list ('nothing') when departure event arrives
+    alice.membership[CAROL.toString()] = 'nothing';
+    alice.win.onWorkerUpdate({
+      '@type': 'newMessage',
+      chatId: groupChat.id,
+      id: ++msgSeq,
+      message: {
+        id: msgSeq, chatId: groupChat.id, senderId: CAROL.toString(), isOutgoing: false, date: now() - 5 * DAY,
+        content: { action: { mediaType: 'action', type: 'chatDeleteUser', userId: CAROL.toString() } },
+      } as ApiMessage,
+    });
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(alice.win.v2.getDeviceTrustStateSync(ALICE, GROUP_ID, CAROL, carolDev.deviceId)).toBe('pending');
+    expect(alice.win.auto.isUserExcluded(ALICE, GROUP_ID, CAROL)).toBeUndefined();
+
+    // Manually re-approve Carol in v2
+    await alice.win.v2.approveDevice(ALICE, GROUP_ID, CAROL, carolDev.deviceId, carolDev.ed25519Pub);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(alice.win.v2.getDeviceTrustStateSync(ALICE, GROUP_ID, CAROL, carolDev.deviceId)).toBe('trusted');
+    expect(alice.win.auto.isUserExcluded(ALICE, GROUP_ID, CAROL)).toBeUndefined();
+    await carol.win.relay.pollDialogForKeys(CAROL, GROUP_ID);
+    await vi.advanceTimersByTimeAsync(300);
+
+    // Carol sends a message, then edits, reacts, and deletes via relay -> ALL must be accepted by Alice
+    let origWire = '';
+    let editedWire = '';
+    mailbox.isDown = true;
+    await sendReal(carol, { chat: groupChat, text: 'Оригинал Кэрол' }, (w) => { origWire = w; });
+    await sendReal(carol, { chat: groupChat, text: 'Исправлено Кэрол' }, (w) => { editedWire = w; });
+    await mailbox.settle();
+    mailbox.isDown = false;
+
+    const origMsg = {
+      id: 8_201, chatId: groupChat.id, senderId: CAROL.toString(), isOutgoing: false, date: now(),
+      content: { text: { text: origWire } },
+    } as ApiMessage;
+    alice.win.onWorkerUpdate({ '@type': 'newMessage', chatId: groupChat.id, id: origMsg.id, message: origMsg });
+    alice.inbox.set(`${groupChat.id}:${origMsg.id}`, origMsg);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(alice.inbox.get(`${groupChat.id}:${origMsg.id}`)!.content.text?.text).toBe('Оригинал Кэрол');
+
+    const origWidHex = wireIdHex(origWire);
+    await post(carol, GROUP_ID, RELAY_TYPE_EDIT, editedWire, origWidHex);
+    await alice.win.relay.pollDialogForKeys(ALICE, GROUP_ID);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(alice.inbox.get(`${groupChat.id}:${origMsg.id}`)!.content.text?.text).toBe('Исправлено Кэрол');
+
+    const reactionsReceived: ApiUpdate[] = [];
+    const deletedUpdates: ApiUpdate[] = [];
+    const origEmit = (alice.win as unknown as { emitUpdate?: (u: ApiUpdate) => void }).emitUpdate;
+    alice.win.registerUpdateEmitter((u) => {
+      if (u['@type'] === 'updateMessageReactions') reactionsReceived.push(u);
+      if (u['@type'] === 'deleteMessages') deletedUpdates.push(u);
+      origEmit?.(u);
+    });
+    alice.win.onWorkerUpdate({ '@type': 'updateConnectionState', connectionState: 'connectionStateConnecting' });
+
+    const carolTarget = carol.win.relay.activeSendTarget(CAROL, GROUP_ID)!;
+    await carol.win.relay.sendItem(carolTarget, {
+      type: RELAY_TYPE_REACTION,
+      flags: RELAY_FLAG_RELAY_ONLY,
+      userId: CAROL,
+      deviceId: carolDev.deviceId,
+      date: BigInt(now()),
+      topicId: 0n,
+      replyTo: 0,
+      replyWire: fromHex(origWidHex),
+      envelope: packRelayReactions([{ emoji: '👍' }]),
+    });
+    await alice.win.relay.pollDialogForKeys(ALICE, GROUP_ID);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(reactionsReceived.length).toBeGreaterThanOrEqual(1);
+
+    // Relay delete for a second message from Carol
+    let delWire = '';
+    mailbox.isDown = true;
+    await sendReal(carol, { chat: groupChat, text: 'Удалить Кэрол' }, (w) => { delWire = w; });
+    await mailbox.settle();
+    mailbox.isDown = false;
+    const delMsg = {
+      id: 8_202, chatId: groupChat.id, senderId: CAROL.toString(), isOutgoing: false, date: now(),
+      content: { text: { text: delWire } },
+    } as ApiMessage;
+    alice.win.onWorkerUpdate({ '@type': 'newMessage', chatId: groupChat.id, id: delMsg.id, message: delMsg });
+    alice.inbox.set(`${groupChat.id}:${delMsg.id}`, delMsg);
+    await vi.advanceTimersByTimeAsync(300);
+    const delWidHex = wireIdHex(delWire);
+    await carol.win.relay.sendItem(carolTarget, {
+      type: RELAY_TYPE_DELETE,
+      flags: RELAY_FLAG_RELAY_ONLY | RELAY_FLAG_CONTENT,
+      userId: CAROL,
+      deviceId: carolDev.deviceId,
+      date: BigInt(now()),
+      topicId: 0n,
+      replyTo: 0,
+      envelope: fromHex(delWidHex),
+    });
+    await alice.win.relay.pollDialogForKeys(ALICE, GROUP_ID);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(deletedUpdates.some((u) => u['@type'] === 'deleteMessages' && u.ids.includes(delMsg.id))).toBe(true);
+  });
+
+  it('5b3. manual v2 approval heals a pre-existing stale auto exclusion when v2 does not exclude the user', async () => {
+    const mailbox = new Mailbox();
+    const ALICE = 924_201n;
+    const CAROL = 924_203n;
+    const GROUP_ID = -550_202n;
+    const groupChat = makeSuperGroup(GROUP_ID, 'Heal Stale Auto');
+    let msgSeq = 950;
+    const nodes: PeerNode[] = [];
+    const deliver = (from: PeerNode, method: string, params: Record<string, unknown>) => {
+      if (method !== 'sendMessage' || typeof params.text !== 'string') return;
+      for (const peer of nodes) {
+        if (peer.uid === from.uid) continue;
+        const incoming: ApiMessage = {
+          id: ++msgSeq, chatId: groupChat.id, senderId: from.uid.toString(),
+          isOutgoing: false, date: now(), content: { text: { text: params.text } },
+        };
+        peer.win.onWorkerUpdate({ '@type': 'newMessage', chatId: groupChat.id, id: incoming.id, message: incoming });
+      }
+    };
+    const alice = createNode(ALICE, mailbox, deliver);
+    const carol = createNode(CAROL, mailbox, deliver);
+    nodes.push(alice);
+    openNodes.push(alice, carol);
+    await bootNode(alice, [groupChat]);
+    await alice.win.v2.initFreshV2Chat(ALICE, GROUP_ID, false);
+    await alice.win.auto.enableChat(ALICE, GROUP_ID, false);
+    // Carol joins the already-v2 group via ANNOUNCE_V2 only (absent from auto.members/vouches)
+    nodes.push(carol);
+    await bootNode(carol, [groupChat]);
+    await carol.win.v2.initFreshV2Chat(CAROL, GROUP_ID, false);
+    await alice.win.v2.sendAnnounceV2(ALICE, GROUP_ID, false);
+    await carol.win.v2.sendAnnounceV2(CAROL, GROUP_ID, false);
+    await vi.advanceTimersByTimeAsync(100);
+    const carolDev = carol.win.v2.deviceStateSync(CAROL)!;
+
+    // Directly inject a stale exclusion in auto (as left behind by an earlier build) while v2 does NOT exclude Carol
+    (alice.win.auto as unknown as { setV2HasSomethingOf?: (fn: undefined) => void }).setV2HasSomethingOf?.(undefined);
+    await alice.win.auto.noteLeft(ALICE, GROUP_ID, CAROL, BigInt(now() - 100));
+    expect(alice.win.auto.isUserExcluded(ALICE, GROUP_ID, CAROL)).toBeDefined();
+    expect(alice.win.v2.isUserExcludedSync(ALICE, GROUP_ID, CAROL)).toBeUndefined();
+
+    await alice.win.v2.approveDevice(ALICE, GROUP_ID, CAROL, carolDev.deviceId, carolDev.ed25519Pub);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(alice.win.v2.getDeviceTrustStateSync(ALICE, GROUP_ID, CAROL, carolDev.deviceId)).toBe('trusted');
+    expect(alice.win.auto.isUserExcluded(ALICE, GROUP_ID, CAROL)).toBeUndefined();
   });
 
   it('5c. without an answer nothing is sent and the question is repeated', async () => {
