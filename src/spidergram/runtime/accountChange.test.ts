@@ -224,3 +224,32 @@ describe('A topic that is made for a message', () => {
     expect(sent[0].title).not.toContain(WORDS.slice(0, 8));
   });
 });
+
+describe('While the key of a chat is being renewed', () => {
+  async function openRenewing() {
+    const win = createApp().openWindow();
+    await win.signIn(FIRST);
+    await win.runtime.auto.enableChat(FIRST, PEER, false);
+    vi.spyOn(win.runtime.v2, 'isV2ChatSync').mockReturnValue(true);
+    vi.spyOn(win.runtime.v2, 'ensureEpochForSend').mockResolvedValue('KEYS_PENDING');
+    const kept = () => win.raw.filter(([name]) => name === 'sendMessageLocal').map(([, params]) => params);
+    return { win, kept };
+  }
+
+  it('an edit that cannot be sent stays in the chat', async () => {
+    const { win, kept } = await openRenewing();
+    expect(await win.sentBy('editMessage')).toBe('[]');
+    expect(kept()).toMatchObject([{ chat: peerChat, text: WORDS, failReason: expect.stringContaining('ключ') }]);
+    expect(win.shown.filter((update) => update['@type'] === 'error')).toHaveLength(1);
+  });
+
+  it('a message waits for the key and stays in the chat if the key does not come', async () => {
+    const { win, kept } = await openRenewing();
+    expect(await win.sentBy('sendMessage')).toBe('[]');
+    for (let i = 0; i < 5; i++) {
+      if (i < 3) expect(kept()).toEqual([]);
+      await win.runtime['retryPendingV2Sends'](FIRST, PEER);
+    }
+    expect(kept()).toMatchObject([{ chat: peerChat, text: WORDS }]);
+  });
+});

@@ -561,6 +561,8 @@ const CLEARED_ENCRYPTED_SEND_FIELDS = {
 export const V2_TEXT_STANDBY_BLOCKED = 'Spidergram: ключ активен в другом окне приложения';
 const TEXT_ACCOUNT_LOADING = 'Spidergram: аккаунт ещё загружается, поэтому ничего не отправлено. '
   + 'Попробуйте ещё раз через несколько секунд';
+const TEXT_KEY_NOT_READY = 'Spidergram: ключ чата ещё обновляется, поэтому ничего не отправлено. '
+  + 'Попробуйте ещё раз через несколько секунд';
 const TEXT_NEW_TOPIC = 'Новая тема';
 /** A burst of refusals, as for an album, is shown once. */
 const REFUSAL_SHOWN_MS = 3000;
@@ -569,11 +571,14 @@ export const V2_SCHEDULED_WARN_SECONDS = 25 * 86400;
 
 export class SpiderBlockedSendError extends Error {
   readonly code: string;
+  /** The message waits for the key and is sent later by itself. */
+  readonly isQueued: boolean;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, isQueued = false) {
     super(message);
     this.name = 'SpiderBlockedSendError';
     this.code = code;
+    this.isQueued = isQueued;
   }
 }
 
@@ -4065,8 +4070,9 @@ export class SpidergramDesktopRuntime {
     try {
       return await this.interceptCallApi(fnName, args);
     } catch (err) {
-      // Those that wait for a key are sent later by themselves
-      if (err instanceof SpiderBlockedSendError && err.code !== 'keys_pending' && err.code !== V2_MEMBER_CHECK) {
+      const isRefusal = err instanceof SpiderBlockedSendError
+        || (err instanceof Error && err.message.startsWith('Spidergram') && SENDING_METHODS.has(fnName));
+      if (isRefusal && !(err instanceof SpiderBlockedSendError && err.isQueued)) {
         await this.keepRefused(fnName, args, err.message);
       }
       throw err;
@@ -5155,15 +5161,21 @@ export class SpidergramDesktopRuntime {
     }
   }
 
-  private queuePendingV2Send(dialogId: bigint, args: MethodArgs<'sendMessage'>, retries = 0): void {
-    if (retries >= 3) return;
+  /** Returns an error that says whether the message was queued. */
+  private queuePendingV2Send(
+    code: string, dialogId: bigint, args: MethodArgs<'sendMessage'> | undefined, retries: number,
+  ): SpiderBlockedSendError {
+    if (!args || retries >= 3) return new SpiderBlockedSendError(code, TEXT_KEY_NOT_READY);
     let list = this.pendingV2SendsByDialog.get(dialogId);
     if (!list) {
       list = [];
       this.pendingV2SendsByDialog.set(dialogId, list);
     }
-    if (list.length >= 20) list.shift();
+    if (list.length >= 20) void this.keepRefused('sendMessage', list.shift()!.args, TEXT_KEY_NOT_READY);
     list.push({ args, retries });
+    return new SpiderBlockedSendError(
+      code, code === V2_MEMBER_CHECK ? V2_TEXT_MEMBER_CHECK : V2_TEXT_KEYS_PENDING, true,
+    );
   }
 
   private async retryPendingV2Sends(ownerUid: bigint, dialogId: bigint): Promise<void> {
@@ -5184,9 +5196,8 @@ export class SpidergramDesktopRuntime {
           pre.afterSend?.();
         }
       } catch (err) {
-        if (err instanceof SpiderBlockedSendError && (err.code === 'keys_pending' || err.code === V2_MEMBER_CHECK)) {
-          // Already re-queued by interceptSendMessage if retries < 3
-          continue;
+        if (err instanceof SpiderBlockedSendError && !err.isQueued && ownerUid === this.currentUserId) {
+          await this.keepRefused('sendMessage', item.args, err.message);
         }
       }
     }
@@ -5236,14 +5247,10 @@ export class SpidergramDesktopRuntime {
         return { mode: 'v2', dialogId };
       }
       if (ready === 'MEMBER_CHECK') {
-        if (argsForRetry) this.queuePendingV2Send(dialogId, argsForRetry, retryCount);
-        throw new SpiderBlockedSendError(V2_MEMBER_CHECK, V2_TEXT_MEMBER_CHECK);
+        throw this.queuePendingV2Send(V2_MEMBER_CHECK, dialogId, argsForRetry, retryCount);
       }
       if (ready === 'KEYS_PENDING') {
-        if (argsForRetry) {
-          this.queuePendingV2Send(dialogId, argsForRetry, retryCount);
-        }
-        throw new SpiderBlockedSendError('keys_pending', V2_TEXT_KEYS_PENDING);
+        throw this.queuePendingV2Send('keys_pending', dialogId, argsForRetry, retryCount);
       }
       if (!this.v2.hasTrustedOtherUserDeviceSync(ownerUid, dialogId)) {
         throw new SpiderBlockedSendError('no_key', 'Spidergram: в этом чате нет подтверждённых устройств');
@@ -5252,8 +5259,7 @@ export class SpidergramDesktopRuntime {
     }
     const v1Key = this.getEffectiveSendingKey(ownerUid, dialogId, topicId);
     if (v1Key && this.v2.isMemberCheck(ownerUid, dialogId)) {
-      if (argsForRetry) this.queuePendingV2Send(dialogId, argsForRetry, retryCount);
-      throw new SpiderBlockedSendError(V2_MEMBER_CHECK, V2_TEXT_MEMBER_CHECK);
+      throw this.queuePendingV2Send(V2_MEMBER_CHECK, dialogId, argsForRetry, retryCount);
     }
     if (v1Key) {
       return { mode: 'v1', dialogId, key: v1Key };
@@ -5293,8 +5299,9 @@ export class SpidergramDesktopRuntime {
         opts.isScheduled ? undefined : opts.arcCtx,
       );
       if (!res?.wire) {
-        if (res?.error === V2_MEMBER_CHECK) throw new SpiderBlockedSendError(V2_MEMBER_CHECK, V2_TEXT_MEMBER_CHECK);
-        throw new SpiderBlockedSendError('keys_pending', V2_TEXT_KEYS_PENDING);
+        throw new SpiderBlockedSendError(
+          res?.error === V2_MEMBER_CHECK ? V2_MEMBER_CHECK : 'keys_pending', TEXT_KEY_NOT_READY,
+        );
       }
       return {
         wire: res.wire,
@@ -5804,7 +5811,7 @@ export class SpidergramDesktopRuntime {
           if (ready !== 'SENDABLE') {
             throw new SpiderBlockedSendError(
               ready === 'MEMBER_CHECK' ? V2_MEMBER_CHECK : ready === 'KEYS_PENDING' ? 'keys_pending' : 'no_key',
-              ready === 'MEMBER_CHECK' ? V2_TEXT_MEMBER_CHECK : ready === 'KEYS_PENDING' ? V2_TEXT_KEYS_PENDING : 'Spidergram: нет ключа исходного чата для защищённой пересылки',
+              ready === 'MEMBER_CHECK' || ready === 'KEYS_PENDING' ? TEXT_KEY_NOT_READY : 'Spidergram: нет ключа исходного чата для защищённой пересылки',
             );
           }
           sendTarget = { mode: 'v2', dialogId: fromDialogId };
@@ -7596,7 +7603,7 @@ export class SpidergramDesktopRuntime {
         if (ready !== 'SENDABLE') {
           throw new SpiderBlockedSendError(
             ready === 'MEMBER_CHECK' ? V2_MEMBER_CHECK : ready === 'KEYS_PENDING' ? 'keys_pending' : 'no_key',
-            ready === 'MEMBER_CHECK' ? V2_TEXT_MEMBER_CHECK : ready === 'KEYS_PENDING' ? V2_TEXT_KEYS_PENDING : 'Spidergram: нет ключа чата для правки зашифрованного сообщения',
+            ready === 'MEMBER_CHECK' || ready === 'KEYS_PENDING' ? TEXT_KEY_NOT_READY : 'Spidergram: нет ключа чата для правки зашифрованного сообщения',
           );
         }
         sendMode = { mode: 'v2', dialogId };
