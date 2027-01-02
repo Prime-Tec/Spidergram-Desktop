@@ -253,7 +253,17 @@ describe('While the key of a chat is being renewed', () => {
     expect(kept()).toMatchObject([{ chat: peerChat, text: WORDS }]);
   });
 
-  it.each([SECOND, FIRST])('messages that wait for the key are not sent after a sign-out, next account %s', async (next) => {
+  it('a message that waited for the key stays in the chat if sending it fails', async () => {
+    const { win, kept } = await openRenewing();
+    await win.sentBy('sendMessage');
+    await win.sentBy('sendMessage');
+    vi.spyOn(win.runtime.v2, 'ensureEpochForSend').mockRejectedValueOnce(new Error('disk'));
+    await win.runtime['retryPendingV2Sends'](FIRST, PEER);
+    expect(kept()).toMatchObject([{ chat: peerChat, text: WORDS }]);
+    expect(win.runtime['pendingV2SendsByDialog'].get(PEER)).toHaveLength(1);
+  });
+
+  it.each([SECOND, FIRST])('waiting messages are not sent after a sign-out, next account %s', async (next) => {
     const app = createApp();
     const win = app.openWindow();
     await win.signIn(FIRST);
@@ -264,7 +274,9 @@ describe('While the key of a chat is being renewed', () => {
     await win.sentBy('sendMessage');
 
     let askedFirst!: () => void;
-    const isAsked = new Promise<void>((resolve) => { askedFirst = resolve; });
+    const isAsked = new Promise<void>((resolve) => {
+      askedFirst = resolve;
+    });
     let refuse!: (err: Error) => void;
     ready.mockImplementationOnce(() => new Promise((_, reject) => {
       refuse = reject;
@@ -288,7 +300,9 @@ describe('While the key of a chat is being renewed', () => {
     const win = app.openWindow();
     await win.signIn(FIRST);
     let finishWipe!: () => void;
-    vi.spyOn(win.runtime.music, 'forgetAccount').mockReturnValueOnce(new Promise((resolve) => { finishWipe = resolve; }));
+    vi.spyOn(win.runtime.music, 'forgetAccount').mockReturnValueOnce(new Promise((resolve) => {
+      finishWipe = resolve;
+    }));
     const leaving = win.runtime.forgetAccount();
     app.nameUser(undefined);
     await win.signIn(SECOND);

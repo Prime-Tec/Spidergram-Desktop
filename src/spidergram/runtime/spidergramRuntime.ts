@@ -5187,6 +5187,7 @@ export class SpidergramDesktopRuntime {
     const isSameAccount = () => ownerUid === this.currentUserId && pending === this.pendingV2SendsByDialog;
     for (const item of queued) {
       if (!isSameAccount()) return;
+      let isHandedOver = false; // Telegram's own failures are shown by the app
       try {
         const retryArgs = [
           { ...item.args[0], shouldKeepDraft: true },
@@ -5195,13 +5196,16 @@ export class SpidergramDesktopRuntime {
         const pre = await this.interceptSendMessage(retryArgs, item.retries + 1);
         if (!isSameAccount()) return;
         if (!pre.handled) {
+          isHandedOver = true;
           const res = await this.rawCallApi('sendMessage', ...pre.args);
           await this.afterCallApi('sendMessage', pre.args, res);
           pre.afterSend?.();
         }
       } catch (err) {
-        if (err instanceof SpiderBlockedSendError && !err.isQueued && isSameAccount()) {
-          await this.keepRefused('sendMessage', item.args, err.message);
+        const isQueued = err instanceof SpiderBlockedSendError && err.isQueued;
+        if (!isHandedOver && !isQueued && isSameAccount()) {
+          const isOurs = err instanceof Error && err.message.startsWith('Spidergram');
+          await this.keepRefused('sendMessage', item.args, isOurs ? err.message : TEXT_KEY_NOT_READY);
         }
       }
     }
