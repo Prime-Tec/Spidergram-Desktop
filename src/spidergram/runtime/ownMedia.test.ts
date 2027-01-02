@@ -275,6 +275,10 @@ function expectShown(app: App, kind: string) {
   expect(app.runtime.getMessageMeta(peerChat.id, 11)).toMatchObject({ encrypted: true, trustedLock: true });
 }
 
+const noteFor = (text: string): ApiMessage => ({
+  id: 12, chatId: peerChat.id, date: NOW, isOutgoing: true, content: { text: { text } },
+});
+
 const loadHistory = async (app: App, messages: ApiMessage[]) => {
   const result = await app.call('fetchMessages', { chat: peerChat }, { messages });
   app.global = addChatMessagesById(
@@ -352,6 +356,24 @@ describe('What was sent from this computer after a restart', () => {
     await signingIn;
     await pause(20);
     expectShown(app, kind);
+  });
+});
+
+describe('A message that is in the message list already', () => {
+  const stored = { ...noteFor(`🔒${'亀'.repeat(20)}`), editDate: NOW + 20 };
+  const add = (now: ApiMessage, fetched: ApiMessage) => {
+    const global = addMessages({ messages: { byChatId: {} }, byTabId: {} } as unknown as GlobalState, [now]);
+    return addChatMessagesById(global, now.chatId, { [now.id]: fetched }).messages.byChatId[now.chatId].byId[now.id];
+  };
+
+  it('does not go back to the text it had before an edit', () => {
+    expect(add(stored, noteFor('До правки')).content.text!.text).toBe(stored.content.text!.text);
+    expect(add(stored, { ...noteFor('Правка'), editDate: NOW + 20 }).content.text!.text).toBe('Правка');
+  });
+
+  it('keeps what is shown instead of a message that has disappeared', () => {
+    const gone = { ...noteFor(''), content: {} };
+    expect(add(gone, noteFor('Исчезло'))).toBe(gone);
   });
 });
 

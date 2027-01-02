@@ -322,9 +322,10 @@ export function addChatMessagesById<T extends GlobalState>(
   global: T, chatId: string, newById: Record<number, ApiMessage>,
 ): T {
   const byId = selectChatMessages(global, chatId);
-  // A copy that could not be decrypted when it came gives way to one that could
+  // A copy that could not be decrypted when it came gives way to one that could, unless that one is older
   const decryptedIds = Object.keys(newById).map(Number).filter((id) => (
     looksEncrypted(byId?.[id]?.content.text?.text) && !looksEncrypted(newById[id].content.text?.text)
+    && (newById[id].editDate || 0) >= (byId[id].editDate || 0)
   ));
 
   if (byId && !decryptedIds.length && Object.keys(newById).every((newId) => Boolean(byId[Number(newId)]))) {
