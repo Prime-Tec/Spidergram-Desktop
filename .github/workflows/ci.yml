@@ -133,4 +133,8 @@ jobs:
       - name: The built program answers every command (no account)
         if: env.HAS_API_CREDS == 'true'
         timeout-minutes: 5
-        run: node tauri/scripts/ipc_smoke.mjs release_out/Spidergram-portable.exe
+        shell: pwsh
+        run: |
+          # The app gives WebView2 its own arguments, so the environment variable is ignored and only the policy works
+          reg add "HKLM\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments" /v "Spidergram-portable.exe" /t REG_SZ /d "--remote-debugging-port=9333 --remote-allow-origins=*" /f
+          node tauri/scripts/ipc_smoke.mjs release_out/Spidergram-portable.exe

@@ -1,6 +1,6 @@
 // Starts the built .exe and calls every registered command from its page, without an account.
 // Only the real program checks the manifest and the capabilities, tests in Node or Chrome never see a refusal.
-// Usage (Windows, clean machine): node tauri/scripts/ipc_smoke.mjs <path to exe>
+// Usage (Windows, clean machine): see ci.yml, which opens the debugger port 9333 with a WebView2 policy
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
@@ -11,13 +11,7 @@ const commands = lib.match(/generate_handler!\[([\s\S]*?)\]/)[1]
   .split(',').map((name) => name.trim().split('::').pop()).filter(Boolean);
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
-const app = spawn(exe, [], {
-  stdio: 'ignore',
-  env: {
-    ...process.env,
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT} --remote-allow-origins=*`,
-  },
-});
+const app = spawn(exe, [], { stdio: 'ignore' });
 
 async function findPage() {
   for (let i = 0; i < 60; i++) {
