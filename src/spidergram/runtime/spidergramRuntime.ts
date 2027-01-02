@@ -356,12 +356,17 @@ function isChatMessageNumber(msg: Pick<ApiMessage, 'id' | 'isScheduled'>): boole
 }
 
 export interface SpiderPeerLookup {
+  /** The account that is signed in, as every window of the app knows it. */
+  getCurrentUserId?: () => string | undefined;
+  getIsConnected?: () => boolean;
+  getMessage?: (chatId: string, id: number) => ApiMessage | undefined;
   getUser: (id: string) => ApiUser | undefined;
   getUserFullInfo: (id: string) => ApiUserFullInfo | undefined;
   getChat: (id: string) => ApiChat | undefined;
 }
 
 const FORWARD_FULL_USER_TIMEOUT_MS = 2_000;
+const ACCOUNT_TIMEOUT_MS = 10_000;
 
 export interface SpiderMessageMeta {
   encrypted: boolean;
@@ -681,6 +686,9 @@ export class SpidergramDesktopRuntime {
   private readonly knownUserFullInfo = new Map<string, { privateForwardName?: string }>();
   /** Optional fallback lookup into Web A global store (populated from IndexedDB cache on cold start) */
   private peerLookup: SpiderPeerLookup | undefined;
+  private accountWaiters: NoneToVoidFunction[] = [];
+  /** Only the window with the connection to Telegram gets its updates. */
+  private hasOwnUpdates = false;
   /** Map webChatId -> isChannel */
   private readonly dialogToWebChat = new Map<string, string>();
   /** Map "ownerUid:wireId" -> Telegram message id (for deduplication with relay) */
@@ -1059,6 +1067,28 @@ export class SpidergramDesktopRuntime {
 
   registerPeerLookup(lookup: SpiderPeerLookup | undefined): void {
     this.peerLookup = lookup;
+  }
+
+  /** Takes the account from the app, which may know it before `updateCurrentUser` comes. */
+  private adoptAccount(): void {
+    if (!this.peerLookup) return;
+    if (!this.hasOwnUpdates) this.telegramConnected = Boolean(this.peerLookup.getIsConnected?.());
+    if (this.currentUserId !== 0n) return;
+    const userId = this.peerLookup.getCurrentUserId?.();
+    if (userId && !this.forgottenAccounts.has(userId)) this.setCurrentUser(userId);
+  }
+
+  /** Right after a login the account is named a little later. */
+  private async waitForAccount(): Promise<void> {
+    this.adoptAccount();
+    if (this.currentUserId !== 0n || this.peerLookup?.getCurrentUserId?.()) return;
+    await new Promise<void>((resolve) => {
+      const timeout = setTimeout(resolve, ACCOUNT_TIMEOUT_MS);
+      this.accountWaiters.push(() => {
+        clearTimeout(timeout);
+        resolve();
+      });
+    });
   }
 
   subscribeUi(listener: UiListener): () => void {
@@ -2064,11 +2094,16 @@ export class SpidergramDesktopRuntime {
     this.circle.allowAccount(next);
     this.circle.setActiveAccount(next);
     this.currentUserId = next;
+    this.accountWaiters.splice(0).forEach((resolve) => resolve());
     this.later.stop();
     this.leaderServicesActivated.clear();
     this.ensureStateSyncChannel(next);
     void this.ensureStoresLoaded().then(async () => {
       if (this.currentUserId !== next || this.forgottenAccounts.has(next.toString())) return;
+      // Updates do not wait for the keys to be loaded
+      for (const { keyId } of Array.from(this.unreadByKey.values())) {
+        if (this.keyStore.byKeyId(next, keyId)) this.readMessagesUnder(next, keyId);
+      }
       await this.v2.ensureAccountLoaded(next);
       if (this.currentUserId !== next || this.forgottenAccounts.has(next.toString())) return;
       if (this.v2.isLeader(next)) {
@@ -3964,6 +3999,7 @@ export class SpidergramDesktopRuntime {
     fnName: T,
     args: MethodArgs<T>,
   ): Promise<{ handled: true; response: unknown } | { handled: false; args: MethodArgs<T>; afterSend?: (res: unknown) => void }> {
+    this.adoptAccount();
     await this.ensureStoresLoaded();
     if (PLAINTEXT_CHECKED_METHODS.has(fnName)) await this.refreshBeforePlaintextCheck();
 
@@ -8037,8 +8073,9 @@ export class SpidergramDesktopRuntime {
     }
 
     const batchMsgs: ApiMessage[] = [];
-    if (Array.isArray(obj.messages)) {
-      for (const m of obj.messages) {
+    const listed = Array.isArray(response) ? response : obj.messages;
+    if (Array.isArray(listed)) {
+      for (const m of listed) {
         if (isApiMessage(m)) batchMsgs.push(m);
       }
     }
@@ -8136,6 +8173,7 @@ export class SpidergramDesktopRuntime {
   }
 
   private processWorkerUpdate(update: ApiUpdate): void {
+    this.hasOwnUpdates = true;
     switch (update['@type']) {
       case 'updateCurrentUser':
         this.isCurrentUserPremium = Boolean(update.currentUser?.isPremium);
@@ -8912,7 +8950,8 @@ export class SpidergramDesktopRuntime {
       date: partial.date || Math.floor(Date.now() / 1000),
       editDate: partial.editDate,
       isScheduled,
-      isOutgoing: Boolean(partial.isOutgoing),
+      // Telegram does not say reliably whose message was edited, so the update comes without it
+      isOutgoing: Boolean(partial.isOutgoing ?? this.peerLookup?.getMessage?.(webChatId, msgId)?.isOutgoing),
       senderId: partial.senderId,
       content: partial.content!,
       replyInfo: partial.replyInfo,
@@ -8927,6 +8966,9 @@ export class SpidergramDesktopRuntime {
 
   /** Batched decryption for fetched pages (1 single IndexedDB transaction per chat page in v2!). */
   async decryptApiMessagesBatch(msgs: ApiMessage[]): Promise<void> {
+    if (this.currentUserId === 0n && msgs.some(({ content }) => looksEncrypted(content?.text?.text))) {
+      await this.waitForAccount();
+    }
     if (msgs.length === 0 || this.currentUserId === 0n) return;
     const ownerUid = this.currentUserId;
 

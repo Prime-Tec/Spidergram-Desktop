@@ -22,6 +22,7 @@ import {
 } from '../../util/iteratees';
 import { isLocalMessageId, type MessageKey } from '../../util/keys/messageKey';
 import { unload } from '../../util/mediaLoader';
+import { looksEncrypted } from '../../spidergram/core/codec';
 import {
   buildAnchoredEphemeralMessage,
   getAllMessageMediaHashes,
@@ -321,14 +322,19 @@ export function addChatMessagesById<T extends GlobalState>(
   global: T, chatId: string, newById: Record<number, ApiMessage>,
 ): T {
   const byId = selectChatMessages(global, chatId);
+  // A copy that could not be decrypted when it came gives way to one that could
+  const decryptedIds = Object.keys(newById).map(Number).filter((id) => (
+    looksEncrypted(byId?.[id]?.content.text?.text) && !looksEncrypted(newById[id].content.text?.text)
+  ));
 
-  if (byId && Object.keys(newById).every((newId) => Boolean(byId[Number(newId)]))) {
+  if (byId && !decryptedIds.length && Object.keys(newById).every((newId) => Boolean(byId[Number(newId)]))) {
     return global;
   }
 
   return replaceChatMessages(global, chatId, {
     ...newById,
     ...byId,
+    ...pick(newById, decryptedIds),
   });
 }
 

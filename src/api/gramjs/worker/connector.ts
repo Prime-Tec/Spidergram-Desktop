@@ -78,6 +78,8 @@ export function initApiOnMasterTab(initialArgs: ApiInitialArgs) {
   });
 }
 
+spidergramRuntime.registerRawApiCaller((fnName, ...args) => callApiDirect(fnName, ...args));
+
 let updateCallback: OnApiUpdate | undefined;
 let pendingUpdates: ApiUpdate[] | undefined;
 
@@ -124,7 +126,6 @@ export function initApi(onUpdate: OnApiUpdate, initialArgs: ApiInitialArgs) {
       updateCallback(syntheticUpdate);
     }
   });
-  spidergramRuntime.registerRawApiCaller((fnName, ...args) => callApiDirect(fnName, ...args));
   if (initialArgs.sessionData) waitForMainUpdaters();
   const currentWorker = worker;
   return makeRequest({

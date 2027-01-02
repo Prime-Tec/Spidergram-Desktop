@@ -48,13 +48,13 @@ import {
 } from '../../../api/gramjs';
 import { removeGlobalFromCache, removeSharedStateFromCache } from '../../cache';
 import {
-  addActionHandler, getGlobal, setGlobal,
+  addActionHandler, getActions, getGlobal, setGlobal,
 } from '../../index';
 import {
   updateManagementProgress,
 } from '../../reducers';
 import { updateAuth } from '../../reducers/auth';
-import { selectTabState } from '../../selectors';
+import { selectChatMessage, selectTabState } from '../../selectors';
 import { selectSharedSettings } from '../../selectors/sharedState';
 import { destroySharedStatePort, resetSharedStatePort } from '../../shared/sharedStateConnector';
 
@@ -62,6 +62,20 @@ let resetStoragePromise: Promise<boolean> | undefined;
 let isInitializingApi = false;
 
 const API_DESTROY_TIMEOUT_MS = 3000;
+
+// Every window of the app knows the account and uses the same encryption rules
+spidergramRuntime.registerPeerLookup({
+  getCurrentUserId: () => {
+    const global = getGlobal();
+    return global.auth.state === 'authorizationStateReady' ? global.currentUserId : undefined;
+  },
+  getIsConnected: () => getGlobal().connectionState === 'connectionStateReady',
+  getMessage: (chatId, id) => selectChatMessage(getGlobal(), chatId, id),
+  getUser: (id) => getGlobal().users.byId[id],
+  getUserFullInfo: (id) => getGlobal().users.fullInfoById[id],
+  getChat: (id) => getGlobal().chats.byId[id],
+});
+spidergramRuntime.registerUpdateEmitter((update) => getActions().apiUpdate(update));
 
 addActionHandler('initApi', async (global, actions): Promise<void> => {
   if (isInitializingApi) return;
@@ -96,12 +110,6 @@ addActionHandler('initApi', async (global, actions): Promise<void> => {
       .filter((info) => Boolean(info.isTest) === isTestServer)
       .map(({ userId }) => userId)
       .filter(Boolean);
-
-    spidergramRuntime.registerPeerLookup({
-      getUser: (id) => getGlobal().users.byId[id],
-      getUserFullInfo: (id) => getGlobal().users.fullInfoById[id],
-      getChat: (id) => getGlobal().chats.byId[id],
-    });
 
     void initApi(actions.apiUpdate, {
       userAgent: navigator.userAgent,
