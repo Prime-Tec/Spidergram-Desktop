@@ -482,6 +482,25 @@ describe('the lock on a new device', () => {
     expect(pc.win.hasAnySendableKey(BOB, ALICE)).toBe(true);
   });
 
+  it('asks the devices that it knows after the keys were deleted', async () => {
+    const {
+      alice, pc, pass, look,
+    } = world;
+    await startV1();
+    await pc.open();
+    await look(pc);
+    await pc.win.forgetChatKeys(pc.peer.id);
+    vi.setSystemTime(Date.now() + 4 * 86400 * 1000);
+    await pass(1);
+    const newKeys = watchNewKeys(pc);
+    expect(await pc.win.toggleChatEncryption(pc.peer.id, undefined, pc.peer)).toEqual({ ok: true });
+    await pass(15);
+    expect(newKeys).not.toHaveBeenCalled();
+    await alice.api('sendMessage', { text: 'с новым ключом' });
+    await pass(5);
+    expect(pc.texts()).toContain('с новым ключом');
+  });
+
   it('a person who gets no answer can make a key', async () => {
     const {
       alice, bob, pc, pass, look,

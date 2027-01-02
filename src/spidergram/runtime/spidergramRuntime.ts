@@ -190,6 +190,7 @@ import {
   computeMessageAbout,
   type CustomEmojiSpan,
   DEVICE_STATE_PENDING,
+  DEVICE_STATE_REJECTED,
   type DeviceInfoView,
   extractTgWebAppDataFromUrl,
   GHOST_ONLINE,
