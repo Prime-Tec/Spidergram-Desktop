@@ -697,7 +697,7 @@ export class SpidergramDesktopRuntime {
   private partCipherLimitBytes: bigint = DEFAULT_PART_CIPHER_LIMIT;
   /** Desktop in-app self-updater state */
   private updateState: SpiderUpdateUiState = {
-    currentVersion: '0.1.0',
+    currentVersion: '0.2.0',
     isPortable: true,
     canSelfUpdate: false,
     checking: false,

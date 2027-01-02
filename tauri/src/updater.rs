@@ -33,14 +33,22 @@ const MAX_UPDATE_BYTES: u64 = 250 * 1024 * 1024;
 const ALLOWED_ASSETS: [&str; 2] = ["Spidergram-Setup.exe", "Spidergram-portable.exe"];
 
 /// Primary 32-byte Ed25519 public key for signed updates (A1).
-/// Replace with the primary public key generated on the owner's phone before public release.
-/// All-zero placeholder fails closed and rejects every signature.
-const PRIMARY_PUBLIC_KEY: [u8; 32] = [0u8; 32];
+/// Matches `PRIMARY_PUBLIC_KEY_HEX` in Android `SpiderUpdateVerify.java` and TS `updateVerify.ts`.
+const PRIMARY_PUBLIC_KEY: [u8; 32] = [
+  0xc1, 0xc5, 0xe8, 0x7f, 0xae, 0x8e, 0x1f, 0x1f,
+  0x9b, 0xf6, 0x15, 0xdd, 0x51, 0x56, 0x48, 0xad,
+  0x68, 0x3e, 0x0d, 0x4a, 0xca, 0x9f, 0x59, 0xf3,
+  0xc1, 0x80, 0x89, 0x45, 0x0d, 0x6f, 0x2a, 0xe2,
+];
 
 /// Backup 32-byte Ed25519 public key for signed updates (A1).
-/// Replace with the backup public key generated on the owner's phone before public release.
-/// All-zero placeholder fails closed and rejects every signature.
-const BACKUP_PUBLIC_KEY: [u8; 32] = [0u8; 32];
+/// Matches `BACKUP_PUBLIC_KEY_HEX` in Android `SpiderUpdateVerify.java` and TS `updateVerify.ts`.
+const BACKUP_PUBLIC_KEY: [u8; 32] = [
+  0x36, 0x65, 0x26, 0x80, 0x19, 0x5e, 0x85, 0x33,
+  0x8a, 0x8b, 0x8b, 0xff, 0xc2, 0x58, 0x94, 0x9b,
+  0x3c, 0x37, 0x94, 0x2c, 0x6b, 0x3d, 0x4b, 0x62,
+  0x00, 0x6c, 0x07, 0xd4, 0x18, 0xfb, 0x96, 0x4d,
+];
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -167,6 +175,10 @@ fn is_allowed_asset(name: &str) -> bool {
 
 fn is_all_zero(bytes: &[u8]) -> bool {
   bytes.iter().fold(0u8, |acc, &b| acc | b) == 0
+}
+
+pub(crate) fn has_configured_keys() -> bool {
+  !is_all_zero(&PRIMARY_PUBLIC_KEY) || !is_all_zero(&BACKUP_PUBLIC_KEY)
 }
 
 fn parse_hex_bytes(hex: &str, expected_len: usize) -> Option<Vec<u8>> {
@@ -799,8 +811,21 @@ mod tests {
       &backup_pub
     ));
 
-    // Placeholder zero keys fail closed
+    // Embedded release keys are configured and match exact hex, while rejecting foreign/empty/bad signatures
+    assert!(has_configured_keys());
+    assert_eq!(
+      to_hex_lower(&PRIMARY_PUBLIC_KEY),
+      "c1c5e87fae8e1f1f9bf615dd515648ad683e0d4aca9f59f3c18089450d6f2ae2"
+    );
+    assert_eq!(
+      to_hex_lower(&BACKUP_PUBLIC_KEY),
+      "36652680195e85338a8b8bffc258949b3c37942c6b3d4b62006c07d418fb964d"
+    );
     assert!(!verify_update_signature(desktop_json, primary_sig_b64, "desktop"));
+    assert!(!verify_update_signature(desktop_json, b"", "desktop"));
+    assert!(!verify_update_signature(desktop_json, b"bad", "desktop"));
+
+    // Explicit all-zero keys still fail closed
     assert!(!verify_update_signature_with_keys(
       desktop_json,
       primary_sig_b64,

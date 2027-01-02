@@ -12,14 +12,14 @@ const UPDATE_DOMAIN_PREFIX = asciiBytes('spidergram/update/1\0');
 const MAX_SIG_BYTES = 512;
 
 /**
- * Primary and backup 32-byte Ed25519 public keys (64 hex chars).
- * Replace with the public keys generated on the owner's phone before public release.
- * All-zero placeholders fail closed and reject every signature.
+ * Primary and backup 32-byte Ed25519 release verification public keys (64 hex chars).
+ * Matches Android `SpiderUpdateVerify.java` and Desktop Rust `tauri/src/updater.rs`.
+ * All-zero keys fail closed and reject every signature.
  */
 export const PRIMARY_UPDATE_PUBLIC_KEY_HEX =
-  '0000000000000000000000000000000000000000000000000000000000000000';
+  'c1c5e87fae8e1f1f9bf615dd515648ad683e0d4aca9f59f3c18089450d6f2ae2';
 export const BACKUP_UPDATE_PUBLIC_KEY_HEX =
-  '0000000000000000000000000000000000000000000000000000000000000000';
+  '36652680195e85338a8b8bffc258949b3c37942c6b3d4b62006c07d418fb964d';
 
 export function parseHexBytes(hex: string, expectedLen: number): Uint8Array | undefined {
   if (hex.length !== expectedLen * 2) return undefined;
@@ -41,6 +41,11 @@ export function isAllZeroBytes(bytes: Uint8Array | undefined): boolean {
   let acc = 0;
   for (let i = 0; i < bytes.length; i++) acc |= bytes[i];
   return acc === 0;
+}
+
+/** True once at least one non-zero 32-byte Ed25519 release public key is embedded. */
+export function hasConfiguredUpdateKeys(): boolean {
+  return !isAllZeroBytes(PRIMARY_KEY) || !isAllZeroBytes(BACKUP_KEY);
 }
 
 export function buildUpdateSigningPayload(

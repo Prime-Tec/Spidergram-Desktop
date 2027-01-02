@@ -212,7 +212,7 @@ export async function getDesktopUpdaterInfo(): Promise<DesktopUpdaterInfo> {
       // Fall through to default
     }
   }
-  return { version: '0.1.0', isPortable: true, canSelfUpdate: false };
+  return { version: '0.2.0', isPortable: true, canSelfUpdate: false };
 }
 
 function parseSemverParts(raw: string): { nums: [number, number, number]; prerelease: string } | undefined {

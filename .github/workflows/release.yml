@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.2.0)'
         required: true
         type: string
       prerelease:
@@ -83,6 +83,10 @@ jobs:
             exit 1
           }
 
+      - name: Run Rust unit tests (DPAPI & signed updater)
+        working-directory: tauri
+        run: cargo test --lib
+
       - name: Build Tauri v2 Windows Installer & Portable EXE
         env:
           NODE_OPTIONS: --max-old-space-size=6144
@@ -94,24 +98,85 @@ jobs:
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
         run: npx tauri build
 
-      - name: Package release binaries & SHA256SUMS
+      - name: Package release binaries, SHA256SUMS & update.json
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
+          $tag = $env:RELEASE_TAG.Trim()
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            Write-Error "Invalid release tag: $tag (expected e.g. v0.2.0)"
+            exit 1
+          }
           New-Item -ItemType Directory -Force -Path release_out | Out-Null
           Copy-Item "tauri/target/release/spidergram_desktop.exe" "release_out/Spidergram-portable.exe"
-          Get-ChildItem "tauri/target/release/bundle/nsis/*.exe" | ForEach-Object {
-            Copy-Item $_.FullName "release_out/Spidergram-Setup.exe"
+          $nsis = Get-ChildItem "tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if (-not $nsis) {
+            Write-Error "NSIS installer EXE not found."
+            exit 1
           }
-          $hashes = Get-ChildItem release_out/*.exe | ForEach-Object {
-            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$h  $($_.Name)"
+          Copy-Item $nsis.FullName "release_out/Spidergram-Setup.exe"
+          $hashes = @("Spidergram-Setup.exe", "Spidergram-portable.exe") | ForEach-Object {
+            $path = Join-Path "release_out" $_
+            $h = (Get-FileHash $path -Algorithm SHA256).Hash.ToLower()
+            "$h  $_"
           }
           $hashes | Out-File -FilePath release_out/SHA256SUMS.txt -Encoding ascii
+          @'
+          import crypto from 'node:crypto';
+          import fs from 'node:fs';
 
-      - name: Create GitHub Release
+          const tag = process.env.RELEASE_TAG.trim();
+          const repo = process.env.GITHUB_REPOSITORY;
+          const version = tag.replace(/^v/, '');
+          const notesPath = '.github/spidergram-changes.txt';
+          const notes = fs.existsSync(notesPath)
+            ? fs.readFileSync(notesPath, 'utf8').trim()
+            : '';
+          const assets = {};
+          for (const name of ['Spidergram-Setup.exe', 'Spidergram-portable.exe']) {
+            const buf = fs.readFileSync(`release_out/${name}`);
+            assets[name] = {
+              sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+              size: buf.length,
+            };
+          }
+          const manifest = {
+            version,
+            tag,
+            notes,
+            html_url: `https://github.com/${repo}/releases/tag/${tag}`,
+            assets,
+          };
+          fs.writeFileSync('release_out/update.json', `${JSON.stringify(manifest)}\n`, 'utf8');
+          '@ | node --input-type=module
+          Get-Content release_out/update.json -Encoding utf8
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Spidergram-Windows-release
+          path: release_out/
+          retention-days: 14
+
+      - name: Create GitHub Release (draft)
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
         shell: pwsh
         run: |
-          $pre = if ("${{ inputs.prerelease }}" -eq "true") { "--prerelease" } else { "" }
-          gh release create "${{ inputs.tag }}" release_out/Spidergram-Setup.exe release_out/Spidergram-portable.exe release_out/SHA256SUMS.txt --title "Spidergram Desktop ${{ inputs.tag }}" --notes "Windows x64 desktop build of Spidergram (Tauri v2, DPAPI key protection, Yandex Cloud backup channel)." $pre
+          $pre = @()
+          if ($env:IS_PRERELEASE -eq "true") {
+            $pre += "--prerelease"
+          }
+          gh release create $env:RELEASE_TAG `
+            release_out/Spidergram-Setup.exe `
+            release_out/Spidergram-portable.exe `
+            release_out/SHA256SUMS.txt `
+            release_out/update.json `
+            --draft `
+            --title "Spidergram Desktop $env:RELEASE_TAG" `
+            --notes-file .github/spidergram-changes.txt `
+            @pre

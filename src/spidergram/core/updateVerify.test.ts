@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import { ed25519Generate } from './pq';
 import {
+  BACKUP_UPDATE_PUBLIC_KEY_HEX,
+  hasConfiguredUpdateKeys,
   parseHexBytes,
+  PRIMARY_UPDATE_PUBLIC_KEY_HEX,
   signUpdatePayload,
   UPDATE_PLATFORM_ANDROID,
   UPDATE_PLATFORM_DESKTOP,
@@ -31,9 +34,22 @@ describe('A1 Signed Updates (Ed25519 + domain/platform framing + cross-platform 
     )).toBe(true);
   });
 
-  it('fails closed on embedded placeholder keys, missing sig, foreign key, wrong platform, and tampering', () => {
-    // Embedded all-zero placeholder keys MUST reject valid signatures
+  it('embeds non-zero release keys and rejects zero keys, missing sig, foreign key, wrong platform, and tampering', () => {
+    expect(hasConfiguredUpdateKeys()).toBe(true);
+    expect(PRIMARY_UPDATE_PUBLIC_KEY_HEX).toBe(
+      'c1c5e87fae8e1f1f9bf615dd515648ad683e0d4aca9f59f3c18089450d6f2ae2',
+    );
+    expect(BACKUP_UPDATE_PUBLIC_KEY_HEX).toBe(
+      '36652680195e85338a8b8bffc258949b3c37942c6b3d4b62006c07d418fb964d',
+    );
+
+    // Embedded release keys MUST reject foreign/empty/garbage signatures
     expect(verifyUpdateSignature(desktopJson, desktopPrimarySigB64, UPDATE_PLATFORM_DESKTOP)).toBe(false);
+    expect(verifyUpdateSignature(desktopJson, undefined, UPDATE_PLATFORM_DESKTOP)).toBe(false);
+    expect(verifyUpdateSignature(desktopJson, '', UPDATE_PLATFORM_DESKTOP)).toBe(false);
+    expect(verifyUpdateSignature(desktopJson, 'garbage', UPDATE_PLATFORM_DESKTOP)).toBe(false);
+
+    // Explicit all-zero keys still fail closed
     expect(verifyUpdateSignatureWithKeys(
       desktopJson, desktopPrimarySigB64, UPDATE_PLATFORM_DESKTOP, new Uint8Array(32), new Uint8Array(32),
     )).toBe(false);

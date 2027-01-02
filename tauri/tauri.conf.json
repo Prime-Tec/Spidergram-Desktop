@@ -45,5 +45,6 @@
     }
   },
   "identifier": "app.spidergram.desktop",
-  "productName": "Spidergram"
+  "productName": "Spidergram",
+  "version": "0.2.0"
 }
