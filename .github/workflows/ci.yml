@@ -129,3 +129,8 @@ jobs:
           name: Spidergram-Windows-x64
           path: release_out/*.exe
           retention-days: 14
+
+      - name: The built program answers every command (no account)
+        if: env.HAS_API_CREDS == 'true'
+        timeout-minutes: 5
+        run: node tauri/scripts/ipc_smoke.mjs release_out/Spidergram-portable.exe
