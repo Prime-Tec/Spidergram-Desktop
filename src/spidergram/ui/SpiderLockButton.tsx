@@ -1,7 +1,10 @@
 import { memo, useEffect, useState } from '../../lib/teact/teact';
 
 import type { ApiPeer } from '../../api/types';
+
 import { type SpiderChatUiState, spidergramRuntime } from '../runtime/spidergramRuntime';
+
+import Portal from '../../components/ui/Portal';
 import SpiderEncryptionModal from './SpiderEncryptionModal';
 
 import './spidergram.css';
@@ -88,12 +91,14 @@ const SpiderLockButton = ({ chatId, threadId, peer }: OwnProps) => {
       </button>
 
       {isModalOpen && (
-        <SpiderEncryptionModal
-          chatId={chatId}
-          threadId={threadId}
-          peer={peer}
-          onClose={() => setIsModalOpen(false)}
-        />
+        <Portal>
+          <SpiderEncryptionModal
+            chatId={chatId}
+            threadId={threadId}
+            peer={peer}
+            onClose={() => setIsModalOpen(false)}
+          />
+        </Portal>
       )}
     </span>
   );

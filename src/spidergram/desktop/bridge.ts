@@ -82,7 +82,10 @@ export async function acquireAccountProcessLock(ownerUid: bigint, instanceId: st
       ownerUid: ownerUid.toString(),
       instanceId,
     });
-  } catch {
+  } catch (err) {
+    // Not "another window has the key": the call itself failed
+    // eslint-disable-next-line no-console
+    console.error('[Spidergram] account lock call failed:', err);
     return false;
   }
 }
